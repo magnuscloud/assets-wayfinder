@@ -1,0 +1,72 @@
+# Example client file. A client's platform team owns this file and gives it
+# to engineers, who copy it to %USERPROFILE%\.wayfinder\clients\ (Windows)
+# or ~/.wayfinder/clients/ (Mac, Linux). Check it with: wayfinder validate acme.yaml
+version: 1
+client: acme
+
+# How engineers sign in.
+#   sso: the client's org SSO (AWS IAM Identity Center), via `wayfinder login`.
+#   sts: temporary credentials copied from the client's SSO portal and pasted
+#        into `wayfinder login`. Remove the sso block when you use sts.
+auth:
+  method: sso
+  sso:
+    start_url: https://acme.awsapps.com/start
+    region: ap-south-1
+
+accounts:
+  - name: acme-dev
+    id: "111111111111"        # quote account IDs so YAML keeps leading zeros
+    region: ap-south-1
+    role: DeveloperAccess     # SSO permission set
+    env: dev
+  - name: acme-prod
+    id: "222222222222"
+    region: ap-south-1
+    role: ReadOnlyEngineer
+    env: prod                 # prod asks for confirmation before connecting
+
+resources:
+  # EC2: shell through SSM Session Manager. No SSH keys, no inbound ports.
+  - name: web-01
+    type: ec2
+    account: acme-prod
+    instance_id: i-0abc1234def567890
+    group: Web tier
+
+  # RDS reached directly over the private network.
+  - name: orders-db
+    type: rds
+    account: acme-prod
+    endpoint: orders.abcdefghij.ap-south-1.rds.amazonaws.com
+    port: 5432
+    engine: postgres
+    db_user: app_readonly
+    db_auth: iam              # IAM auth token; or "secret" with secret_id
+
+  # RDS reached through an SSM port-forward via an instance in the VPC.
+  - name: billing-db
+    type: rds
+    account: acme-dev
+    endpoint: billing.abcdefghij.ap-south-1.rds.amazonaws.com
+    port: 3306
+    engine: mysql
+    db_auth: secret
+    secret_id: dev/billing/readonly
+    mode: ssm-forward
+    via: i-0fed9876cba543210
+    local_port: 13306
+
+  # EKS with a private endpoint the laptop can reach directly.
+  - name: eks-main
+    type: eks
+    account: acme-prod
+    cluster: acme-prod-main
+
+  # EKS with no direct route: tunnel to the API through an SSM-managed instance.
+  - name: eks-dev
+    type: eks
+    account: acme-dev
+    cluster: acme-dev-main
+    mode: ssm-forward
+    via: i-0fed9876cba543210
