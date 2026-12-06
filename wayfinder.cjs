@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.6.0";
+const VERSION = "0.7.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -1413,6 +1413,90 @@ async function kubeCommand(deps, io, opts, client, account, res) {
   return code === 0 ? 0 : 1;
 }
 
+// discover: lists what an account has, so profiles need no hand-typed IDs.
+// Read-only calls only: ec2 describe-instances, ssm
+// describe-instance-information, rds describe-db-instances and
+// describe-db-clusters, eks list-clusters. A service the role cannot read
+// is reported and skipped.
+
+function toResourceName(raw, taken) {
+  let base = String(raw || "").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 55) || "resource";
+  if (!/^[a-z0-9]/.test(base)) base = "r-" + base;
+  let name = base;
+  for (let i = 2; taken.has(name); i++) name = `${base}-${i}`;
+  taken.add(name);
+  return name;
+}
+
+async function discover(deps, client, account) {
+  const who = await whoAmI(deps, client, account);
+  if (!who.ok) throw new Error(`sign in to ${account.name} first (${who.reason})`);
+  const env = awsEnv(writeAwsConfig(deps.home, client), account);
+  const out = { account: account.name, ec2: [], rds: [], eks: [], problems: [] };
+  const call = async (label, args) => {
+    let r;
+    try { r = await deps.runner.run(env, "aws", [...args, "--output", "json"], { timeoutMs: 120000 }); } catch (e) { out.problems.push(`${label}: ${e.message}`); return null; }
+    if (r.code !== 0) { out.problems.push(`${label}: ${firstLine(r.stderr)}`); return null; }
+    try { return JSON.parse(r.stdout || "{}"); } catch { out.problems.push(`${label}: could not read the response`); return null; }
+  };
+  const taken = new Set(resourcesIn(client, account.name).map((r) => r.name));
+  const existing = (pred) => resourcesIn(client, account.name).some(pred);
+
+  const [ec2, ssm, dbs, dbClusters, eks] = await Promise.all([
+    call("EC2", ["ec2", "describe-instances", "--filters", "Name=instance-state-name,Values=running"]),
+    call("SSM", ["ssm", "describe-instance-information"]),
+    call("RDS", ["rds", "describe-db-instances"]),
+    call("Aurora", ["rds", "describe-db-clusters"]),
+    call("EKS", ["eks", "list-clusters"]),
+  ]);
+
+  const managed = new Map();
+  for (const i of (ssm && ssm.InstanceInformationList) || []) managed.set(i.InstanceId, i.PingStatus);
+  for (const resv of (ec2 && ec2.Reservations) || []) {
+    for (const i of resv.Instances || []) {
+      const tag = (i.Tags || []).find((t) => t.Key === "Name");
+      out.ec2.push({
+        type: "ec2", name: toResourceName(tag ? tag.Value : i.InstanceId, taken), label: tag ? tag.Value : "",
+        instance_id: i.InstanceId, private_ip: i.PrivateIpAddress || "", ssm: managed.get(i.InstanceId) || "not managed",
+        added: existing((r) => r.instance_id === i.InstanceId),
+      });
+    }
+  }
+  for (const c of (dbClusters && dbClusters.DBClusters) || []) {
+    if (!c.Endpoint) continue;
+    out.rds.push({
+      type: "rds", name: toResourceName(c.DBClusterIdentifier, taken), endpoint: c.Endpoint, port: c.Port, engine: c.Engine,
+      iam: !!c.IAMDatabaseAuthenticationEnabled, secret_id: (c.MasterUserSecret && c.MasterUserSecret.SecretArn) || "",
+      added: existing((r) => r.endpoint === c.Endpoint),
+    });
+  }
+  for (const d of (dbs && dbs.DBInstances) || []) {
+    if (d.DBClusterIdentifier || !d.Endpoint) continue; // Aurora members are reached through their cluster
+    out.rds.push({
+      type: "rds", name: toResourceName(d.DBInstanceIdentifier, taken), endpoint: d.Endpoint.Address, port: d.Endpoint.Port, engine: d.Engine,
+      iam: !!d.IAMDatabaseAuthenticationEnabled, public: !!d.PubliclyAccessible,
+      secret_id: (d.MasterUserSecret && d.MasterUserSecret.SecretArn) || "", added: existing((r) => r.endpoint === d.Endpoint.Address),
+    });
+  }
+  for (const name of (eks && eks.clusters) || []) {
+    out.eks.push({ type: "eks", name: toResourceName(name, taken), cluster: name, added: existing((r) => r.type === "eks" && r.cluster === name) });
+  }
+  return out;
+}
+
+// Turns a discovered item into a client-file resource.
+function discoveredToResource(item, account) {
+  if (item.type === "ec2") return { name: item.name, type: "ec2", account, instance_id: item.instance_id };
+  if (item.type === "rds") {
+    const r = { name: item.name, type: "rds", account, endpoint: item.endpoint, port: item.port, engine: item.engine };
+    // Without IAM auth the password comes from Secrets Manager: the
+    // RDS-managed master secret when there is one, else the user fills it in.
+    if (!item.iam) Object.assign(r, { db_auth: "secret", secret_id: item.secret_id || "" });
+    return r;
+  }
+  return { name: item.name, type: "eks", account, cluster: item.cluster };
+}
+
 // Opens a new terminal window running a Wayfinder command, for the UI's
 // Connect buttons. Arguments are restricted to names and flags, so nothing
 // in them can be interpreted by the shell that starts the window.
@@ -1635,6 +1719,7 @@ function createUIHandler(opts) {
           }
         }
         case "POST /api/whoami":
+        case "POST /api/discover":
         case "POST /api/login":
         case "POST /api/credentials":
         case "POST /api/connect": {
@@ -1649,6 +1734,10 @@ function createUIHandler(opts) {
           const termEnv = { ...process.env, WAYFINDER_HOME: opts.home };
 
           if (route === "POST /api/whoami") return json(res, 200, await whoAmI(deps, client, account));
+
+          if (route === "POST /api/discover") {
+            try { return json(res, 200, await discover(deps, client, account)); } catch (e) { return json(res, 400, { error: e.message }); }
+          }
 
           if (route === "POST /api/login") {
             if (client.auth.method !== AUTH_SSO) return json(res, 400, { error: "this client signs in with pasted credentials", paste: true });
@@ -1745,6 +1834,7 @@ const UI_HTML = `<!DOCTYPE html>
     <h2 id="modal-title"></h2>
     <p id="modal-text"></p>
     <input id="modal-input" type="text" maxlength="200" hidden>
+    <div id="modal-body"></div>
     <input id="modal-file" type="file" accept=".yaml,.yml,.json" hidden>
     <textarea id="modal-area" rows="7" spellcheck="false" hidden></textarea>
     <div id="modal-error" class="error" hidden></div>
@@ -1857,6 +1947,13 @@ h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: v
 .modal-box textarea { font-family: Consolas, "SF Mono", monospace; font-size: 12px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
 #modal-file { margin-bottom: 8px; border: 0; padding: 0; }
+.modal-box.wide { width: 820px; }
+.disc { max-height: 52vh; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; }
+.disc h4 { margin: 0; padding: 8px 12px; background: var(--bg); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+.disc label { display: grid; grid-template-columns: 22px 170px 1fr auto; gap: 8px; align-items: center; padding: 7px 12px; border-top: 1px solid var(--line); font-size: 13px; }
+.disc label.added { color: var(--muted); }
+.disc .mono { font-family: Consolas, "SF Mono", monospace; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.disc .note { font-size: 11px; color: var(--warn); }
 .toolbar { display: flex; gap: 8px; margin-bottom: 16px; }
 .demo-banner { background: #5b3cc4; color: #fff; padding: 6px 16px; font-weight: 600; display: flex; align-items: center; gap: 12px; }
 .demo-banner .btn { margin-left: auto; }
@@ -2047,8 +2144,10 @@ function uiBrowserApp() {
 
   // Shows a dialog. onOk receives the typed value and may throw to keep the
   // dialog open with an error.
-  function modal({ title, text, input, area, placeholder, okLabel, onOk }) {
+  function modal({ title, text, input, area, placeholder, okLabel, onOk, body, wide }) {
     $("modal-title").textContent = title;
+    $("modal-body").replaceChildren(...(body ? [body] : []));
+    document.querySelector(".modal-box").classList.toggle("wide", !!wide);
     $("modal-text").textContent = text || "";
     const field = input ? $("modal-input") : area ? $("modal-area") : null;
     $("modal-input").hidden = !input;
@@ -2326,6 +2425,7 @@ function uiBrowserApp() {
         field("Region", a.region, (v) => { a.region = v; }, { placeholder: "ap-south-1", width: "120px" }),
         field(sso ? "Role (permission set)" : "Role (optional)", a.role, (v) => { a.role = v; }, { placeholder: "ReadOnlyEngineer", width: "170px" }),
         field("Environment", a.env, (v) => { a.env = v; }, { options: ENVS }),
+        el("button", { class: "btn small", title: "Find this account's EC2, RDS and EKS resources in AWS", onclick: () => discoverInto(a) }, "Discover"),
         el("button", { class: "btn small danger", onclick: () => { d.accounts.splice(i, 1); render(); } }, "Remove"))));
     });
     accounts.append(el("button", { class: "btn small", onclick: () => { d.accounts.push({ name: "", id: "", region: d.accounts[0] ? d.accounts[0].region : "", role: "", env: "dev" }); render(); } }, "Add account"));
@@ -2377,6 +2477,57 @@ function uiBrowserApp() {
     groups.append(el("div", { class: "form-actions" },
       el("button", { class: "btn primary", onclick: saveDraft }, "Save client"),
       el("button", { class: "btn", onclick: () => { state.view = "clients"; render(); } }, "Cancel")));
+  }
+
+  async function discoverInto(a) {
+    const saved = state.clients.find((c) => c.client === state.draftOriginal);
+    if (!saved || !saved.accounts.some((x) => x.name === a.name)) {
+      return toast("Save the client first, then sign in to " + (a.name || "the account") + " and use Discover.", true);
+    }
+    toast("Looking up resources in " + a.name + "\u2026");
+    let found;
+    try {
+      found = await api("/api/discover", { method: "POST", body: { account: a.name } });
+    } catch (e) {
+      return toast(e.message + (/sign in/.test(e.message) ? ". Pick the account at the top and use Sign in." : ""), true);
+    }
+    $("toast").hidden = true;
+    const draftNames = new Set(state.draft.resources.filter((r) => r.account === a.name).map((r) => r.name));
+    const box = el("div", { class: "disc" });
+    const picks = [];
+    const section = (title, items, line) => {
+      if (!items.length) return;
+      box.append(el("h4", null, title + " (" + items.length + ")"));
+      for (const it of items) {
+        const already = it.added || draftNames.has(it.name);
+        const cb = el("input", { type: "checkbox", disabled: already });
+        if (!already) picks.push({ cb, it });
+        box.append(el("label", { class: already ? "added" : "" }, cb, el("span", null, it.name), el("span", { class: "mono", title: line(it) }, line(it)),
+          already ? el("span", { class: "note" }, "already added") : it.type === "ec2" && it.ssm !== "Online" ? el("span", { class: "note" }, "SSM: " + it.ssm)
+            : it.public ? el("span", { class: "note" }, "public endpoint") : el("span")));
+      }
+    };
+    section("EC2 instances", found.ec2, (i) => i.instance_id + (i.label ? "  " + i.label : "") + (i.private_ip ? "  " + i.private_ip : ""));
+    section("RDS databases", found.rds, (r) => r.endpoint + ":" + r.port + "  " + r.engine + (r.iam ? "  IAM auth" : ""));
+    section("EKS clusters", found.eks, (c) => c.cluster);
+    if (!found.ec2.length && !found.rds.length && !found.eks.length) box.append(el("p", { class: "empty" }, "Nothing found in this account and region."));
+    const text = "Tick the resources to add to " + a.name + ". You can rename them and set connection details after adding." +
+      (found.problems.length ? " Skipped: " + found.problems.join("; ") : "");
+    modal({
+      title: "Discovered in " + a.name, text, body: box, wide: true, okLabel: "Add selected",
+      onOk: async () => {
+        const chosen = picks.filter((p) => p.cb.checked).map((p) => p.it);
+        for (const it of chosen) {
+          const r = { account: a.name, name: it.name, type: it.type };
+          if (it.type === "ec2") r.instance_id = it.instance_id;
+          if (it.type === "rds") Object.assign(r, { endpoint: it.endpoint, port: it.port, engine: it.engine, db_auth: it.iam ? "iam" : "secret", secret_id: it.iam ? "" : (it.secret_id || "") });
+          if (it.type === "eks") r.cluster = it.cluster;
+          state.draft.resources.push(r);
+        }
+        toast(chosen.length ? "Added " + chosen.length + " resource(s). Review them, then Save client." : "Nothing selected.");
+        render();
+      },
+    });
   }
 
   function draftForSave() {
@@ -2781,6 +2932,7 @@ Commands:
   ssh <account> <resource>         Open a shell on an EC2 instance through SSM
   db <account> <resource>          Reach an RDS database (tunnel if needed) and copy its password
   kube <account> <resource>        Open a shell with kubectl set up for an EKS cluster (tunnel if needed)
+  discover <account>               List the account's EC2, RDS and EKS resources from AWS
   list [account]                   Show accounts and resources from your client files
   doctor [--json] <account> [resource]
                                    Check every step of the connection path
@@ -2947,6 +3099,41 @@ async function main(argv, io) {
       return new Promise((resolve) => server.on("close", () => resolve(0)));
     }
 
+    case "discover": {
+      if (args.length !== 1) { io.err("usage: node wayfinder.cjs discover <account>\n"); return 2; }
+      const clients = loadClientsOrSay(io, home());
+      if (!clients) return 1;
+      let found;
+      try {
+        const { client, account } = findAccount(clients, args[0]);
+        found = await discover(deps(), client, account);
+      } catch (e) {
+        io.err(e.message + "\n");
+        return 1;
+      }
+      const items = [...found.ec2, ...found.rds, ...found.eks].filter((i) => !i.added);
+      io.out(`Found ${found.ec2.length} EC2, ${found.rds.length} RDS and ${found.eks.length} EKS in ${found.account}; ${items.length} not yet in your profile.\n`);
+      for (const pr of found.problems) io.err(`  skipped ${pr}\n`);
+      const unmanaged = found.ec2.filter((i) => i.ssm !== "Online");
+      if (unmanaged.length) io.out(`  Note: ${unmanaged.length} EC2 instance(s) are not online in SSM, so ssh will not work for them yet.\n`);
+      if (items.length) {
+        io.out("\nAdd these under resources: in your client file (or use Discover in the UI):\n\n");
+        const lines = [];
+        for (const it of items) {
+          const r = discoveredToResource(it, found.account);
+          let first = true;
+          for (const k of KEYS.resource) {
+            if (r[k] === undefined) continue;
+            if (k === "secret_id" && !r[k]) { lines.push(`    secret_id: ""  # fill in the Secrets Manager secret holding the DB password`); continue; }
+            lines.push(`${first ? "  - " : "    "}${k}: ${JSON.stringify(r[k])}`);
+            first = false;
+          }
+        }
+        io.out(lines.join("\n") + "\n");
+      }
+      return 0;
+    }
+
     case "login":
     case "ssh":
     case "db":
@@ -3003,7 +3190,7 @@ module.exports = {
   findAccount, findResource, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, isPrivateIP,
   doctor, formatReport, createUIHandler, startUI, saveFavorites, loadFavorites, main, UI_SCRIPT,
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
-  kubeCommand, kubeconfigFor,
+  kubeCommand, kubeconfigFor, discover, discoveredToResource, toResourceName,
   parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,
 };
 

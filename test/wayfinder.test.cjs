@@ -583,9 +583,9 @@ test("ui: pasted STS credentials are checked and saved", async () => {
 
 // ---------- client profiles in the UI ----------
 
-async function api2(home, method, p, body) {
+async function api2(home, method, p, body, runner = healthy()) {
   const handler = w.createUIHandler({ port: 9000, token: TOKEN, home, version: "test",
-    deps: { home, runner: healthy(), net: fakeNet(), getenv: () => undefined, launchTerminal: () => {} } });
+    deps: { home, runner, net: fakeNet(), getenv: () => undefined, launchTerminal: () => {} } });
   const server = http.createServer(handler);
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   try {
@@ -757,4 +757,92 @@ test("kube: private access off, wrong type, prod without reason", async () => {
   r = await cli(["kube", "acme-prod", "eks-main"], cliHome());
   assert.equal(r.code, 1);
   assert.match(r.err, /reason is required/);
+});
+
+// ---------- discover ----------
+
+const discoveryRunner = () => fakeRunner([
+  ["aws sts", { stdout: CALLER_PROD }],
+  ["aws ec2 describe-instances", { stdout: JSON.stringify({ Reservations: [{ Instances: [
+    { InstanceId: "i-0abc1234def567890", PrivateIpAddress: "10.0.1.5", Tags: [{ Key: "Name", Value: "web-01" }] },
+    { InstanceId: "i-0bbb2222ccc333444", PrivateIpAddress: "10.0.1.6", Tags: [{ Key: "Name", Value: "Batch Worker" }] },
+    { InstanceId: "i-0ddd5555eee666777", PrivateIpAddress: "10.0.1.7" },
+  ] }] }) }],
+  ["aws ssm describe-instance-information", { stdout: JSON.stringify({ InstanceInformationList: [
+    { InstanceId: "i-0abc1234def567890", PingStatus: "Online" },
+    { InstanceId: "i-0bbb2222ccc333444", PingStatus: "Online" },
+  ] }) }],
+  ["aws rds describe-db-instances", { stdout: JSON.stringify({ DBInstances: [
+    { DBInstanceIdentifier: "orders", Engine: "postgres", IAMDatabaseAuthenticationEnabled: true,
+      Endpoint: { Address: "orders.abcdefghij.ap-south-1.rds.amazonaws.com", Port: 5432 } },
+    { DBInstanceIdentifier: "reports", Engine: "mysql", IAMDatabaseAuthenticationEnabled: false,
+      MasterUserSecret: { SecretArn: "arn:aws:secretsmanager:ap-south-1:222222222222:secret:rds!db-reports" },
+      Endpoint: { Address: "reports.abcdefghij.ap-south-1.rds.amazonaws.com", Port: 3306 } },
+    { DBInstanceIdentifier: "ledger-1", DBClusterIdentifier: "ledger", Engine: "aurora-postgresql",
+      Endpoint: { Address: "ledger-1.abcdefghij.ap-south-1.rds.amazonaws.com", Port: 5432 } },
+  ] }) }],
+  ["aws rds describe-db-clusters", { stdout: JSON.stringify({ DBClusters: [
+    { DBClusterIdentifier: "ledger", Engine: "aurora-postgresql", Port: 5432, IAMDatabaseAuthenticationEnabled: false,
+      Endpoint: "ledger.cluster-abcdefghij.ap-south-1.rds.amazonaws.com" },
+  ] }) }],
+  ["aws eks list-clusters", { code: 254, stderr: "An error occurred (AccessDeniedException) when calling the ListClusters operation" }],
+]);
+
+test("toResourceName: lowercases, cleans and keeps names unique", () => {
+  const taken = new Set(["web-01"]);
+  assert.equal(w.toResourceName("Batch Worker", taken), "batch-worker");
+  assert.equal(w.toResourceName("Batch Worker", taken), "batch-worker-2");
+  assert.equal(w.toResourceName("web-01", taken), "web-01-2");
+  assert.equal(w.toResourceName("", taken), "resource");
+});
+
+test("discover: lists EC2 with SSM status, RDS and Aurora, skips what the role cannot read", async () => {
+  const home = cliHome();
+  const runner = discoveryRunner();
+  const clients = w.loadClientDir(path.join(home, "clients"));
+  const { client, account } = w.findAccount(clients, "acme-prod");
+  const found = await w.discover({ home, runner, net: fakeNet(), getenv: () => undefined }, client, account);
+  assert.deepEqual(found.ec2.map((i) => [i.name, i.ssm, i.added]), [
+    ["web-01-2", "Online", true], ["batch-worker", "Online", false], ["i-0ddd5555eee666777", "not managed", false]]);
+  assert.deepEqual(found.rds.map((i) => [i.name, i.iam, i.added]), [["ledger", false, false], ["orders", true, true], ["reports", false, false]]);
+  assert.equal(found.eks.length, 0);
+  assert.match(found.problems.join(), /EKS: An error occurred \(AccessDeniedException\)/);
+  for (const c of runner.calls.filter((c) => !c.line.startsWith("aws sts"))) assert.match(c.line, /--output json$/);
+  assert.deepEqual(w.discoveredToResource(found.rds[2], "acme-prod"),
+    { name: "reports", type: "rds", account: "acme-prod", endpoint: "reports.abcdefghij.ap-south-1.rds.amazonaws.com", port: 3306, engine: "mysql",
+      db_auth: "secret", secret_id: "arn:aws:secretsmanager:ap-south-1:222222222222:secret:rds!db-reports" });
+});
+
+test("discover: needs a signed-in account", async () => {
+  const home = cliHome();
+  const runner = fakeRunner([["aws sts", { code: 255, stderr: "Unable to locate credentials" }]]);
+  const { code, err } = await cli(["discover", "acme-prod"], home, { runner });
+  assert.equal(code, 1);
+  assert.match(err, /sign in to acme-prod first/);
+});
+
+test("cli discover prints new resources ready to paste, and they validate", async () => {
+  const home = cliHome();
+  const { code, out, err } = await cli(["discover", "acme-prod"], home, { runner: discoveryRunner() });
+  assert.equal(code, 0, err);
+  assert.match(out, /Found 3 EC2, 3 RDS and 0 EKS in acme-prod; 4 not yet in your profile/);
+  assert.match(out, /1 EC2 instance\(s\) are not online in SSM/);
+  assert.match(err, /skipped EKS/);
+  assert.doesNotMatch(out, /i-0abc1234def567890/);
+  // ledger has no IAM auth and no managed secret, so it asks to fill one in.
+  assert.match(out, /name: "ledger"[\s\S]*?secret_id: "" {2}# fill in/);
+  const block = out.slice(out.indexOf("  - name:")).replace('secret_id: ""', 'secret_id: "prod/ledger"');
+  const file = path.join(home, "clients", "acme.yaml");
+  fs.appendFileSync(file, block);
+  const clients = w.loadClientDir(path.join(home, "clients"));
+  assert.equal(clients[0].resources.filter((r) => r.name === "batch-worker").length, 1);
+});
+
+test("ui: POST /api/discover returns what the account has", async () => {
+  const home = cliHome();
+  const r = await api2(home, "POST", "/api/discover", { account: "acme-prod" }, discoveryRunner());
+  assert.equal(r.status, 200);
+  assert.equal(r.body.ec2.length, 3);
+  const bad = await api2(home, "POST", "/api/discover", { account: "nope" }, discoveryRunner());
+  assert.equal(bad.status, 404);
 });

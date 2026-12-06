@@ -26,7 +26,8 @@ the right account, role and path, then checks each step.
 | 1b | `ui`: local web UI on port 9000 with favorites, groups by EC2, RDS, EKS, and doctor | done |
 | 2 | `login` (org SSO or pasted STS credentials), `ssh` (SSM shell), `db` (tunnel, IAM token or secret), prod reason, audit log, UI Connect buttons | done |
 | 3 | `kube` (isolated kubeconfig, direct or SSM-forward) and the UI's EKS Connect | done |
-| 5 | Discovery from tags, Azure (Bastion) and GCP (IAP) providers | later |
+| 4 | `discover`: list an account's EC2 (with SSM status), RDS, Aurora and EKS, and add them from the UI's client editor | done |
+| 5 | Azure (Bastion) and GCP (IAP) providers | next |
 
 ## Quick start (Windows PowerShell)
 
@@ -74,6 +75,7 @@ node wayfinder.cjs login acme-prod         # org SSO, or paste STS credentials
 node wayfinder.cjs ssh acme-prod web-01    # shell through SSM
 node wayfinder.cjs db acme-prod orders-db  # host, port, password to clipboard; tunnel if needed
 node wayfinder.cjs kube acme-prod eks-main # shell with kubectl set up for the cluster
+node wayfinder.cjs discover acme-prod     # list what the account has, ready to paste
 node wayfinder.cjs doctor acme-prod
 ```
 
@@ -173,6 +175,16 @@ save is validated and written as `<home>/clients/<client>.yaml`, so the same
 file works from the CLI and can be shared with teammates.
 
 ![Editing a client profile](docs/ui-client-editor.png)
+
+**Discover** (next to each account in the editor) checks that you are signed in, then
+lists the account's running EC2 instances with their SSM status, RDS
+databases and Aurora clusters, and EKS clusters. Tick the ones you want and
+they are added to the form, already filled in; anything already in the
+profile is shown as added. It only makes read-only calls (`describe-*` and
+`list-clusters`), and a service the role cannot read is skipped with a note.
+Databases without IAM auth use the RDS-managed master secret when there is
+one; otherwise fill in `secret_id`. From the CLI, `discover <account>` prints
+the new resources as YAML to paste under `resources:`.
 
 See [examples/acme.yaml](examples/acme.yaml) for a complete, commented file.
 Files go in `<home>/clients/` and may be `.yaml` or `.json`.
