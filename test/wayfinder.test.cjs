@@ -146,6 +146,17 @@ function fakeRunner(responses, tools = ["aws", "session-manager-plugin", "kubect
       interactiveCalls.push({ line: [name, ...args].join(" "), env });
       return this.interactiveCode;
     },
+    backgroundCalls: [],
+    background(env, name, args) {
+      const call = { line: [name, ...args].join(" "), env, stopped: false };
+      this.backgroundCalls.push(call);
+      return { stop() { call.stopped = true; } };
+    },
+    shellCalls: [],
+    async shell(env, label) {
+      this.shellCalls.push({ env, label });
+      return 0;
+    },
     lookPath: (n) => (tools.includes(n) ? n : null),
     async run(env, name, args) {
       const line = [name, ...args].join(" ");
@@ -286,7 +297,7 @@ test("cli: doctor exit codes and JSON", async () => {
 });
 
 test("cli: planned commands, no client files, validate", async () => {
-  assert.equal((await cli(["kube", "acme-prod", "eks-main"], cliHome())).code, 2);
+  assert.equal((await cli(["teleport", "acme-prod"], cliHome())).code, 2);
   const r = await cli(["--home", tmp(), "list"], cliHome());
   assert.equal(r.code, 1);
   assert.match(r.err, /No client profiles yet/);
@@ -539,7 +550,9 @@ test("ui: connect opens a terminal, prod needs a reason, audit is written", asyn
     r = await post("/api/connect", { account: "acme-dev", resource: "billing-db" });
     assert.equal(r.status, 200);
     assert.equal(launched[1].args[0], "db");
-    assert.equal((await post("/api/connect", { account: "acme-dev", resource: "eks-dev" })).status, 400);
+    r = await post("/api/connect", { account: "acme-dev", resource: "eks-dev" });
+    assert.equal(r.status, 200);
+    assert.deepEqual(launched[2].args, ["kube", "acme-dev", "eks-dev", "--audited", "--pause"]);
     const audit = fs.readFileSync(path.join(home, "audit.log"), "utf8").trim().split("\n").map(JSON.parse);
     assert.equal(audit[0].reason, "INC-7 more");
     assert.equal(audit[0].via, "ui");
@@ -669,4 +682,79 @@ test("written YAML round-trips and cannot be broken by values", () => {
   const back = w.parseClient(w.clientToYaml(c));
   assert.equal(back.client, "acme");
   assert.equal(back.resources[0].group, c.resources[0].group);
+});
+
+// ---------- step 3: kube ----------
+
+const EKS_FULL = JSON.stringify({ cluster: { endpoint: "https://ABC123.gr7.ap-south-1.eks.amazonaws.com", status: "ACTIVE", version: "1.31",
+  certificateAuthority: { data: "LS0tLS1CRUdJTiBDRVJU" }, resourcesVpcConfig: { endpointPrivateAccess: true, endpointPublicAccess: false } } });
+const CALLER_DEV = JSON.stringify({ Account: "111111111111", Arn: "arn:aws:sts::111111111111:assumed-role/DeveloperAccess/me" });
+
+test("kube direct --print writes an isolated kubeconfig using aws eks get-token", async () => {
+  const home = cliHome();
+  const r = await cli(["kube", "acme-prod", "eks-main", "--reason", "CHG-1", "--print"], home, {
+    runner: fakeRunner([["aws sts", { stdout: CALLER_PROD }], ["aws eks describe-cluster", { stdout: EKS_FULL }]]),
+  });
+  assert.equal(r.code, 0, r.err);
+  const file = path.join(home, "state", "acme", "kube", "acme-prod-eks-main.json");
+  assert.match(r.out, /acme-prod-eks-main\.json/);
+  const cfg = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(cfg["current-context"], "acme-prod-eks-main");
+  assert.equal(cfg.clusters[0].cluster.server, "https://ABC123.gr7.ap-south-1.eks.amazonaws.com");
+  assert.equal(cfg.clusters[0].cluster["tls-server-name"], undefined);
+  const exec = cfg.users[0].user.exec;
+  assert.deepEqual(exec.args, ["eks", "get-token", "--cluster-name", "acme-prod-main", "--region", "ap-south-1", "--output", "json"]);
+  assert.deepEqual(exec.env.map((e) => e.name), ["AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_PROFILE"]);
+  assert.equal(exec.env[2].value, "acme-prod");
+  assert.equal(r.runner.shellCalls.length, 0);
+  assert.equal(r.runner.backgroundCalls.length, 0);
+});
+
+test("kube direct opens a shell with KUBECONFIG set", async () => {
+  const home = cliHome();
+  const r = await cli(["kube", "acme-prod", "eks-main", "--reason", "CHG-1"], home, {
+    runner: fakeRunner([["aws sts", { stdout: CALLER_PROD }], ["aws eks describe-cluster", { stdout: EKS_FULL }]]),
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.runner.shellCalls[0].label, "acme-prod-eks-main");
+  assert.match(r.runner.shellCalls[0].env.KUBECONFIG, /acme-prod-eks-main\.json$/);
+});
+
+test("kube ssm-forward tunnels to the API and closes the tunnel on exit", async () => {
+  const home = cliHome();
+  const r = await cli(["kube", "acme-dev", "eks-dev"], home, {
+    runner: fakeRunner([["aws sts", { stdout: CALLER_DEV }], ["aws eks describe-cluster", { stdout: EKS_FULL }]]),
+    waitForPort: async () => true,
+  });
+  assert.equal(r.code, 0, r.err);
+  const t = r.runner.backgroundCalls[0];
+  assert.match(t.line, /^aws ssm start-session --target i-0fed9876cba543210 --document-name AWS-StartPortForwardingSessionToRemoteHost --parameters host=ABC123\.gr7\.ap-south-1\.eks\.amazonaws\.com,portNumber=443,localPortNumber=(\d+)$/);
+  const port = /localPortNumber=(\d+)/.exec(t.line)[1];
+  assert.equal(t.stopped, true);
+  const cfg = JSON.parse(fs.readFileSync(path.join(home, "state", "acme", "kube", "acme-dev-eks-dev.json"), "utf8"));
+  assert.equal(cfg.clusters[0].cluster.server, `https://localhost:${port}`);
+  assert.equal(cfg.clusters[0].cluster["tls-server-name"], "ABC123.gr7.ap-south-1.eks.amazonaws.com");
+});
+
+test("kube: tunnel that never opens is stopped and reported", async () => {
+  const r = await cli(["kube", "acme-dev", "eks-dev"], cliHome(), {
+    runner: fakeRunner([["aws sts", { stdout: CALLER_DEV }], ["aws eks describe-cluster", { stdout: EKS_FULL }]]),
+    waitForPort: async () => false,
+  });
+  assert.equal(r.code, 1);
+  assert.match(r.err, /tunnel did not open/);
+  assert.equal(r.runner.backgroundCalls[0].stopped, true);
+  assert.equal(r.runner.shellCalls.length, 0);
+});
+
+test("kube: private access off, wrong type, prod without reason", async () => {
+  let r = await cli(["kube", "acme-prod", "eks-main", "--reason", "x"], cliHome(), {
+    runner: fakeRunner([["aws sts", { stdout: CALLER_PROD }], ["aws eks describe-cluster", { stdout: EKS_FULL.replace('"endpointPrivateAccess":true', '"endpointPrivateAccess":false') }]]),
+  });
+  assert.equal(r.code, 1);
+  assert.match(r.err, /private endpoint access is off/);
+  assert.equal((await cli(["kube", "acme-prod", "web-01", "--reason", "x"], cliHome())).code, 2);
+  r = await cli(["kube", "acme-prod", "eks-main"], cliHome());
+  assert.equal(r.code, 1);
+  assert.match(r.err, /reason is required/);
 });

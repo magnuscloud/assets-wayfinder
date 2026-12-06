@@ -25,7 +25,7 @@ the right account, role and path, then checks each step.
 | 1 | Client file format, `list`, `validate`, `doctor` for AWS | done |
 | 1b | `ui`: local web UI on port 9000 with favorites, groups by EC2, RDS, EKS, and doctor | done |
 | 2 | `login` (org SSO or pasted STS credentials), `ssh` (SSM shell), `db` (tunnel, IAM token or secret), prod reason, audit log, UI Connect buttons | done |
-| 3 | `kube` (isolated kubeconfig, direct or SSM-forward) and the UI's EKS Connect | next |
+| 3 | `kube` (isolated kubeconfig, direct or SSM-forward) and the UI's EKS Connect | done |
 | 5 | Discovery from tags, Azure (Bastion) and GCP (IAP) providers | later |
 
 ## Quick start (Windows PowerShell)
@@ -73,6 +73,7 @@ node wayfinder.cjs ui                      # opens http://127.0.0.1:9000
 node wayfinder.cjs login acme-prod         # org SSO, or paste STS credentials
 node wayfinder.cjs ssh acme-prod web-01    # shell through SSM
 node wayfinder.cjs db acme-prod orders-db  # host, port, password to clipboard; tunnel if needed
+node wayfinder.cjs kube acme-prod eks-main # shell with kubectl set up for the cluster
 node wayfinder.cjs doctor acme-prod
 ```
 
@@ -94,8 +95,18 @@ Press Ctrl+C in PowerShell to stop the UI.
   password). Use `--show-password` to print it instead. In `ssm-forward`
   mode it also opens a port-forward tunnel on a local port (`local_port`,
   or the database port + 10000) and keeps it open until you press Ctrl+C.
+- **kube**: writes a separate kubeconfig for the cluster in
+  `<home>/state/<client>/kube/` (your `~/.kube/config` is never touched).
+  It signs in with `aws eks get-token` using the client's isolated profile,
+  so no token is stored. Then it opens a new shell (PowerShell on Windows)
+  with `KUBECONFIG` set and the context in the prompt; type `exit` to leave.
+  In `ssm-forward` mode it first opens a tunnel to the API server through
+  the `via` instance, points the kubeconfig at `https://localhost:<port>`
+  with `tls-server-name` set so certificate checks still pass, and closes
+  the tunnel when you leave the shell. `--print` only writes the kubeconfig
+  and prints the `$env:KUBECONFIG` line.
 - **Production accounts** (`env: prod`) ask for a reason or ticket before
-  `ssh` and `db` (or pass `--reason "INC-123"`). Every connection is written
+  `ssh`, `db` and `kube` (or pass `--reason "INC-123"`). Every connection is written
   to `<home>/audit.log` as one JSON line.
 
 In the UI, select an account to see whether you are signed in, and use

@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.5.0";
+const VERSION = "0.6.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -638,6 +638,52 @@ systemRunner.interactive = function interactive(envOverrides, name, args) {
   });
 };
 
+// Starts a tool in the background (the kube tunnel). stop() ends it.
+systemRunner.background = function background(envOverrides, name, args) {
+  const file = lookPath(name);
+  if (!file) throw new Error(`${name} not found`);
+  const child = childProcess.spawn(file, args, { env: mergeEnv(process.env, envOverrides), stdio: "ignore", windowsHide: true });
+  child.on("error", () => {});
+  return {
+    stop() {
+      if (child.exitCode !== null) return;
+      if (IS_WINDOWS) {
+        // End the whole tree: the AWS CLI starts session-manager-plugin.
+        childProcess.spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).on("error", () => {});
+      } else {
+        child.kill();
+      }
+    },
+  };
+};
+
+// Opens the user's shell attached to this terminal, with extra environment.
+// label is a validated context name shown in the prompt.
+systemRunner.shell = function shell(envOverrides, label) {
+  const env = mergeEnv(process.env, envOverrides);
+  let file;
+  let args = [];
+  if (IS_WINDOWS) {
+    file = lookPath("pwsh") || lookPath("powershell");
+    if (file) {
+      const safe = String(label).replace(/[^A-Za-z0-9._-]/g, "");
+      args = ["-NoLogo", "-NoExit", "-Command",
+        `$host.UI.RawUI.WindowTitle = 'wayfinder: ${safe}'; function global:prompt { '[${safe}] ' + (Get-Location) + '> ' }`];
+    } else {
+      file = process.env.ComSpec || "cmd.exe";
+    }
+  } else {
+    file = process.env.SHELL || "/bin/sh";
+  }
+  return new Promise((resolve, reject) => {
+    const ignore = () => {};
+    process.on("SIGINT", ignore);
+    const child = childProcess.spawn(file, args, { env, stdio: "inherit" });
+    child.on("error", (e) => { process.removeListener("SIGINT", ignore); reject(e); });
+    child.on("close", (code) => { process.removeListener("SIGINT", ignore); resolve(code === null ? 1 : code); });
+  });
+};
+
 // The real network. Uses the operating system's resolver, so results match
 // what the AWS CLI and kubectl will see.
 const systemNet = {
@@ -1234,6 +1280,139 @@ async function dbCommand(deps, io, opts, client, account, res) {
   return code === 0 ? 0 : 1;
 }
 
+// kube: gives kubectl access to an EKS cluster.
+//  - Writes a separate kubeconfig per cluster under <home>/state/<client>/kube/,
+//    never touching ~/.kube/config. It signs in with `aws eks get-token`
+//    using the client's isolated AWS profile, so no token is stored.
+//  - direct: the kubeconfig points at the cluster's private endpoint.
+//  - ssm-forward: starts an SSM port-forward to the API server in the
+//    background, points the kubeconfig at https://localhost:<port> and sets
+//    tls-server-name so the certificate still checks out.
+//  - Then opens a shell with KUBECONFIG set. Leaving the shell closes the
+//    tunnel. With --print it only writes the kubeconfig and prints its path.
+
+function kubeconfigFor(home, client, account, res, cluster, server) {
+  const p = awsPaths(home, client);
+  const name = `${account.name}-${res.name}`;
+  const clusterEntry = { server, "certificate-authority-data": cluster.ca };
+  if (cluster.tlsServerName) clusterEntry["tls-server-name"] = cluster.tlsServerName;
+  return {
+    apiVersion: "v1",
+    kind: "Config",
+    "current-context": name,
+    clusters: [{ name, cluster: clusterEntry }],
+    contexts: [{ name, context: { cluster: name, user: name } }],
+    users: [{
+      name,
+      user: {
+        exec: {
+          apiVersion: "client.authentication.k8s.io/v1beta1",
+          command: lookPath("aws") || "aws",
+          args: ["eks", "get-token", "--cluster-name", res.cluster, "--region", account.region, "--output", "json"],
+          env: [
+            { name: "AWS_CONFIG_FILE", value: p.config },
+            { name: "AWS_SHARED_CREDENTIALS_FILE", value: p.credentials },
+            { name: "AWS_PROFILE", value: account.name },
+          ],
+          interactiveMode: "Never",
+        },
+      },
+    }],
+  };
+}
+
+function writeKubeconfig(home, client, account, res, config) {
+  const dir = path.join(home, "state", client.client, "kube");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, `${account.name}-${res.name}.json`);
+  const tmp = file + ".tmp";
+  // kubectl reads JSON kubeconfig files as well as YAML.
+  fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
+  fs.renameSync(tmp, file);
+  return file;
+}
+
+async function describeCluster(deps, env, res) {
+  const out = await deps.runner.run(env, "aws", ["eks", "describe-cluster", "--name", res.cluster, "--output", "json"]);
+  if (out.code !== 0) throw new Error(`could not describe cluster ${res.cluster}: ${firstLine(out.stderr)}`);
+  let c;
+  try { c = JSON.parse(out.stdout).cluster; } catch { throw new Error("could not read the EKS response"); }
+  const endpoint = String(c.endpoint || "").replace(/^https:\/\//, "");
+  if (!endpoint || !c.certificateAuthority || !c.certificateAuthority.data) throw new Error(`cluster ${res.cluster} has no endpoint or certificate yet (status ${c.status})`);
+  if (c.resourcesVpcConfig && c.resourcesVpcConfig.endpointPrivateAccess === false) {
+    throw new Error(`private endpoint access is off for ${res.cluster}; ask the cluster owner to enable it`);
+  }
+  return { endpoint: res.endpoint || endpoint, ca: c.certificateAuthority.data, version: c.version };
+}
+
+function waitForPort(port, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve) => {
+    const attempt = () => {
+      const sock = net.connect({ host: "127.0.0.1", port });
+      sock.once("connect", () => { sock.destroy(); resolve(true); });
+      sock.once("error", () => {
+        sock.destroy();
+        if (Date.now() > deadline) resolve(false);
+        else setTimeout(attempt, 400);
+      });
+    };
+    attempt();
+  });
+}
+
+async function kubeCommand(deps, io, opts, client, account, res) {
+  if (res.type !== "eks") {
+    io.err(`${res.name} is ${res.type.toUpperCase()}; kube works with EKS clusters.\n`);
+    return 2;
+  }
+  if (!await confirmAndAudit(deps, io, opts, client, account, res, "kube")) return 1;
+  if (!await ensureSignedIn(deps, io, client, account)) return 1;
+  const env = awsEnv(writeAwsConfig(deps.home, client), account);
+  const cluster = await describeCluster(deps, env, res);
+
+  const forward = modeOf(res) === MODE_SSM_FORWARD;
+  let server = `https://${cluster.endpoint}`;
+  let tunnel = null;
+  if (forward) {
+    const port = await pickLocalPort({ local_port: res.local_port, port: 6443 });
+    cluster.tlsServerName = cluster.endpoint;
+    server = `https://localhost:${port}`;
+    if (!opts.print) {
+      io.out(`Opening a tunnel to the ${res.cluster} API through ${res.via} on localhost:${port}...\n`);
+      tunnel = deps.runner.background(env, "aws", ["ssm", "start-session", "--target", res.via,
+        "--document-name", "AWS-StartPortForwardingSessionToRemoteHost",
+        "--parameters", `host=${cluster.endpoint},portNumber=443,localPortNumber=${port}`]);
+      if (!await (deps.waitForPort || waitForPort)(port, 30000)) {
+        tunnel.stop();
+        io.err(`The tunnel did not open. Run: node wayfinder.cjs doctor ${account.name} ${res.name}\n`);
+        return 1;
+      }
+    }
+  }
+  const file = writeKubeconfig(deps.home, client, account, res, kubeconfigFor(deps.home, client, account, res, cluster, server));
+
+  if (opts.print) {
+    io.out(`Kubeconfig for ${res.cluster} (Kubernetes ${cluster.version}) written to:\n  ${file}\n\n`);
+    io.out(IS_WINDOWS ? `PowerShell:  $env:KUBECONFIG = "${file}"\n` : `Shell:  export KUBECONFIG="${file}"\n`);
+    if (forward) io.out(`This cluster needs a tunnel; run without --print to open it.\n`);
+    return 0;
+  }
+
+  const context = `${account.name}-${res.name}`;
+  io.out(`\nConnected to ${res.cluster} (Kubernetes ${cluster.version}) in ${account.name}${isProd(account) ? " [PRODUCTION]" : ""}.\n` +
+    `A new shell is starting with KUBECONFIG set to the context ${context}. Try: kubectl get nodes\n` +
+    `Type exit to leave${forward ? " and close the tunnel" : ""}.\n\n`);
+  let code;
+  try {
+    code = await deps.runner.shell({ KUBECONFIG: file, WAYFINDER_CONTEXT: context }, context);
+  } finally {
+    if (tunnel) tunnel.stop();
+  }
+  io.out(`Left ${context}${forward ? "; the tunnel is closed" : ""}.\n`);
+  return code === 0 ? 0 : 1;
+}
+
 // Opens a new terminal window running a Wayfinder command, for the UI's
 // Connect buttons. Arguments are restricted to names and flags, so nothing
 // in them can be interpreted by the shell that starts the window.
@@ -1493,15 +1672,15 @@ function createUIHandler(opts) {
           // POST /api/connect
           const target = findResource(client, account.name, String(body.resource || ""));
           if (!target) return json(res, 404, { error: `no resource named "${body.resource}" in account ${account.name}` });
-          const action = { ec2: "ssh", rds: "db" }[target.type];
-          if (!action) return json(res, 400, { error: "EKS connections arrive in the next release" });
+          const action = { ec2: "ssh", rds: "db", eks: "kube" }[target.type];
           const reason = cleanReason(body.reason);
           if (isProd(account) && !reason) return json(res, 400, { error: "a reason is required for production", needsReason: true });
           auditLog(opts.home, { client: client.client, account: account.name, resource: target.name, action, reason: reason || undefined, via: "ui" });
           try { launch([action, account.name, target.name, "--audited", "--pause"], termEnv); } catch (e) { return json(res, 500, { error: e.message }); }
           return json(res, 200, { ok: true, action,
             message: action === "ssh" ? `Opened a terminal window with a shell on ${target.name}.`
-              : `Opened a terminal window for ${target.name}. It shows the host, port and password, and keeps any tunnel open.` });
+              : action === "kube" ? `Opened a terminal window with kubectl set up for ${target.name}.`
+                : `Opened a terminal window for ${target.name}. It shows the host, port and password, and keeps any tunnel open.` });
         }
         default:
           return text(res, 404, "not found");
@@ -1854,9 +2033,7 @@ function uiBrowserApp() {
         el("button", { class: "star" + (fav ? " on" : ""), title: fav ? "Remove from favorites" : "Add to favorites",
           "aria-pressed": fav ? "true" : "false", onclick: () => toggleFavorite(k) }, fav ? "\u2605" : "\u2606"),
         el("button", { class: "btn", onclick: () => runDoctor(r.account, r.res.name) }, "Diagnose"),
-        r.res.type === "eks" && !state.demo
-          ? el("button", { class: "btn primary", disabled: true, title: "EKS connections arrive in the next release" }, CONNECT_LABEL[r.res.type])
-          : el("button", { class: "btn primary", onclick: () => connect(r) }, CONNECT_LABEL[r.res.type])));
+        el("button", { class: "btn primary", onclick: () => connect(r) }, CONNECT_LABEL[r.res.type])));
   }
 
   function toast(msg, bad) {
@@ -2603,6 +2780,7 @@ Commands:
   login <account>                  Sign in (org SSO, or paste temporary STS credentials)
   ssh <account> <resource>         Open a shell on an EC2 instance through SSM
   db <account> <resource>          Reach an RDS database (tunnel if needed) and copy its password
+  kube <account> <resource>        Open a shell with kubectl set up for an EKS cluster (tunnel if needed)
   list [account]                   Show accounts and resources from your client files
   doctor [--json] <account> [resource]
                                    Check every step of the connection path
@@ -2610,11 +2788,10 @@ Commands:
   validate <file>...               Check client files (for platform teams)
   version                          Print the version
 
-Options for ssh and db:
+Options for ssh, db and kube:
   --reason "<ticket>"              Reason for production connections (asked if missing)
   --show-password                  db: print the password instead of copying it
-
-Coming next: kube.
+  --print                          kube: only write the kubeconfig and print its path
 
 Global option (before the command):
   --home <dir>   Wayfinder folder (default: WAYFINDER_HOME, or .wayfinder in your user folder)
@@ -2673,7 +2850,7 @@ async function main(argv, io) {
   if (!cmd) { io.err(USAGE); return 2; }
   const home = () => resolveHome(io, homeFlag);
   const deps = () => ({ home: home(), runner: io.runner, net: io.net, getenv: io.getenv,
-    launchTerminal: io.launchTerminal, copyToClipboard: io.copyToClipboard });
+    launchTerminal: io.launchTerminal, copyToClipboard: io.copyToClipboard, waitForPort: io.waitForPort });
 
   switch (cmd) {
     case "version":
@@ -2772,14 +2949,16 @@ async function main(argv, io) {
 
     case "login":
     case "ssh":
-    case "db": {
-      const flags = { reason: "", showPassword: false, audited: false, pause: false };
+    case "db":
+    case "kube": {
+      const flags = { reason: "", showPassword: false, audited: false, pause: false, print: false };
       const pos = [];
       for (let i = 0; i < args.length; i++) {
         const a = args[i];
         if (a === "--reason") flags.reason = args[++i] || "";
         else if (a.startsWith("--reason=")) flags.reason = a.slice(9);
         else if (a === "--show-password" && cmd === "db") flags.showPassword = true;
+        else if (a === "--print" && cmd === "kube") flags.print = true;
         else if (a === "--audited") flags.audited = true;
         else if (a === "--pause") flags.pause = true;
         else if (a.startsWith("-")) { io.err(`unknown option ${a}\n`); return 2; }
@@ -2788,7 +2967,7 @@ async function main(argv, io) {
       const need = cmd === "login" ? 1 : 2;
       if (pos.length !== need) {
         io.err(cmd === "login" ? "usage: node wayfinder.cjs login <account>\n"
-          : `usage: node wayfinder.cjs ${cmd} <account> <resource> [--reason "ticket"]${cmd === "db" ? " [--show-password]" : ""}\n`);
+          : `usage: node wayfinder.cjs ${cmd} <account> <resource> [--reason "ticket"]${cmd === "db" ? " [--show-password]" : cmd === "kube" ? " [--print]" : ""}\n`);
         return 2;
       }
       const clients = loadClientsOrSay(io, home());
@@ -2801,8 +2980,8 @@ async function main(argv, io) {
         } else {
           const res = findResource(client, account.name, pos[1]);
           if (!res) throw new Error(`no resource named "${pos[1]}" in account ${account.name}`);
-          code = cmd === "ssh" ? await sshCommand(deps(), io, flags, client, account, res)
-            : await dbCommand(deps(), io, flags, client, account, res);
+          const run = { ssh: sshCommand, db: dbCommand, kube: kubeCommand }[cmd];
+          code = await run(deps(), io, flags, client, account, res);
         }
       } catch (e) {
         io.err(e.message + "\n");
@@ -2812,9 +2991,6 @@ async function main(argv, io) {
       return code;
     }
 
-    case "kube":
-      io.err("wayfinder kube is not available yet. It is planned for the next release.\n");
-      return 2;
 
     default:
       io.err(`unknown command "${cmd}"\n\n${USAGE}`);
@@ -2827,6 +3003,7 @@ module.exports = {
   findAccount, findResource, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, isPrivateIP,
   doctor, formatReport, createUIHandler, startUI, saveFavorites, loadFavorites, main, UI_SCRIPT,
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
+  kubeCommand, kubeconfigFor,
   parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,
 };
 
