@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.3.0";
+const VERSION = "0.4.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -377,6 +377,121 @@ function findAccount(clients, name) {
 
 const resourcesIn = (client, account) => client.resources.filter((r) => r.account === account);
 const findResource = (client, account, name) => client.resources.find((r) => r.account === account && r.name === name);
+
+// Writes a client as YAML in the subset parseYaml reads. Every text value is
+// double-quoted, so nothing in it can change the file's structure.
+function clientToYaml(c) {
+  const q = (v) => (typeof v === "number" || typeof v === "boolean" ? String(v) : JSON.stringify(String(v)));
+  const lines = ["# Wayfinder client profile. Edit it in the Wayfinder UI (Clients), or by hand.", `version: ${SCHEMA_VERSION}`, `client: ${q(c.client)}`, "auth:", `  method: ${q(c.auth.method)}`];
+  if (c.auth.method === AUTH_SSO) lines.push("  sso:", `    start_url: ${q(c.auth.sso.start_url)}`, `    region: ${q(c.auth.sso.region)}`);
+  const list = (name, items, keys) => {
+    lines.push(`${name}:`);
+    if (!items.length) {
+      lines[lines.length - 1] += " []";
+      return;
+    }
+    for (const it of items) {
+      let first = true;
+      for (const k of keys) {
+        if (it[k] === undefined || it[k] === null || it[k] === "") continue;
+        lines.push(`${first ? "  - " : "    "}${k}: ${q(it[k])}`);
+        first = false;
+      }
+    }
+  };
+  list("accounts", c.accounts, KEYS.account);
+  list("resources", c.resources || [], KEYS.resource);
+  return lines.join("\n") + "\n";
+}
+
+// Tidies a client sent by the UI: drops empty values and turns port fields
+// into numbers. Validation happens afterwards.
+function cleanClientInput(v, keyName) {
+  if (Array.isArray(v)) return v.map((x) => cleanClientInput(x));
+  if (isObj(v)) {
+    const out = {};
+    for (const [k, x] of Object.entries(v)) {
+      const c = cleanClientInput(x, k);
+      if (c !== undefined && !(isObj(c) && !Object.keys(c).length)) out[k] = c;
+    }
+    return out;
+  }
+  if (v === null || v === undefined) return undefined;
+  if (typeof v === "string") {
+    const t = v.trim();
+    if (t === "") return undefined;
+    if ((keyName === "port" || keyName === "local_port" || keyName === "version") && /^\d+$/.test(t)) return Number(t);
+    return t;
+  }
+  return v;
+}
+
+// Loads every client file, keeping going past broken ones so the UI can
+// show and fix them.
+function loadClientDirLenient(dir) {
+  const clients = [];
+  const problems = [];
+  let names = [];
+  try {
+    names = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile() && CLIENT_FILE.test(e.name)).map((e) => e.name).sort();
+  } catch (e) {
+    if (e.code !== "ENOENT") problems.push({ file: dir, error: e.message });
+  }
+  for (const n of names) {
+    try {
+      clients.push(loadClientFile(path.join(dir, n)));
+    } catch (e) {
+      problems.push({ file: n, error: e.message });
+    }
+  }
+  return { clients, problems };
+}
+
+/**
+ * Saves a client profile into dir as <client>.yaml. original is the name of
+ * the client being edited (if any); its old file is removed when the name
+ * changes. Throws ValidationError or Error with a message for the user.
+ */
+function saveClientProfile(dir, input, original) {
+  const data = cleanClientInput(input);
+  if (isObj(data)) {
+    data.version = SCHEMA_VERSION;
+    if (data.resources === undefined) data.resources = [];
+    if (isObj(data.auth) && data.auth.method === AUTH_STS) delete data.auth.sso;
+  }
+  const c = validateClient(data);
+  const { clients } = loadClientDirLenient(dir);
+  const others = clients.filter((x) => x.client !== (original || c.client));
+  if (original !== c.client && clients.some((x) => x.client === c.client)) throw new Error(`a client named "${c.client}" already exists`);
+  for (const o of others) {
+    for (const a of c.accounts) {
+      if (o.accounts.some((x) => x.name === a.name)) throw new Error(`account name "${a.name}" is already used by client ${o.client}; account names must be unique`);
+    }
+  }
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, `${c.client}.yaml`);
+  const tmp = file + ".tmp";
+  fs.writeFileSync(tmp, clientToYaml(c), { mode: 0o600 });
+  fs.renameSync(tmp, file);
+  const old = clients.find((x) => x.client === (original || c.client));
+  if (old && old.path && path.resolve(old.path) !== path.resolve(file)) fs.unlinkSync(old.path);
+  return loadClientFile(file);
+}
+
+function deleteClientProfile(dir, name) {
+  const { clients } = loadClientDirLenient(dir);
+  const c = clients.find((x) => x.client === name);
+  if (!c) throw new Error(`no client named "${name}"`);
+  fs.unlinkSync(c.path);
+}
+
+// Reads a pasted or uploaded client file: JSON if it starts with "{",
+// otherwise YAML.
+function parseClientText(text) {
+  const t = String(text || "").trim();
+  if (!t) throw new Error("the file is empty");
+  return t.startsWith("{") ? JSON.parse(t) : parseYaml(t);
+}
 
 // ---------------------------------------------------------------------------
 // 3. Per-client AWS CLI config and environment
@@ -1283,15 +1398,12 @@ function createUIHandler(opts) {
         case "GET /app.js":
           return send(res, 200, UI_SCRIPT, "text/javascript; charset=utf-8");
         case "GET /api/clients": {
-          const out = { version: opts.version, clients: [] };
-          try {
-            const clients = loadClientDir(clientsDir);
-            if (!clients.length) out.error = `No client files found. Put your client's file in ${clientsDir} and reload.`;
-            out.clients = clients.map((c) => ({ client: c.client, auth: c.auth.method, accounts: c.accounts, resources: c.resources }));
-          } catch (e) {
-            out.error = e.message;
-          }
-          return json(res, 200, out);
+          const { clients, problems } = loadClientDirLenient(clientsDir);
+          return json(res, 200, {
+            version: opts.version, folder: clientsDir, problems,
+            clients: clients.map((c) => ({ client: c.client, auth: c.auth.method, sso: c.auth.sso, file: path.basename(c.path),
+              accounts: c.accounts, resources: c.resources })),
+          });
         }
         case "GET /api/favorites":
           return json(res, 200, loadFavorites(favFile));
@@ -1316,6 +1428,32 @@ function createUIHandler(opts) {
             if (!resource) return json(res, 404, { error: `no resource named "${body.resource}" in account ${found.account.name}` });
           }
           return json(res, 200, await doctor(opts.deps, found.client, found.account, resource));
+        }
+        case "PUT /api/client":
+        case "POST /api/client/import":
+        case "DELETE /api/client": {
+          let body;
+          try { body = await readJSON(req); } catch (e) { return json(res, 400, { error: e.message }); }
+          if (!isObj(body)) return json(res, 400, { error: "invalid request" });
+          try {
+            if (route === "DELETE /api/client") {
+              deleteClientProfile(clientsDir, String(body.client || ""));
+              return json(res, 200, { ok: true });
+            }
+            let data = body.client;
+            let original = typeof body.original === "string" ? body.original : undefined;
+            if (route === "POST /api/client/import") {
+              data = parseClientText(body.text);
+              const name = isObj(data) ? data.client : undefined;
+              const exists = loadClientDirLenient(clientsDir).clients.some((c) => c.client === name);
+              if (exists && !body.replace) return json(res, 409, { error: `a client named "${name}" already exists`, exists: true });
+              original = exists ? name : undefined;
+            }
+            const saved = saveClientProfile(clientsDir, data, original);
+            return json(res, 200, { ok: true, client: saved.client });
+          } catch (e) {
+            return json(res, 400, { error: e.message, problems: e.problems });
+          }
         }
         case "POST /api/whoami":
         case "POST /api/login":
@@ -1428,6 +1566,7 @@ const UI_HTML = `<!DOCTYPE html>
     <h2 id="modal-title"></h2>
     <p id="modal-text"></p>
     <input id="modal-input" type="text" maxlength="200" hidden>
+    <input id="modal-file" type="file" accept=".yaml,.yml,.json" hidden>
     <textarea id="modal-area" rows="7" spellcheck="false" hidden></textarea>
     <div id="modal-error" class="error" hidden></div>
     <div class="modal-actions"><button id="modal-cancel" class="btn">Cancel</button><button id="modal-ok" class="btn primary">OK</button></div>
@@ -1442,6 +1581,8 @@ const UI_HTML = `<!DOCTYPE html>
     <button class="nav" data-view="rds">RDS databases <span class="count" data-count="rds"></span></button>
     <button class="nav" data-view="eks">EKS clusters <span class="count" data-count="eks"></span></button>
     <button class="nav" data-view="all">All <span class="count" data-count="all"></span></button>
+    <div class="nav-head">Settings</div>
+    <button class="nav" data-view="clients">Clients <span class="count" data-count="clients"></span></button>
   </nav>
   <main>
     <div id="error" class="error" hidden></div>
@@ -1532,6 +1673,25 @@ h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: v
 .modal-box input, .modal-box textarea { width: 100%; font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; }
 .modal-box textarea { font-family: Consolas, "SF Mono", monospace; font-size: 12px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+#modal-file { margin-bottom: 8px; border: 0; padding: 0; }
+.toolbar { display: flex; gap: 8px; margin-bottom: 16px; }
+.welcome { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 28px; max-width: 640px; }
+.welcome h2 { margin: 0 0 8px; font-size: 18px; }
+.welcome p { color: var(--muted); margin: 0 0 18px; }
+.client-card { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; padding: 14px 16px; border-top: 1px solid var(--line); }
+.client-card:first-child { border-top: 0; }
+.client-card .meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.form { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; margin-bottom: 16px; max-width: 1100px; }
+.form h2 { font-size: 15px; margin: 0 0 4px; }
+.form .help { color: var(--muted); margin: 0 0 12px; font-size: 13px; }
+.fields { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: flex-end; }
+.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.field input, .field select { height: 32px; font: inherit; font-size: 13px; color: var(--text); padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+.item { border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-bottom: 10px; background: #fafbfc; }
+.item .fields + .fields { margin-top: 10px; }
+.btn.small { height: 28px; padding: 0 10px; font-size: 12px; }
+.btn.danger:hover:not(:disabled) { border-color: var(--fail); color: var(--fail); }
+.form-actions { display: flex; gap: 8px; max-width: 1100px; }
 `;
 
 // The browser script. It is written as a normal function so it is easy to
@@ -1540,11 +1700,14 @@ h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: v
 // never as HTML.
 function uiBrowserApp() {
   const state = {
-    clients: [], accounts: [], resources: [], favorites: new Set(),
+    clients: [], problems: [], folder: "", draft: null, draftOriginal: null, draftError: "",
+    accounts: [], resources: [], favorites: new Set(),
     account: "", view: "favorites", search: "", health: {},
   };
   const TYPE_LABEL = { ec2: "EC2 instances", rds: "RDS databases", eks: "EKS clusters" };
-  const VIEW_TITLE = { favorites: "Favorites", ec2: "EC2 instances", rds: "RDS databases", eks: "EKS clusters", all: "All resources" };
+  const VIEW_TITLE = { favorites: "Favorites", ec2: "EC2 instances", rds: "RDS databases", eks: "EKS clusters", all: "All resources",
+    clients: "Clients", edit: "Client profile" };
+  const ENVS = ["dev", "test", "uat", "staging", "prod"];
   const CONNECT_LABEL = { ec2: "Connect", rds: "Open tunnel", eks: "Connect" };
   const $ = (id) => document.getElementById(id);
 
@@ -1598,10 +1761,23 @@ function uiBrowserApp() {
 
   function render() {
     $("view-title").textContent = VIEW_TITLE[state.view];
-    for (const b of document.querySelectorAll(".nav")) b.classList.toggle("active", b.dataset.view === state.view);
+    const navView = state.view === "edit" ? "clients" : state.view;
+    for (const b of document.querySelectorAll(".nav")) b.classList.toggle("active", b.dataset.view === navView);
+    $("search").disabled = state.view === "clients" || state.view === "edit";
+    if (state.view === "clients" || state.view === "edit") {
+      $("empty").hidden = true;
+      const counts = document.querySelector('[data-count="clients"]');
+      if (counts) counts.textContent = state.clients.length || "";
+      return state.view === "clients" ? renderClients() : renderEditor();
+    }
+    if (!state.clients.length) {
+      $("empty").hidden = true;
+      return renderWelcome();
+    }
     const inAccount = state.resources.filter((r) => !state.account || r.account === state.account);
     const counts = { favorites: inAccount.filter((r) => state.favorites.has(key(r))).length, all: inAccount.length };
     for (const t of Object.keys(TYPE_LABEL)) counts[t] = inAccount.filter((r) => r.res.type === t).length;
+    counts.clients = state.clients.length;
     for (const c of document.querySelectorAll("[data-count]")) c.textContent = counts[c.dataset.count] || "";
 
     const acct = state.accounts.find((a) => a.account.name === state.account);
@@ -1665,12 +1841,13 @@ function uiBrowserApp() {
     const field = input ? $("modal-input") : area ? $("modal-area") : null;
     $("modal-input").hidden = !input;
     $("modal-area").hidden = !area;
+    $("modal-file").hidden = true;
     for (const f of [$("modal-input"), $("modal-area")]) { f.value = ""; f.placeholder = placeholder || ""; }
     $("modal-error").hidden = true;
     $("modal-ok").textContent = okLabel || "OK";
     $("modal").hidden = false;
     if (field) field.focus();
-    const close = () => { $("modal").hidden = true; $("modal-ok").onclick = null; };
+    const close = () => { $("modal").hidden = true; $("modal-ok").onclick = null; $("modal-file").hidden = true; };
     $("modal-cancel").onclick = close;
     $("modal-ok").onclick = async () => {
       $("modal-ok").disabled = true;
@@ -1814,6 +1991,248 @@ function uiBrowserApp() {
     render();
   }
 
+
+  // ----- Client profiles -----
+
+  function field(label, value, onInput, opts = {}) {
+    let input;
+    if (opts.options) {
+      input = el("select", { "aria-label": label });
+      for (const o of opts.options) {
+        const [v, text] = Array.isArray(o) ? o : [o, o];
+        const op = el("option", { value: v }, text);
+        if (String(value || "") === v) op.selected = true;
+        input.append(op);
+      }
+      input.addEventListener("change", () => onInput(input.value));
+    } else {
+      input = el("input", { type: opts.type || "text", placeholder: opts.placeholder || "", "aria-label": label });
+      input.value = value === undefined || value === null ? "" : String(value);
+      input.addEventListener("input", () => onInput(input.value));
+      if (opts.onChange) input.addEventListener("change", opts.onChange);
+    }
+    if (opts.width) input.style.width = opts.width;
+    return el("label", { class: "field", title: opts.hint || "" }, label, input);
+  }
+
+  function renderWelcome() {
+    $("view-title").textContent = "Welcome to Wayfinder";
+    $("groups").replaceChildren(el("div", { class: "welcome" },
+      el("h2", null, "No client profiles yet"),
+      el("p", null, "A client profile says how you sign in to a client (org SSO or pasted STS credentials) and which AWS accounts, EC2 instances, RDS databases and EKS clusters you connect to. Add one here, or import the file your client's platform team gave you."),
+      el("div", { class: "toolbar" },
+        el("button", { class: "btn primary", onclick: () => editClient(null) }, "Add client"),
+        el("button", { class: "btn", onclick: importClient }, "Import file"))));
+  }
+
+  function renderClients() {
+    const groups = $("groups");
+    groups.replaceChildren(el("div", { class: "toolbar" },
+      el("button", { class: "btn primary", onclick: () => editClient(null) }, "Add client"),
+      el("button", { class: "btn", onclick: importClient }, "Import file")));
+    if (state.problems.length) {
+      groups.append(el("div", { class: "error" }, "Some client files could not be read:\n" +
+        state.problems.map((p) => p.file + ": " + p.error.replace(/^[^:]*: /, "")).join("\n")));
+    }
+    if (!state.clients.length) {
+      groups.append(el("p", { class: "empty" }, "No client profiles yet. Add one, or import a file."));
+      return;
+    }
+    const list = el("div", { class: "list" });
+    for (const c of state.clients) {
+      list.append(el("div", { class: "client-card" },
+        el("div", null,
+          el("div", { class: "name" }, c.client),
+          el("div", { class: "meta" }, [
+            c.auth === "sso" ? "Org SSO" : "Pasted STS credentials",
+            c.accounts.length + " account" + (c.accounts.length === 1 ? "" : "s"),
+            c.resources.length + " resource" + (c.resources.length === 1 ? "" : "s"),
+            c.file,
+          ].join(" · "))),
+        el("div", { class: "actions" },
+          el("button", { class: "btn", onclick: () => editClient(c.client) }, "Edit"),
+          el("button", { class: "btn danger", onclick: () => deleteClient(c.client) }, "Delete"))));
+    }
+    groups.append(list);
+    groups.append(el("p", { class: "empty" }, "Profiles are saved as YAML files in " + state.folder));
+  }
+
+  function editClient(name) {
+    const c = state.clients.find((x) => x.client === name);
+    state.draftOriginal = c ? c.client : null;
+    state.draft = c
+      ? JSON.parse(JSON.stringify({ client: c.client, auth: { method: c.auth, sso: c.sso || { start_url: "", region: "" } }, accounts: c.accounts, resources: c.resources }))
+      : { client: "", auth: { method: "sso", sso: { start_url: "", region: "" } },
+        accounts: [{ name: "", id: "", region: "", role: "", env: "dev" }], resources: [] };
+    state.draftError = "";
+    state.view = "edit";
+    render();
+  }
+
+  function renderEditor() {
+    const d = state.draft;
+    const groups = $("groups");
+    groups.replaceChildren();
+    if (state.draftError) groups.append(el("div", { class: "error" }, state.draftError));
+
+    // Client and sign-in
+    const sso = d.auth.method === "sso";
+    groups.append(el("div", { class: "form" },
+      el("h2", null, "Client and sign-in"),
+      el("p", { class: "help" }, "Org SSO uses the client's AWS IAM Identity Center. Pasted STS credentials are the temporary keys you copy from the client's SSO portal."),
+      el("div", { class: "fields" },
+        field("Client name", d.client, (v) => { d.client = v.toLowerCase(); }, { placeholder: "acme", width: "160px", hint: "Lowercase letters, digits and dashes" }),
+        field("Sign-in", d.auth.method, (v) => { d.auth.method = v; render(); }, { options: [["sso", "Org SSO (IAM Identity Center)"], ["sts", "Pasted STS credentials"]] }),
+        sso ? field("SSO start URL", d.auth.sso.start_url, (v) => { d.auth.sso.start_url = v; }, { placeholder: "https://acme.awsapps.com/start", width: "300px" }) : null,
+        sso ? field("SSO region", d.auth.sso.region, (v) => { d.auth.sso.region = v; }, { placeholder: "ap-south-1", width: "130px" }) : null)));
+
+    // Accounts
+    const accounts = el("div", { class: "form" },
+      el("h2", null, "AWS accounts"),
+      el("p", { class: "help" }, sso ? "Role is the SSO permission set you use in that account. Accounts marked prod ask for a reason before connecting."
+        : "Accounts marked prod ask for a reason before connecting."));
+    d.accounts.forEach((a, i) => {
+      accounts.append(el("div", { class: "item" }, el("div", { class: "fields" },
+        // Re-render when the name is finished, so resource account lists update.
+        field("Name", a.name, (v) => { a.name = v.toLowerCase(); }, { placeholder: "acme-prod", width: "150px", onChange: render }),
+        field("Account ID", a.id, (v) => { a.id = v; }, { placeholder: "123456789012", width: "130px" }),
+        field("Region", a.region, (v) => { a.region = v; }, { placeholder: "ap-south-1", width: "120px" }),
+        field(sso ? "Role (permission set)" : "Role (optional)", a.role, (v) => { a.role = v; }, { placeholder: "ReadOnlyEngineer", width: "170px" }),
+        field("Environment", a.env, (v) => { a.env = v; }, { options: ENVS }),
+        el("button", { class: "btn small danger", onclick: () => { d.accounts.splice(i, 1); render(); } }, "Remove"))));
+    });
+    accounts.append(el("button", { class: "btn small", onclick: () => { d.accounts.push({ name: "", id: "", region: d.accounts[0] ? d.accounts[0].region : "", role: "", env: "dev" }); render(); } }, "Add account"));
+    groups.append(accounts);
+
+    // Resources
+    const accountOptions = [["", "Choose…"]].concat(d.accounts.filter((a) => a.name).map((a) => [a.name, a.name]));
+    const resources = el("div", { class: "form" },
+      el("h2", null, "Resources"),
+      el("p", { class: "help" }, "Direct means your laptop reaches the database or cluster over the private network. SSM forward tunnels through an SSM-managed instance in the VPC (the via instance)."));
+    const named = d.accounts.filter((a) => a.name);
+    d.resources.forEach((r, i) => {
+      if (!r.account && named.length === 1) r.account = named[0].name;
+      const common = el("div", { class: "fields" },
+        field("Type", r.type, (v) => { r.type = v; render(); }, { options: [["ec2", "EC2 instance"], ["rds", "RDS database"], ["eks", "EKS cluster"]] }),
+        field("Name", r.name, (v) => { r.name = v.toLowerCase(); }, { placeholder: "web-01", width: "150px" }),
+        field("Account", r.account, (v) => { r.account = v; }, { options: accountOptions }),
+        field("Group (optional)", r.group, (v) => { r.group = v; }, { placeholder: "Web tier", width: "140px" }),
+        el("button", { class: "btn small danger", onclick: () => { d.resources.splice(i, 1); render(); } }, "Remove"));
+      const specific = el("div", { class: "fields" });
+      const modeFields = () => {
+        specific.append(field("Connection", r.mode || "direct", (v) => { r.mode = v; render(); }, { options: [["direct", "Direct (private network)"], ["ssm-forward", "SSM forward"]] }));
+        if (r.mode === "ssm-forward") specific.append(field("Via instance", r.via, (v) => { r.via = v; }, { placeholder: "i-0abc...", width: "190px" }));
+      };
+      if (r.type === "ec2") {
+        specific.append(field("Instance ID", r.instance_id, (v) => { r.instance_id = v; }, { placeholder: "i-0abc1234def567890", width: "210px" }));
+      } else if (r.type === "rds") {
+        specific.append(
+          field("Endpoint", r.endpoint, (v) => { r.endpoint = v; }, { placeholder: "orders.xxxx.ap-south-1.rds.amazonaws.com", width: "320px" }),
+          field("Port", r.port, (v) => { r.port = v; }, { placeholder: "5432", width: "80px" }),
+          field("Engine", r.engine, (v) => { r.engine = v; }, { options: [["", "Choose…"], ["postgres", "PostgreSQL"], ["mysql", "MySQL"], ["mariadb", "MariaDB"], ["aurora-postgresql", "Aurora PostgreSQL"], ["aurora-mysql", "Aurora MySQL"], ["sqlserver", "SQL Server"], ["oracle", "Oracle"]] }),
+          field("Database user", r.db_user, (v) => { r.db_user = v; }, { placeholder: "app_readonly", width: "140px" }),
+          field("Password from", r.db_auth || "iam", (v) => { r.db_auth = v; render(); }, { options: [["iam", "IAM auth token"], ["secret", "Secrets Manager"]] }));
+        if (r.db_auth === "secret") specific.append(field("Secret ID", r.secret_id, (v) => { r.secret_id = v; }, { placeholder: "prod/orders/readonly", width: "200px" }));
+        modeFields();
+        if (r.mode === "ssm-forward") specific.append(field("Local port (optional)", r.local_port, (v) => { r.local_port = v; }, { placeholder: "15432", width: "110px" }));
+      } else {
+        specific.append(field("Cluster name", r.cluster, (v) => { r.cluster = v; }, { placeholder: "acme-prod-main", width: "200px" }));
+        modeFields();
+      }
+      resources.append(el("div", { class: "item" }, common, specific));
+    });
+    resources.append(el("button", { class: "btn small", onclick: () => {
+      d.resources.push({ type: "ec2", name: "", account: d.accounts.length === 1 ? d.accounts[0].name : "" });
+      render();
+    } }, "Add resource"));
+    groups.append(resources);
+
+    groups.append(el("div", { class: "form-actions" },
+      el("button", { class: "btn primary", onclick: saveDraft }, "Save client"),
+      el("button", { class: "btn", onclick: () => { state.view = "clients"; render(); } }, "Cancel")));
+  }
+
+  function draftForSave() {
+    const d = JSON.parse(JSON.stringify(state.draft));
+    if (d.auth.method !== "sso") delete d.auth.sso;
+    for (const r of d.resources) {
+      const keep = { ec2: ["instance_id"], rds: ["endpoint", "port", "engine", "db_user", "db_auth", "secret_id", "mode", "via", "local_port"],
+        eks: ["cluster", "endpoint", "mode", "via"] }[r.type] || [];
+      for (const k of Object.keys(r)) if (!["name", "type", "account", "group"].includes(k) && !keep.includes(k)) delete r[k];
+      if (r.mode !== "ssm-forward") { delete r.via; delete r.local_port; }
+      if (r.mode === "direct") delete r.mode;
+      if (r.db_auth !== "secret") delete r.secret_id;
+    }
+    return d;
+  }
+
+  async function saveDraft() {
+    try {
+      const out = await api("/api/client", { method: "PUT", body: { client: draftForSave(), original: state.draftOriginal || undefined } });
+      toast("Saved client " + out.client + ".");
+      await load();
+      state.view = "clients";
+      render();
+    } catch (e) {
+      state.draftError = e.message;
+      render();
+      window.scrollTo(0, 0);
+    }
+  }
+
+  function deleteClient(name) {
+    modal({
+      title: "Delete client " + name + "?",
+      text: "This removes its profile file. Your sign-in, favorites and audit log are not changed.",
+      okLabel: "Delete",
+      onOk: async () => {
+        await api("/api/client", { method: "DELETE", body: { client: name } });
+        toast("Deleted client " + name + ".");
+        await load();
+        state.view = "clients";
+        render();
+      },
+    });
+  }
+
+  function importClient() {
+    const file = $("modal-file");
+    file.value = "";
+    file.hidden = false;
+    file.onchange = () => {
+      const f = file.files[0];
+      if (!f) return;
+      if (f.size > 60000) { $("modal-area").value = "That file is too large to be a client profile."; return; }
+      const reader = new FileReader();
+      reader.onload = () => { $("modal-area").value = String(reader.result); };
+      reader.readAsText(f);
+    };
+    const send = async (text, replace) => {
+      const out = await api("/api/client/import", { method: "POST", body: { text, replace } });
+      toast("Imported client " + out.client + ".");
+      await load();
+      state.view = "clients";
+      render();
+    };
+    let confirmReplace = false;
+    modal({
+      title: "Import a client profile",
+      text: "Choose the YAML or JSON file from the client's platform team, or paste its contents.",
+      area: true, placeholder: "version: 1\nclient: acme\n...", okLabel: "Import",
+      onOk: async (text) => {
+        try {
+          await send(text, false);
+        } catch (e) {
+          if (!/already exists/.test(e.message)) throw e;
+          if (!confirmReplace) throw new Error(e.message + ". Click Import again to replace it.");
+          await send(text, true);
+        } finally {
+          confirmReplace = true;
+        }
+      },
+    });
+  }
+
   function showError(msg) {
     $("error").textContent = msg;
     $("error").hidden = !msg;
@@ -1823,19 +2242,26 @@ function uiBrowserApp() {
     try {
       const [data, favs] = await Promise.all([api("/api/clients"), api("/api/favorites")]);
       $("version").textContent = data.version || "";
-      if (data.error) showError(data.error);
+      showError("");
       state.clients = data.clients;
+      state.problems = data.problems || [];
+      state.folder = data.folder || "";
+      state.accounts = [];
+      state.resources = [];
+      if (state.problems.length) showError(state.problems.length + " client file(s) could not be read. Open Clients to see why.");
       for (const c of data.clients) {
         for (const a of c.accounts) state.accounts.push({ client: c.client, account: a });
         for (const r of c.resources) state.resources.push({ client: c.client, account: r.account, res: r });
       }
       state.favorites = new Set(favs);
-      if (!state.favorites.size) state.view = "all";
+      if (!state.favorites.size && state.view === "favorites") state.view = "all";
+      if (state.account && !state.accounts.some((a) => a.account.name === state.account)) state.account = "";
       const sel = $("account");
       sel.replaceChildren(el("option", { value: "" }, "All accounts"));
       for (const { client, account } of state.accounts) {
         sel.append(el("option", { value: account.name }, client + " \u00b7 " + account.name + " (" + (account.env || "no env") + ", " + account.region + ")"));
       }
+      sel.value = state.account;
       render();
     } catch (e) {
       showError("Could not load: " + e.message);
@@ -1912,7 +2338,7 @@ function loadClientsOrSay(io, home) {
     return null;
   }
   if (!clients.length) {
-    io.err(`No client files found. Put your client's file in ${dir}\n`);
+    io.err(`No client profiles yet. Add one in the UI (node wayfinder.cjs ui, then Clients), or put a file in ${dir}\n`);
     return null;
   }
   return clients;
@@ -2090,6 +2516,7 @@ module.exports = {
   VERSION, parseYaml, YamlError, parseClient, validateClient, ValidationError, loadClientFile, loadClientDir,
   findAccount, findResource, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, isPrivateIP,
   doctor, formatReport, createUIHandler, startUI, saveFavorites, loadFavorites, main, UI_SCRIPT,
+  clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
   parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,
 };
 

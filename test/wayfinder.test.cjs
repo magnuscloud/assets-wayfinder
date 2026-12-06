@@ -289,7 +289,7 @@ test("cli: planned commands, no client files, validate", async () => {
   assert.equal((await cli(["kube", "acme-prod", "eks-main"], cliHome())).code, 2);
   const r = await cli(["--home", tmp(), "list"], cliHome());
   assert.equal(r.code, 1);
-  assert.match(r.err, /No client files found/);
+  assert.match(r.err, /No client profiles yet/);
   assert.equal((await cli(["validate", EXAMPLE], cliHome())).code, 0);
 });
 
@@ -566,4 +566,107 @@ test("ui: pasted STS credentials are checked and saved", async () => {
     assert.equal(r.status, 200, JSON.stringify(r.body));
     assert.match(fs.readFileSync(path.join(home, "state", "acme", "aws", "credentials"), "utf8"), /\[acme-prod\]/);
   });
+});
+
+// ---------- client profiles in the UI ----------
+
+async function api2(home, method, p, body) {
+  const handler = w.createUIHandler({ port: 9000, token: TOKEN, home, version: "test",
+    deps: { home, runner: healthy(), net: fakeNet(), getenv: () => undefined, launchTerminal: () => {} } });
+  const server = http.createServer(handler);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    return await new Promise((resolve, reject) => {
+      const r = http.request({ host: "127.0.0.1", port: server.address().port, method, path: p,
+        headers: { Host: "127.0.0.1:9000", Cookie: `wayfinder_session=${TOKEN}`, Origin: ORIGIN, "Content-Type": "application/json",
+          "Content-Length": body === undefined ? 0 : Buffer.byteLength(JSON.stringify(body)) } }, (res) => {
+        let data = "";
+        res.on("data", (c) => { data += c; });
+        res.on("end", () => { try { resolve({ status: res.statusCode, body: JSON.parse(data) }); } catch { resolve({ status: res.statusCode, body: { raw: data } }); } });
+      });
+      r.on("error", reject);
+      r.end(body === undefined ? undefined : JSON.stringify(body));
+    });
+  } finally {
+    server.close();
+  }
+}
+
+const NEW_CLIENT = {
+  client: "globex", auth: { method: "sts", sso: { start_url: "", region: "" } },
+  accounts: [{ name: "globex-prod", id: "333333333333", region: "us-east-1", role: "", env: "prod" }],
+  resources: [{ type: "rds", name: "billing", account: "globex-prod", endpoint: "billing.x.us-east-1.rds.amazonaws.com", port: "5432", engine: "postgres", db_user: "ro", db_auth: "iam", mode: "" }],
+};
+
+test("ui profiles: first run has no clients and no error", async () => {
+  const home = tmp();
+  const r = await api2(home, "GET", "/api/clients");
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.clients, []);
+  assert.deepEqual(r.body.problems, []);
+});
+
+test("ui profiles: add, rename, delete", async () => {
+  const home = tmp();
+  let r = await api2(home, "PUT", "/api/client", { client: NEW_CLIENT });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const file = path.join(home, "clients", "globex.yaml");
+  const saved = w.loadClientFile(file);
+  assert.equal(saved.resources[0].port, 5432);
+  assert.equal(saved.auth.sso, undefined);
+  assert.equal(saved.resources[0].mode, undefined);
+
+  r = await api2(home, "PUT", "/api/client", { client: { ...NEW_CLIENT, client: "globex-corp" }, original: "globex" });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.ok(!fs.existsSync(file));
+  assert.ok(fs.existsSync(path.join(home, "clients", "globex-corp.yaml")));
+
+  r = await api2(home, "DELETE", "/api/client", { client: "globex-corp" });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(fs.readdirSync(path.join(home, "clients")), []);
+});
+
+test("ui profiles: invalid input lists every problem; duplicates are refused", async () => {
+  const home = cliHome();
+  let r = await api2(home, "PUT", "/api/client", { client: { ...NEW_CLIENT, accounts: [{ name: "x", id: "12", region: "nowhere" }] } });
+  assert.equal(r.status, 400);
+  assert.match(r.body.error, /12-digit/);
+  assert.match(r.body.error, /not an AWS region/);
+  r = await api2(home, "PUT", "/api/client", { client: { ...NEW_CLIENT, client: "acme" } });
+  assert.match(r.body.error, /already exists/);
+  r = await api2(home, "PUT", "/api/client", { client: { ...NEW_CLIENT, accounts: [{ ...NEW_CLIENT.accounts[0], name: "acme-prod" }],
+    resources: [{ ...NEW_CLIENT.resources[0], account: "acme-prod" }] } });
+  assert.match(r.body.error, /already used by client acme/);
+});
+
+test("ui profiles: import YAML or JSON, replace only when asked", async () => {
+  const home = tmp();
+  const text = fs.readFileSync(EXAMPLE, "utf8");
+  let r = await api2(home, "POST", "/api/client/import", { text });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.client, "acme");
+  r = await api2(home, "POST", "/api/client/import", { text });
+  assert.equal(r.status, 409);
+  r = await api2(home, "POST", "/api/client/import", { text, replace: true });
+  assert.equal(r.status, 200);
+  r = await api2(home, "POST", "/api/client/import", { text: JSON.stringify({ ...w.parseYaml(text), client: "acme2", accounts: [{ name: "a2", id: "444444444444", region: "eu-west-1", role: "R" }], resources: [] }) });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  r = await api2(home, "POST", "/api/client/import", { text: "client: [bad" });
+  assert.equal(r.status, 400);
+});
+
+test("ui profiles: a broken file is reported, the others still load", async () => {
+  const home = cliHome();
+  fs.writeFileSync(path.join(home, "clients", "broken.yaml"), "version: 1\nclient: Bad Name\n");
+  const r = await api2(home, "GET", "/api/clients");
+  assert.equal(r.body.clients.length, 1);
+  assert.equal(r.body.problems[0].file, "broken.yaml");
+});
+
+test("written YAML round-trips and cannot be broken by values", () => {
+  const c = w.loadClientFile(EXAMPLE);
+  c.resources[0].group = 'Web "tier"\nclient: evil # x';
+  const back = w.parseClient(w.clientToYaml(c));
+  assert.equal(back.client, "acme");
+  assert.equal(back.resources[0].group, c.resources[0].group);
 });

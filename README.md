@@ -56,8 +56,9 @@ cd assets-wayfinder
 node wayfinder.cjs version
 ```
 
-**3. Add your client file.** Use the file from the client's platform team,
-or start from the example and edit the account IDs, roles and resources:
+**3. Add your client profile.** The easiest way is in the UI: run
+`node wayfinder.cjs ui`, then **Add client** (or **Import file** for a file
+from the client's platform team). You can also copy a file in by hand:
 
 ```powershell
 New-Item -ItemType Directory -Force "$HOME\.wayfinder\clients" | Out-Null
@@ -137,7 +138,16 @@ The UI is local and locked down:
 - A strict Content Security Policy allows only the UI's own script.
 - The UI never sees credentials. It calls the same code as the CLI.
 
-## Client files
+## Client profiles
+
+Open **Clients** in the UI to add, edit, import or delete client profiles.
+The form covers the sign-in method (org SSO with start URL and region, or
+pasted STS credentials), AWS accounts (name, ID, region, role, environment)
+and resources (EC2, RDS, EKS, with direct or SSM-forward connections). Every
+save is validated and written as `<home>/clients/<client>.yaml`, so the same
+file works from the CLI and can be shared with teammates.
+
+![Editing a client profile](docs/ui-client-editor.png)
 
 See [examples/acme.yaml](examples/acme.yaml) for a complete, commented file.
 Files go in `<home>/clients/` and may be `.yaml` or `.json`.
