@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -509,6 +509,20 @@ const systemRunner = {
   },
 };
 
+// Runs a tool attached to this terminal (shells, tunnels, SSO sign-in).
+// Ctrl+C goes to the tool; Wayfinder waits for it to finish.
+systemRunner.interactive = function interactive(envOverrides, name, args) {
+  const file = lookPath(name);
+  if (!file) return Promise.reject(new Error(`${name} not found`));
+  return new Promise((resolve, reject) => {
+    const ignore = () => {};
+    process.on("SIGINT", ignore);
+    const child = childProcess.spawn(file, args, { env: mergeEnv(process.env, envOverrides), stdio: "inherit" });
+    child.on("error", (e) => { process.removeListener("SIGINT", ignore); reject(e); });
+    child.on("close", (code) => { process.removeListener("SIGINT", ignore); resolve(code === null ? 1 : code); });
+  });
+};
+
 // The real network. Uses the operating system's resolver, so results match
 // what the AWS CLI and kubectl will see.
 const systemNet = {
@@ -663,7 +677,7 @@ async function doctor(deps, client, account, resource) {
         hint: "SSO sign-in needs this host. If your browser reaches it through a proxy, set HTTPS_PROXY for the AWS CLI too" });
     }
   }
-  const login = `Sign in with \`node wayfinder.cjs login ${account.name}\` (coming next; see the README for the interim command)`;
+  const login = `Sign in with: node wayfinder.cjs login ${account.name}`;
   let signedIn = false;
   let out = null;
   try { out = await deps.runner.run(env, "aws", ["sts", "get-caller-identity", "--output", "json"]); } catch { out = null; }
@@ -794,6 +808,343 @@ function formatReport(report) {
   }
   lines.push("", `${countStatus(report, PASS)} passed, ${countStatus(report, WARN)} warnings, ${countStatus(report, FAIL)} failed, ${countStatus(report, SKIP)} skipped`);
   return lines.join("\n") + "\n";
+}
+
+// ---------------------------------------------------------------------------
+// 5b. Connect: sign-in, shell and database access
+//
+// login  signs in to a client: org SSO through `aws sso login`, or
+//        temporary STS credentials pasted from the client's SSO portal.
+//        Pasted credentials go only into the client's isolated credentials
+//        file. Long-lived access keys (AKIA...) are refused.
+// ssh    opens an SSM Session Manager shell. No SSH keys, no inbound ports.
+// db     opens an SSM port-forward to a database (ssm-forward mode), or
+//        prints how to reach it directly (direct mode), and fetches an IAM
+//        auth token or the Secrets Manager password.
+// Production accounts need a reason, and every connection is written to
+// <home>/audit.log.
+// ---------------------------------------------------------------------------
+
+const STS_KEYS = {
+  AWS_ACCESS_KEY_ID: "aws_access_key_id",
+  AWS_SECRET_ACCESS_KEY: "aws_secret_access_key",
+  AWS_SESSION_TOKEN: "aws_session_token",
+};
+
+// Reads credentials in any of the formats the AWS SSO portal offers:
+// PowerShell ($Env:AWS_ACCESS_KEY_ID="..."), Command Prompt (SET ...=...),
+// macOS/Linux (export ...=...) or the credentials-file block
+// (aws_access_key_id = ...).
+function parseStsCredentials(text) {
+  const found = {};
+  for (const line of String(text).split(/\r?\n/)) {
+    const m = /^\s*(?:\$env:|export\s+|set\s+)?([A-Za-z_]+)\s*[=:]\s*["']?([^"'\s;]+)["']?\s*;?\s*$/i.exec(line);
+    if (!m) continue;
+    const name = m[1].toUpperCase();
+    if (STS_KEYS[name]) found[name] = m[2];
+  }
+  const missing = Object.keys(STS_KEYS).filter((k) => !found[k]);
+  if (missing.length) throw new Error(`missing ${missing.join(", ")}. Paste all three lines from the SSO portal.`);
+  if (/^AKIA/.test(found.AWS_ACCESS_KEY_ID)) {
+    throw new Error("this is a long-lived access key (AKIA...). Wayfinder only accepts temporary STS credentials (ASIA...).");
+  }
+  if (!/^ASIA[A-Z0-9]{12,}$/.test(found.AWS_ACCESS_KEY_ID)) throw new Error("AWS_ACCESS_KEY_ID does not look like a temporary access key (ASIA...)");
+  if (!/^[A-Za-z0-9/+=]{30,}$/.test(found.AWS_SECRET_ACCESS_KEY)) throw new Error("AWS_SECRET_ACCESS_KEY does not look right");
+  if (!/^[A-Za-z0-9/+=]{50,}$/.test(found.AWS_SESSION_TOKEN)) throw new Error("AWS_SESSION_TOKEN does not look right");
+  return found;
+}
+
+// Replaces (or with values null, removes) one profile's section in an INI
+// credentials file, keeping the rest.
+function upsertIniSection(text, section, values) {
+  const out = [];
+  let skipping = false;
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const m = /^\s*\[([^\]]+)\]\s*$/.exec(line);
+    if (m) skipping = m[1].trim() === section;
+    if (!skipping) out.push(line);
+  }
+  while (out.length && out[out.length - 1].trim() === "") out.pop();
+  if (!values) return out.length ? out.join("\n") + "\n" : "";
+  if (out.length) out.push("");
+  out.push(`[${section}]`);
+  for (const [k, v] of Object.entries(values)) out.push(`${k} = ${v}`);
+  return out.join("\n") + "\n";
+}
+
+function writeStsCredentials(home, client, account, creds) {
+  const p = writeAwsConfig(home, client);
+  let existing = "";
+  try { existing = fs.readFileSync(p.credentials, "utf8"); } catch { /* first time */ }
+  const values = {};
+  for (const [envName, iniName] of Object.entries(STS_KEYS)) values[iniName] = creds[envName];
+  const tmp = p.credentials + ".tmp";
+  fs.writeFileSync(tmp, upsertIniSection(existing, account.name, values), { mode: 0o600 });
+  fs.renameSync(tmp, p.credentials);
+  return p;
+}
+
+function removeStsCredentials(home, client, account) {
+  const p = awsPaths(home, client);
+  let existing;
+  try { existing = fs.readFileSync(p.credentials, "utf8"); } catch { return; }
+  fs.writeFileSync(p.credentials, upsertIniSection(existing, account.name, null), { mode: 0o600 });
+}
+
+// Checks who the account's profile is signed in as.
+// Resolves { ok, arn, reason }.
+async function whoAmI(deps, client, account) {
+  const env = awsEnv(writeAwsConfig(deps.home, client), account);
+  let out;
+  try {
+    out = await deps.runner.run(env, "aws", ["sts", "get-caller-identity", "--output", "json"]);
+  } catch (e) {
+    return { ok: false, reason: /aws not found/.test(e.message) ? "AWS CLI not found" : e.message };
+  }
+  if (out.code !== 0) {
+    const msg = out.stderr.trim();
+    if (containsAny(msg, "expired", "ExpiredToken")) return { ok: false, reason: "session expired" };
+    if (containsAny(msg, "Unable to locate credentials", "Error loading SSO Token", "not found or is invalid")) return { ok: false, reason: "not signed in" };
+    return { ok: false, reason: firstLine(msg) };
+  }
+  let id = {};
+  try { id = JSON.parse(out.stdout); } catch { /* treated as unknown */ }
+  if (id.Account && id.Account !== account.id) return { ok: false, reason: `signed in to account ${id.Account}, not ${account.id}` };
+  return { ok: true, arn: id.Arn || "unknown identity" };
+}
+
+function auditLog(home, entry) {
+  let user = "unknown";
+  try { user = os.userInfo().username; } catch { /* keep unknown */ }
+  const line = JSON.stringify({ time: new Date().toISOString(), user, ...entry }) + "\n";
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+  fs.appendFileSync(path.join(home, "audit.log"), line, { mode: 0o600 });
+}
+
+const REASON_MAX = 200;
+function cleanReason(r) {
+  return String(r || "").replace(/[\r\n\t]+/g, " ").trim().slice(0, REASON_MAX);
+}
+
+// Copies text to the clipboard without showing it on screen. Resolves true
+// when a clipboard tool was found.
+function copyToClipboard(text) {
+  let cmd;
+  let args = [];
+  if (IS_WINDOWS) cmd = "clip";
+  else if (process.platform === "darwin") cmd = "pbcopy";
+  else if (lookPath("xclip")) [cmd, args] = ["xclip", ["-selection", "clipboard"]];
+  else if (lookPath("wl-copy")) cmd = "wl-copy";
+  const file = cmd && lookPath(cmd);
+  if (!file) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const child = childProcess.spawn(file, args, { stdio: ["pipe", "ignore", "ignore"], windowsHide: true });
+    child.on("error", () => resolve(false));
+    child.on("close", (code) => resolve(code === 0));
+    child.stdin.end(text);
+  });
+}
+
+function portFree(port) {
+  return new Promise((resolve) => {
+    const s = net.createServer();
+    s.once("error", () => resolve(false));
+    s.listen(port, "127.0.0.1", () => s.close(() => resolve(true)));
+  });
+}
+
+async function pickLocalPort(res) {
+  const wanted = res.local_port || (res.port + 10000 <= 65535 ? res.port + 10000 : 0);
+  if (wanted && await portFree(wanted)) return wanted;
+  if (res.local_port) throw new Error(`local port ${res.local_port} is in use; close what uses it or change local_port`);
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.once("error", reject);
+    s.listen(0, "127.0.0.1", () => {
+      const p = s.address().port;
+      s.close(() => resolve(p));
+    });
+  });
+}
+
+function connectionHints(res, host, port, user) {
+  const u = user || "<user>";
+  const engine = String(res.engine || "").toLowerCase();
+  if (engine.startsWith("postgres") || engine === "aurora-postgresql") {
+    return [`psql "host=${host} port=${port} user=${u} dbname=postgres sslmode=require"`];
+  }
+  if (engine.startsWith("mysql") || engine.startsWith("mariadb") || engine === "aurora-mysql") {
+    return [`mysql -h ${host} -P ${port} -u ${u} -p --ssl-mode=REQUIRED`];
+  }
+  return [`Connect your database client to ${host}:${port} as ${u}`];
+}
+
+// Fetches database credentials. Resolves { user, password, kind }.
+async function dbCredentials(deps, env, account, res) {
+  if (res.db_auth === "secret") {
+    const out = await deps.runner.run(env, "aws", ["secretsmanager", "get-secret-value", "--secret-id", res.secret_id,
+      "--query", "SecretString", "--output", "text"]);
+    if (out.code !== 0) throw new Error(`could not read secret ${res.secret_id}: ${firstLine(out.stderr)}`);
+    const raw = out.stdout.trim();
+    let user = res.db_user;
+    let password = raw;
+    try {
+      const s = JSON.parse(raw);
+      user = s.username || user;
+      password = s.password || "";
+    } catch { /* plain-text secret */ }
+    return { user, password, kind: "Secrets Manager password" };
+  }
+  if (!res.db_user) throw new Error(`add db_user to ${res.name} in the client file to use IAM database authentication`);
+  const out = await deps.runner.run(env, "aws", ["rds", "generate-db-auth-token", "--hostname", res.endpoint,
+    "--port", String(res.port), "--username", res.db_user, "--region", account.region]);
+  if (out.code !== 0) throw new Error(`could not create an IAM auth token: ${firstLine(out.stderr)}`);
+  return { user: res.db_user, password: out.stdout.trim(), kind: "IAM auth token (valid for 15 minutes)" };
+}
+
+// Asks for a reason on production accounts and writes the audit log.
+// Resolves false when the user gives no reason.
+async function confirmAndAudit(deps, io, opts, client, account, res, action) {
+  if (opts.audited) return true; // the UI already asked and logged
+  let reason = "";
+  if (isProd(account)) {
+    io.out(`\n${account.name} is a PRODUCTION account.\n`);
+    reason = cleanReason(opts.reason || await io.prompt("Reason or ticket for this connection: "));
+    if (!reason) {
+      io.err("A reason is required for production. Nothing was opened.\n");
+      return false;
+    }
+  }
+  auditLog(deps.home, { client: client.client, account: account.name, resource: res ? res.name : undefined, action, reason: reason || undefined });
+  return true;
+}
+
+async function ensureSignedIn(deps, io, client, account) {
+  const who = await whoAmI(deps, client, account);
+  if (who.ok) return true;
+  if (client.auth.method === AUTH_SSO) {
+    io.out(`Not signed in to ${account.name} (${who.reason}). Starting SSO sign-in...\n`);
+    return (await login(deps, io, client, account)) === 0;
+  }
+  io.err(`Not signed in to ${account.name} (${who.reason}). Run: node wayfinder.cjs login ${account.name}\n`);
+  return false;
+}
+
+async function login(deps, io, client, account) {
+  if (client.auth.method === AUTH_SSO) {
+    const env = awsEnv(writeAwsConfig(deps.home, client), account);
+    io.out(`Signing in to ${client.client} through SSO. A browser window will open; approve the request there.\n`);
+    const code = await deps.runner.interactive(env, "aws", ["sso", "login", "--sso-session", ssoSessionName(client)]);
+    if (code !== 0) {
+      io.err("SSO sign-in did not finish. Run doctor to check the sign-in hosts.\n");
+      return 1;
+    }
+  } else {
+    io.out("Paste the temporary credentials for this account from the client's SSO portal\n" +
+      "(any format: PowerShell, Command Prompt, macOS/Linux or credentials file), then press Enter on an empty line:\n");
+    let creds;
+    try {
+      creds = parseStsCredentials(await io.readBlock());
+    } catch (e) {
+      io.err(`Could not read the credentials: ${e.message}\n`);
+      return 1;
+    }
+    writeStsCredentials(deps.home, client, account, creds);
+  }
+  const who = await whoAmI(deps, client, account);
+  if (!who.ok) {
+    if (client.auth.method === AUTH_STS) removeStsCredentials(deps.home, client, account);
+    io.err(`Sign-in check failed: ${who.reason}\n`);
+    return 1;
+  }
+  io.out(`Signed in to ${account.name} as ${who.arn}\n`);
+  return 0;
+}
+
+async function sshCommand(deps, io, opts, client, account, res) {
+  if (res.type !== "ec2") {
+    io.err(`${res.name} is ${res.type.toUpperCase()}; ssh works with EC2 instances. Use db for databases.\n`);
+    return 2;
+  }
+  if (!await confirmAndAudit(deps, io, opts, client, account, res, "ssh")) return 1;
+  if (!await ensureSignedIn(deps, io, client, account)) return 1;
+  const env = awsEnv(writeAwsConfig(deps.home, client), account);
+  io.out(`Opening a shell on ${res.name} (${res.instance_id}) in ${account.name}. Type exit to close it.\n`);
+  const code = await deps.runner.interactive(env, "aws", ["ssm", "start-session", "--target", res.instance_id]);
+  if (code !== 0) io.err(`The session ended with an error. Run: node wayfinder.cjs doctor ${account.name} ${res.name}\n`);
+  return code === 0 ? 0 : 1;
+}
+
+async function dbCommand(deps, io, opts, client, account, res) {
+  if (res.type !== "rds") {
+    io.err(`${res.name} is ${res.type.toUpperCase()}; db works with RDS databases.\n`);
+    return 2;
+  }
+  if (!await confirmAndAudit(deps, io, opts, client, account, res, "db")) return 1;
+  if (!await ensureSignedIn(deps, io, client, account)) return 1;
+  const env = awsEnv(writeAwsConfig(deps.home, client), account);
+
+  const tunnel = modeOf(res) === MODE_SSM_FORWARD;
+  const host = tunnel ? "localhost" : res.endpoint;
+  const port = tunnel ? await pickLocalPort(res) : res.port;
+
+  let creds = null;
+  try {
+    creds = await dbCredentials(deps, env, account, res);
+  } catch (e) {
+    io.err(`Note: ${e.message}\n`);
+  }
+
+  io.out(`\nDatabase ${res.name} (${res.engine || "rds"})\n  Host: ${host}\n  Port: ${port}\n  User: ${(creds && creds.user) || res.db_user || "<your database user>"}\n`);
+  if (creds && creds.password) {
+    if (opts.showPassword) {
+      io.out(`  Password: ${creds.password}\n`);
+    } else if (await (deps.copyToClipboard || copyToClipboard)(creds.password)) {
+      io.out(`  Password: copied to your clipboard (${creds.kind})\n`);
+    } else {
+      io.out(`  Password: run again with --show-password to print it (${creds.kind})\n`);
+    }
+  }
+  for (const h of connectionHints(res, host, port, creds && creds.user)) io.out(`  Example: ${h}\n`);
+
+  if (!tunnel) {
+    io.out("\nThis database is reached directly over the private network; no tunnel is needed.\n");
+    return 0;
+  }
+  io.out(`\nOpening a tunnel through ${res.via}. Keep this window open while you work; press Ctrl+C to close the tunnel.\n\n`);
+  const code = await deps.runner.interactive(env, "aws", ["ssm", "start-session", "--target", res.via,
+    "--document-name", "AWS-StartPortForwardingSessionToRemoteHost",
+    "--parameters", `host=${res.endpoint},portNumber=${res.port},localPortNumber=${port}`]);
+  if (code !== 0) io.err(`The tunnel closed with an error. Run: node wayfinder.cjs doctor ${account.name} ${res.name}\n`);
+  return code === 0 ? 0 : 1;
+}
+
+// Opens a new terminal window running a Wayfinder command, for the UI's
+// Connect buttons. Arguments are restricted to names and flags, so nothing
+// in them can be interpreted by the shell that starts the window.
+const SAFE_ARG = /^[A-Za-z0-9][A-Za-z0-9._-]*$|^--[a-z-]+$/;
+function launchTerminal(args, env) {
+  for (const a of args) if (!SAFE_ARG.test(a)) throw new Error(`refusing to launch with argument ${JSON.stringify(a)}`);
+  const node = process.execPath;
+  const script = __filename;
+  let child;
+  if (IS_WINDOWS) {
+    const q = (s) => `"${s}"`;
+    const line = `"start "Wayfinder" ${q(node)} ${q(script)} ${args.map(q).join(" ")}"`;
+    child = childProcess.spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", line],
+      { windowsVerbatimArguments: true, detached: true, stdio: "ignore", env });
+  } else if (process.platform === "darwin") {
+    const sh = (s) => `'${s.replace(/'/g, "'\\''")}'`;
+    const cmd = `WAYFINDER_HOME=${sh(env.WAYFINDER_HOME)} ${sh(node)} ${sh(script)} ${args.join(" ")}`;
+    child = childProcess.spawn("osascript", ["-e", `tell application "Terminal" to do script ${JSON.stringify(cmd)}`, "-e", 'tell application "Terminal" to activate'],
+      { detached: true, stdio: "ignore", env });
+  } else {
+    const term = lookPath("x-terminal-emulator") || lookPath("gnome-terminal") || lookPath("xterm");
+    if (!term) throw new Error("no terminal program found; run the command yourself: node wayfinder.cjs " + args.join(" "));
+    child = childProcess.spawn(term, ["-e", node, script, ...args], { detached: true, stdio: "ignore", env });
+  }
+  child.on("error", () => {});
+  child.unref();
 }
 
 // ---------------------------------------------------------------------------
@@ -966,6 +1317,54 @@ function createUIHandler(opts) {
           }
           return json(res, 200, await doctor(opts.deps, found.client, found.account, resource));
         }
+        case "POST /api/whoami":
+        case "POST /api/login":
+        case "POST /api/credentials":
+        case "POST /api/connect": {
+          let body;
+          try { body = await readJSON(req); } catch (e) { return json(res, 400, { error: e.message }); }
+          if (!isObj(body) || typeof body.account !== "string") return json(res, 400, { error: "account is required" });
+          let found;
+          try { found = findAccount(loadClientDir(clientsDir), body.account); } catch (e) { return json(res, 404, { error: e.message }); }
+          const { client, account } = found;
+          const deps = opts.deps;
+          const launch = deps.launchTerminal || launchTerminal;
+          const termEnv = { ...process.env, WAYFINDER_HOME: opts.home };
+
+          if (route === "POST /api/whoami") return json(res, 200, await whoAmI(deps, client, account));
+
+          if (route === "POST /api/login") {
+            if (client.auth.method !== AUTH_SSO) return json(res, 400, { error: "this client signs in with pasted credentials", paste: true });
+            try { launch(["login", account.name, "--pause"], termEnv); } catch (e) { return json(res, 500, { error: e.message }); }
+            return json(res, 200, { ok: true, message: "A terminal window opened for SSO sign-in. Approve the request in your browser, then check again." });
+          }
+
+          if (route === "POST /api/credentials") {
+            if (client.auth.method !== AUTH_STS) return json(res, 400, { error: "this client signs in with SSO" });
+            let creds;
+            try { creds = parseStsCredentials(body.text); } catch (e) { return json(res, 400, { error: e.message }); }
+            writeStsCredentials(opts.home, client, account, creds);
+            const who = await whoAmI(deps, client, account);
+            if (!who.ok) {
+              removeStsCredentials(opts.home, client, account);
+              return json(res, 400, { error: `Sign-in check failed: ${who.reason}` });
+            }
+            return json(res, 200, who);
+          }
+
+          // POST /api/connect
+          const target = findResource(client, account.name, String(body.resource || ""));
+          if (!target) return json(res, 404, { error: `no resource named "${body.resource}" in account ${account.name}` });
+          const action = { ec2: "ssh", rds: "db" }[target.type];
+          if (!action) return json(res, 400, { error: "EKS connections arrive in the next release" });
+          const reason = cleanReason(body.reason);
+          if (isProd(account) && !reason) return json(res, 400, { error: "a reason is required for production", needsReason: true });
+          auditLog(opts.home, { client: client.client, account: account.name, resource: target.name, action, reason: reason || undefined, via: "ui" });
+          try { launch([action, account.name, target.name, "--audited", "--pause"], termEnv); } catch (e) { return json(res, 500, { error: e.message }); }
+          return json(res, 200, { ok: true, action,
+            message: action === "ssh" ? `Opened a terminal window with a shell on ${target.name}.`
+              : `Opened a terminal window for ${target.name}. It shows the host, port and password, and keeps any tunnel open.` });
+        }
         default:
           return text(res, 404, "not found");
       }
@@ -1019,8 +1418,21 @@ const UI_HTML = `<!DOCTYPE html>
   <div class="brand"><span class="mark" aria-hidden="true">&#9670;</span> Wayfinder <span id="version" class="version"></span></div>
   <label class="account"><span class="sr">Account</span><select id="account"></select></label>
   <input id="search" type="search" placeholder="Search resources" aria-label="Search resources">
+  <span id="signin-status" class="signin-status"></span>
+  <button id="signin" class="btn" hidden>Sign in</button>
   <button id="doctor-account" class="btn">Run doctor</button>
 </header>
+<div id="toast" class="toast" hidden role="status"></div>
+<div id="modal" class="modal" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <h2 id="modal-title"></h2>
+    <p id="modal-text"></p>
+    <input id="modal-input" type="text" maxlength="200" hidden>
+    <textarea id="modal-area" rows="7" spellcheck="false" hidden></textarea>
+    <div id="modal-error" class="error" hidden></div>
+    <div class="modal-actions"><button id="modal-cancel" class="btn">Cancel</button><button id="modal-ok" class="btn primary">OK</button></div>
+  </div>
+</div>
 <div id="prod-banner" class="prod-banner" hidden>Production account. Connections will ask for a reason before they start.</div>
 <div class="layout">
   <nav class="rail" aria-label="Views">
@@ -1069,7 +1481,6 @@ body { margin: 0; background: var(--bg); }
 .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
 .btn.primary:hover:not(:disabled) { color: #fff; filter: brightness(1.1); }
 .btn.ghost { border-color: transparent; background: transparent; }
-.topbar .btn { margin-left: auto; }
 .prod-banner { background: var(--prod); color: #fff; padding: 6px 16px; font-weight: 600; }
 .layout { display: grid; grid-template-columns: 210px 1fr auto; min-height: calc(100vh - 52px); }
 .rail { background: var(--surface); border-right: 1px solid var(--line); padding: 12px 8px; display: flex; flex-direction: column; gap: 2px; }
@@ -1109,6 +1520,18 @@ h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: v
 .check .why { color: var(--muted); }
 .check .hint { margin-top: 3px; color: var(--text); background: #fff6e0; border-radius: 4px; padding: 4px 6px; }
 .spinner { color: var(--muted); }
+.topbar .signin-status { margin-left: auto; font-size: 12px; color: #aab3c5; white-space: nowrap; }
+.topbar .signin-status.ok { color: #7fd6a2; }
+.toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: #1d2330; color: #fff; padding: 10px 16px; border-radius: 8px; max-width: 640px; z-index: 20; box-shadow: 0 4px 16px rgba(0,0,0,.2); }
+.toast.bad { background: var(--fail); }
+.modal { position: fixed; inset: 0; background: rgba(20,24,33,.45); display: flex; align-items: center; justify-content: center; z-index: 10; }
+.modal[hidden] { display: none; }
+.modal-box { background: var(--surface); border-radius: 10px; padding: 20px 22px; width: 520px; max-width: calc(100vw - 32px); box-shadow: 0 12px 40px rgba(0,0,0,.25); }
+.modal-box h2 { margin: 0 0 8px; font-size: 17px; }
+.modal-box p { color: var(--muted); margin: 0 0 12px; }
+.modal-box input, .modal-box textarea { width: 100%; font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; }
+.modal-box textarea { font-family: Consolas, "SF Mono", monospace; font-size: 12px; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
 `;
 
 // The browser script. It is written as a normal function so it is easy to
@@ -1117,7 +1540,7 @@ h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: v
 // never as HTML.
 function uiBrowserApp() {
   const state = {
-    accounts: [], resources: [], favorites: new Set(),
+    clients: [], accounts: [], resources: [], favorites: new Set(),
     account: "", view: "favorites", search: "", health: {},
   };
   const TYPE_LABEL = { ec2: "EC2 instances", rds: "RDS databases", eks: "EKS clusters" };
@@ -1220,7 +1643,119 @@ function uiBrowserApp() {
         el("button", { class: "star" + (fav ? " on" : ""), title: fav ? "Remove from favorites" : "Add to favorites",
           "aria-pressed": fav ? "true" : "false", onclick: () => toggleFavorite(k) }, fav ? "\u2605" : "\u2606"),
         el("button", { class: "btn", onclick: () => runDoctor(r.account, r.res.name) }, "Diagnose"),
-        el("button", { class: "btn primary", disabled: true, title: "Coming in the next release" }, CONNECT_LABEL[r.res.type])));
+        r.res.type === "eks"
+          ? el("button", { class: "btn primary", disabled: true, title: "EKS connections arrive in the next release" }, CONNECT_LABEL[r.res.type])
+          : el("button", { class: "btn primary", onclick: () => connect(r) }, CONNECT_LABEL[r.res.type])));
+  }
+
+  function toast(msg, bad) {
+    const t = $("toast");
+    t.textContent = msg;
+    t.className = "toast" + (bad ? " bad" : "");
+    t.hidden = false;
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(() => { t.hidden = true; }, 7000);
+  }
+
+  // Shows a dialog. onOk receives the typed value and may throw to keep the
+  // dialog open with an error.
+  function modal({ title, text, input, area, placeholder, okLabel, onOk }) {
+    $("modal-title").textContent = title;
+    $("modal-text").textContent = text || "";
+    const field = input ? $("modal-input") : area ? $("modal-area") : null;
+    $("modal-input").hidden = !input;
+    $("modal-area").hidden = !area;
+    for (const f of [$("modal-input"), $("modal-area")]) { f.value = ""; f.placeholder = placeholder || ""; }
+    $("modal-error").hidden = true;
+    $("modal-ok").textContent = okLabel || "OK";
+    $("modal").hidden = false;
+    if (field) field.focus();
+    const close = () => { $("modal").hidden = true; $("modal-ok").onclick = null; };
+    $("modal-cancel").onclick = close;
+    $("modal-ok").onclick = async () => {
+      $("modal-ok").disabled = true;
+      try {
+        await onOk(field ? field.value : "");
+        close();
+      } catch (e) {
+        $("modal-error").textContent = e.message;
+        $("modal-error").hidden = false;
+      } finally {
+        $("modal-ok").disabled = false;
+      }
+    };
+  }
+
+  async function connect(r) {
+    const acct = accountOf(r);
+    const go = async (reason) => {
+      const out = await api("/api/connect", { method: "POST", body: { account: r.account, resource: r.res.name, reason } });
+      toast(out.message);
+    };
+    if (!isProd(acct)) {
+      try { await go(""); } catch (e) { toast(e.message, true); }
+      return;
+    }
+    modal({
+      title: "Connect to production",
+      text: r.res.name + " is in " + r.account + ", a production account. Enter the reason or ticket for this connection. It is saved in your local audit log.",
+      input: true, placeholder: "e.g. INC-1234 checking failed orders", okLabel: CONNECT_LABEL[r.res.type],
+      onOk: async (reason) => {
+        if (!reason.trim()) throw new Error("A reason is required for production.");
+        await go(reason.trim());
+      },
+    });
+  }
+
+  async function refreshSignIn() {
+    const status = $("signin-status");
+    const btn = $("signin");
+    status.textContent = "";
+    status.className = "signin-status";
+    btn.hidden = !state.account;
+    if (!state.account) return;
+    const asked = state.account;
+    status.textContent = "Checking sign-in\u2026";
+    try {
+      const who = await api("/api/whoami", { method: "POST", body: { account: asked } });
+      if (asked !== state.account) return;
+      if (who.ok) {
+        status.textContent = "Signed in: " + who.arn.split("/").slice(-2).join("/");
+        status.className = "signin-status ok";
+        btn.textContent = "Sign in again";
+      } else {
+        status.textContent = "Not signed in (" + who.reason + ")";
+        btn.textContent = "Sign in";
+      }
+    } catch (e) {
+      status.textContent = "";
+    }
+  }
+
+  async function signIn() {
+    const entry = state.accounts.find((a) => a.account.name === state.account);
+    if (!entry) return;
+    const client = state.clients.find((c) => c.client === entry.client);
+    if (client && client.auth === "sts") {
+      modal({
+        title: "Sign in to " + state.account,
+        text: "Paste the temporary credentials for this account from the client's SSO portal. Any format works: PowerShell, Command Prompt, macOS/Linux or the credentials-file block. They are saved only in Wayfinder's folder for this client and expire on their own.",
+        area: true, placeholder: "$Env:AWS_ACCESS_KEY_ID=\"ASIA...\"\n$Env:AWS_SECRET_ACCESS_KEY=\"...\"\n$Env:AWS_SESSION_TOKEN=\"...\"",
+        okLabel: "Sign in",
+        onOk: async (text) => {
+          const who = await api("/api/credentials", { method: "POST", body: { account: state.account, text } });
+          toast("Signed in as " + who.arn);
+          refreshSignIn();
+        },
+      });
+      return;
+    }
+    try {
+      const out = await api("/api/login", { method: "POST", body: { account: state.account } });
+      toast(out.message);
+    } catch (e) {
+      toast(e.message, true);
+    }
   }
 
   async function toggleFavorite(k) {
@@ -1289,6 +1824,7 @@ function uiBrowserApp() {
       const [data, favs] = await Promise.all([api("/api/clients"), api("/api/favorites")]);
       $("version").textContent = data.version || "";
       if (data.error) showError(data.error);
+      state.clients = data.clients;
       for (const c of data.clients) {
         for (const a of c.accounts) state.accounts.push({ client: c.client, account: a });
         for (const r of c.resources) state.resources.push({ client: c.client, account: r.account, res: r });
@@ -1307,7 +1843,9 @@ function uiBrowserApp() {
   }
 
   for (const b of document.querySelectorAll(".nav")) b.addEventListener("click", () => { state.view = b.dataset.view; render(); });
-  $("account").addEventListener("change", (e) => { state.account = e.target.value; render(); });
+  $("account").addEventListener("change", (e) => { state.account = e.target.value; render(); refreshSignIn(); });
+  $("signin").addEventListener("click", signIn);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("modal").hidden = true; });
   $("search").addEventListener("input", (e) => { state.search = e.target.value; render(); });
   $("doctor-account").addEventListener("click", () => state.account && runDoctor(state.account));
   $("panel-close").addEventListener("click", () => { $("panel").hidden = true; });
@@ -1326,6 +1864,9 @@ Usage:
   node wayfinder.cjs <command> [arguments]
 
 Commands:
+  login <account>                  Sign in (org SSO, or paste temporary STS credentials)
+  ssh <account> <resource>         Open a shell on an EC2 instance through SSM
+  db <account> <resource>          Reach an RDS database (tunnel if needed) and copy its password
   list [account]                   Show accounts and resources from your client files
   doctor [--json] <account> [resource]
                                    Check every step of the connection path
@@ -1333,7 +1874,11 @@ Commands:
   validate <file>...               Check client files (for platform teams)
   version                          Print the version
 
-Coming next: login, ssh, db, kube.
+Options for ssh and db:
+  --reason "<ticket>"              Reason for production connections (asked if missing)
+  --show-password                  db: print the password instead of copying it
+
+Coming next: kube.
 
 Global option (before the command):
   --home <dir>   Wayfinder folder (default: WAYFINDER_HOME, or .wayfinder in your user folder)
@@ -1391,7 +1936,8 @@ async function main(argv, io) {
   const cmd = args.shift();
   if (!cmd) { io.err(USAGE); return 2; }
   const home = () => resolveHome(io, homeFlag);
-  const deps = () => ({ home: home(), runner: io.runner, net: io.net, getenv: io.getenv });
+  const deps = () => ({ home: home(), runner: io.runner, net: io.net, getenv: io.getenv,
+    launchTerminal: io.launchTerminal, copyToClipboard: io.copyToClipboard });
 
   switch (cmd) {
     case "version":
@@ -1490,9 +2036,48 @@ async function main(argv, io) {
 
     case "login":
     case "ssh":
-    case "db":
+    case "db": {
+      const flags = { reason: "", showPassword: false, audited: false, pause: false };
+      const pos = [];
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        if (a === "--reason") flags.reason = args[++i] || "";
+        else if (a.startsWith("--reason=")) flags.reason = a.slice(9);
+        else if (a === "--show-password" && cmd === "db") flags.showPassword = true;
+        else if (a === "--audited") flags.audited = true;
+        else if (a === "--pause") flags.pause = true;
+        else if (a.startsWith("-")) { io.err(`unknown option ${a}\n`); return 2; }
+        else pos.push(a);
+      }
+      const need = cmd === "login" ? 1 : 2;
+      if (pos.length !== need) {
+        io.err(cmd === "login" ? "usage: node wayfinder.cjs login <account>\n"
+          : `usage: node wayfinder.cjs ${cmd} <account> <resource> [--reason "ticket"]${cmd === "db" ? " [--show-password]" : ""}\n`);
+        return 2;
+      }
+      const clients = loadClientsOrSay(io, home());
+      if (!clients) return 1;
+      let code;
+      try {
+        const { client, account } = findAccount(clients, pos[0]);
+        if (cmd === "login") {
+          code = await login(deps(), io, client, account);
+        } else {
+          const res = findResource(client, account.name, pos[1]);
+          if (!res) throw new Error(`no resource named "${pos[1]}" in account ${account.name}`);
+          code = cmd === "ssh" ? await sshCommand(deps(), io, flags, client, account, res)
+            : await dbCommand(deps(), io, flags, client, account, res);
+        }
+      } catch (e) {
+        io.err(e.message + "\n");
+        code = 1;
+      }
+      if (flags.pause && code !== 0) await io.prompt("\nPress Enter to close this window.");
+      return code;
+    }
+
     case "kube":
-      io.err(`wayfinder ${cmd} is not available yet. It is planned for the next release.\n`);
+      io.err("wayfinder kube is not available yet. It is planned for the next release.\n");
       return 2;
 
     default:
@@ -1505,6 +2090,7 @@ module.exports = {
   VERSION, parseYaml, YamlError, parseClient, validateClient, ValidationError, loadClientFile, loadClientDir,
   findAccount, findResource, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, isPrivateIP,
   doctor, formatReport, createUIHandler, startUI, saveFavorites, loadFavorites, main, UI_SCRIPT,
+  parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,
 };
 
 if (require.main === module) {
@@ -1521,6 +2107,23 @@ if (require.main === module) {
     runner: systemRunner,
     net: systemNet,
     openBrowser,
+    launchTerminal,
+    copyToClipboard,
+    prompt: (question) => new Promise((resolve) => {
+      const rl = require("node:readline").createInterface({ input: process.stdin, output: process.stdout });
+      rl.question(question, (answer) => { rl.close(); resolve(answer); });
+      rl.once("close", () => resolve(""));
+    }),
+    // Reads lines until an empty line after some text, or end of input.
+    readBlock: () => new Promise((resolve) => {
+      const rl = require("node:readline").createInterface({ input: process.stdin });
+      const lines = [];
+      rl.on("line", (l) => {
+        if (l.trim() === "" && lines.length) rl.close();
+        else if (l.trim() !== "") lines.push(l);
+      });
+      rl.once("close", () => resolve(lines.join("\n")));
+    }),
     onServer: (server) => process.on("SIGINT", () => { server.close(); server.closeAllConnections?.(); }),
   };
   main(process.argv.slice(2), io).then((code) => process.exit(code), (e) => {

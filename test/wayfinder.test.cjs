@@ -137,8 +137,15 @@ const EKS_ACTIVE = JSON.stringify({ cluster: { endpoint: "https://ABC.gr7.ap-sou
 
 function fakeRunner(responses, tools = ["aws", "session-manager-plugin", "kubectl"]) {
   const calls = [];
+  const interactiveCalls = [];
   return {
     calls,
+    interactiveCalls,
+    interactiveCode: 0,
+    async interactive(env, name, args) {
+      interactiveCalls.push({ line: [name, ...args].join(" "), env });
+      return this.interactiveCode;
+    },
     lookPath: (n) => (tools.includes(n) ? n : null),
     async run(env, name, args) {
       const line = [name, ...args].join(" ");
@@ -248,13 +255,14 @@ function cliHome() {
   fs.copyFileSync(EXAMPLE, path.join(home, "clients", "acme.yaml"));
   return home;
 }
-async function cli(args, home) {
+async function cli(args, home, extra = {}) {
   let out = "";
   let err = "";
   const io = { out: (s) => { out += s; }, err: (s) => { err += s; }, getenv: (k) => (k === "WAYFINDER_HOME" ? home : undefined),
-    homedir: () => "/nonexistent", runner: healthy(), net: fakeNet() };
+    homedir: () => "/nonexistent", runner: healthy(), net: fakeNet(),
+    prompt: async () => "", readBlock: async () => "", copyToClipboard: async () => true, ...extra };
   const code = await w.main(args, io);
-  return { code, out, err };
+  return { code, out, err, runner: io.runner };
 }
 
 test("cli: list one account", async () => {
@@ -278,7 +286,7 @@ test("cli: doctor exit codes and JSON", async () => {
 });
 
 test("cli: planned commands, no client files, validate", async () => {
-  assert.equal((await cli(["ssh", "acme-prod", "web-01"], cliHome())).code, 2);
+  assert.equal((await cli(["kube", "acme-prod", "eks-main"], cliHome())).code, 2);
   const r = await cli(["--home", tmp(), "list"], cliHome());
   assert.equal(r.code, 1);
   assert.match(r.err, /No client files found/);
@@ -364,4 +372,198 @@ test("ui: doctor endpoint", () => withUI(async (req) => {
 
 test("browser script parses", () => {
   assert.doesNotThrow(() => new Function(w.UI_SCRIPT));
+});
+
+// ---------- step 2: login, ssh, db ----------
+
+const KEY = "ASIAXXXXEXAMPLE12345";
+const SECRET = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+const TOKEN_STS = "IQoJb3JpZ2luX2VjEXAMPLE".repeat(4);
+
+test("sts credentials: every portal format, temporary keys only", () => {
+  const formats = [
+    `$Env:AWS_ACCESS_KEY_ID="${KEY}"\n$Env:AWS_SECRET_ACCESS_KEY="${SECRET}"\n$Env:AWS_SESSION_TOKEN="${TOKEN_STS}"`,
+    `SET AWS_ACCESS_KEY_ID=${KEY}\r\nSET AWS_SECRET_ACCESS_KEY=${SECRET}\r\nSET AWS_SESSION_TOKEN=${TOKEN_STS}`,
+    `export AWS_ACCESS_KEY_ID="${KEY}"\nexport AWS_SECRET_ACCESS_KEY="${SECRET}"\nexport AWS_SESSION_TOKEN="${TOKEN_STS}"`,
+    `[222222222222_ReadOnlyEngineer]\naws_access_key_id=${KEY}\naws_secret_access_key=${SECRET}\naws_session_token=${TOKEN_STS}`,
+  ];
+  for (const f of formats) assert.equal(w.parseStsCredentials(f).AWS_SESSION_TOKEN, TOKEN_STS);
+  assert.throws(() => w.parseStsCredentials(formats[0].replace(KEY, "AKIAXXXXEXAMPLE12345")), /long-lived access key/);
+  assert.throws(() => w.parseStsCredentials(`$Env:AWS_ACCESS_KEY_ID="${KEY}"`), /missing AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN/);
+});
+
+test("ini sections are replaced and removed without touching others", () => {
+  const a = w.upsertIniSection("[other]\nx = 1\n", "acme-dev", { k: "v1" });
+  const b = w.upsertIniSection(a, "acme-dev", { k: "v2" });
+  assert.equal(b, "[other]\nx = 1\n\n[acme-dev]\nk = v2\n");
+  assert.equal(w.upsertIniSection(b, "acme-dev", null), "[other]\nx = 1\n");
+});
+
+function stsHome() {
+  const home = tmp();
+  fs.mkdirSync(path.join(home, "clients"));
+  fs.writeFileSync(path.join(home, "clients", "acme.yaml"), MINIMAL.replace("accounts:", `accounts:
+  - name: acme-prod
+    id: "222222222222"
+    region: eu-west-1
+    env: prod`) + `resources:
+  - name: web-01
+    type: ec2
+    account: acme-prod
+    instance_id: i-0abc1234def567890
+`);
+  return home;
+}
+
+test("login with pasted STS credentials writes only the isolated file", async () => {
+  const home = stsHome();
+  const pasted = `$Env:AWS_ACCESS_KEY_ID="${KEY}"\n$Env:AWS_SECRET_ACCESS_KEY="${SECRET}"\n$Env:AWS_SESSION_TOKEN="${TOKEN_STS}"`;
+  const r = await cli(["login", "acme-prod"], home, { readBlock: async () => pasted });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Signed in to acme-prod as arn:aws:sts::222222222222/);
+  const creds = fs.readFileSync(path.join(home, "state", "acme", "aws", "credentials"), "utf8");
+  assert.match(creds, /\[acme-prod\]\naws_access_key_id = ASIAXXXXEXAMPLE12345\n/);
+});
+
+test("login with credentials for the wrong account removes them", async () => {
+  const home = stsHome();
+  const pasted = `$Env:AWS_ACCESS_KEY_ID="${KEY}"\n$Env:AWS_SECRET_ACCESS_KEY="${SECRET}"\n$Env:AWS_SESSION_TOKEN="${TOKEN_STS}"`;
+  const r = await cli(["login", "acme-dev"], home, { readBlock: async () => pasted });
+  assert.equal(r.code, 1);
+  assert.match(r.err, /signed in to account 222222222222/);
+  assert.doesNotMatch(fs.readFileSync(path.join(home, "state", "acme", "aws", "credentials"), "utf8"), /acme-dev/);
+});
+
+test("login with SSO runs aws sso login with the client's session", async () => {
+  const r = await cli(["login", "acme-prod"], cliHome());
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.runner.interactiveCalls[0].line, "aws sso login --sso-session wayfinder-acme");
+  assert.equal(r.runner.interactiveCalls[0].env.AWS_PROFILE, "acme-prod");
+});
+
+test("ssh on prod needs a reason and is audited", async () => {
+  const home = cliHome();
+  let r = await cli(["ssh", "acme-prod", "web-01"], home);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /reason is required/);
+  assert.equal(r.runner.interactiveCalls.length, 0);
+
+  r = await cli(["ssh", "acme-prod", "web-01"], home, { prompt: async () => "INC-42 checking logs" });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.runner.interactiveCalls[0].line, "aws ssm start-session --target i-0abc1234def567890");
+  const audit = fs.readFileSync(path.join(home, "audit.log"), "utf8").trim().split("\n").map(JSON.parse);
+  assert.equal(audit.length, 1);
+  assert.equal(audit[0].action, "ssh");
+  assert.equal(audit[0].reason, "INC-42 checking logs");
+});
+
+test("ssh refuses non-EC2 resources", async () => {
+  assert.equal((await cli(["ssh", "acme-prod", "orders-db", "--reason", "x"], cliHome())).code, 2);
+});
+
+test("db direct: IAM token copied to clipboard, no tunnel", async () => {
+  let copied = "";
+  const runner = healthy();
+  const r = await cli(["db", "acme-prod", "orders-db", "--reason", "INC-1"], cliHome(), {
+    runner: fakeRunner([["aws sts", { stdout: CALLER_PROD }], ["aws rds generate-db-auth-token", { stdout: "orders.host:5432/?Action=connect&X-Amz-Signature=abc\n" }]]),
+    copyToClipboard: async (t) => { copied = t; return true; },
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(copied, "orders.host:5432/?Action=connect&X-Amz-Signature=abc");
+  assert.match(r.out, /Host: orders\.abcdefghij\.ap-south-1\.rds\.amazonaws\.com\n {2}Port: 5432\n {2}User: app_readonly/);
+  assert.match(r.out, /copied to your clipboard \(IAM auth token/);
+  assert.doesNotMatch(r.out, /X-Amz-Signature/);
+  assert.equal(r.runner.interactiveCalls.length, 0);
+});
+
+test("db ssm-forward: secret password and port-forward tunnel", async () => {
+  const caller = JSON.stringify({ Account: "111111111111", Arn: "arn:aws:sts::111111111111:assumed-role/DeveloperAccess/me" });
+  const r = await cli(["db", "acme-dev", "billing-db", "--show-password"], cliHome(), {
+    runner: fakeRunner([["aws sts", { stdout: caller }],
+      ["aws secretsmanager get-secret-value", { stdout: JSON.stringify({ username: "billing_ro", password: "s3cr3t" }) }]]),
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Host: localhost\n {2}Port: \d+\n {2}User: billing_ro\n {2}Password: s3cr3t/);
+  assert.match(r.out, /mysql -h localhost/);
+  const tunnel = r.runner.interactiveCalls[0].line;
+  assert.match(tunnel, /^aws ssm start-session --target i-0fed9876cba543210 --document-name AWS-StartPortForwardingSessionToRemoteHost --parameters host=billing\.abcdefghij\.ap-south-1\.rds\.amazonaws\.com,portNumber=3306,localPortNumber=\d+$/);
+});
+
+test("not signed in with SSO starts sign-in first", async () => {
+  let n = 0;
+  const runner = fakeRunner([]);
+  runner.run = async (env, name, args) => {
+    n++;
+    return n === 1 ? { code: 255, stdout: "", stderr: "Error loading SSO Token" } : { code: 0, stdout: CALLER_PROD, stderr: "" };
+  };
+  const r = await cli(["ssh", "acme-prod", "web-01", "--reason", "x"], cliHome(), { runner });
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(runner.interactiveCalls.map((c) => c.line.split(" ").slice(0, 3).join(" ")), ["aws sso login", "aws ssm start-session"]);
+});
+
+test("launchTerminal refuses unsafe arguments", () => {
+  assert.throws(() => w.launchTerminal(["ssh", "acme&calc"], {}), /refusing/);
+  assert.throws(() => w.launchTerminal(["ssh", "\"x\""], {}), /refusing/);
+});
+
+async function withUI2(home, fn) {
+  const launched = [];
+  const handler = w.createUIHandler({ port: 9000, token: TOKEN, home, version: "test",
+    deps: { home, runner: healthy(), net: fakeNet(), getenv: () => undefined, launchTerminal: (args, env) => launched.push({ args, env }) } });
+  const server = http.createServer(handler);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+  const post = (p, body) => new Promise((resolve, reject) => {
+    const r = http.request({ host: "127.0.0.1", port, method: "POST", path: p,
+      headers: { Host: "127.0.0.1:9000", Cookie: `wayfinder_session=${TOKEN}`, Origin: ORIGIN, "Content-Type": "application/json" } }, (res) => {
+      let data = "";
+      res.on("data", (c) => { data += c; });
+      res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(data) }));
+    });
+    r.on("error", reject);
+    r.end(JSON.stringify(body));
+  });
+  try { await fn(post, launched); } finally { server.close(); }
+}
+
+test("ui: connect opens a terminal, prod needs a reason, audit is written", async () => {
+  const home = cliHome();
+  await withUI2(home, async (post, launched) => {
+    let r = await post("/api/connect", { account: "acme-prod", resource: "web-01" });
+    assert.equal(r.status, 400);
+    assert.equal(r.body.needsReason, true);
+    r = await post("/api/connect", { account: "acme-prod", resource: "web-01", reason: "INC-7\nmore" });
+    assert.equal(r.status, 200);
+    assert.deepEqual(launched[0].args, ["ssh", "acme-prod", "web-01", "--audited", "--pause"]);
+    assert.equal(launched[0].env.WAYFINDER_HOME, home);
+    r = await post("/api/connect", { account: "acme-dev", resource: "billing-db" });
+    assert.equal(r.status, 200);
+    assert.equal(launched[1].args[0], "db");
+    assert.equal((await post("/api/connect", { account: "acme-dev", resource: "eks-dev" })).status, 400);
+    const audit = fs.readFileSync(path.join(home, "audit.log"), "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(audit[0].reason, "INC-7 more");
+    assert.equal(audit[0].via, "ui");
+  });
+});
+
+test("ui: SSO sign-in opens a terminal; whoami reports the identity", async () => {
+  await withUI2(cliHome(), async (post, launched) => {
+    const r = await post("/api/login", { account: "acme-prod" });
+    assert.equal(r.status, 200);
+    assert.deepEqual(launched[0].args, ["login", "acme-prod", "--pause"]);
+    const who = await post("/api/whoami", { account: "acme-prod" });
+    assert.equal(who.body.ok, true);
+    assert.match(who.body.arn, /ReadOnlyEngineer/);
+  });
+});
+
+test("ui: pasted STS credentials are checked and saved", async () => {
+  const home = stsHome();
+  await withUI2(home, async (post) => {
+    assert.equal((await post("/api/credentials", { account: "acme-prod", text: "nonsense" })).status, 400);
+    const text = `export AWS_ACCESS_KEY_ID="${KEY}"\nexport AWS_SECRET_ACCESS_KEY="${SECRET}"\nexport AWS_SESSION_TOKEN="${TOKEN_STS}"`;
+    const r = await post("/api/credentials", { account: "acme-prod", text });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.match(fs.readFileSync(path.join(home, "state", "acme", "aws", "credentials"), "utf8"), /\[acme-prod\]/);
+  });
 });

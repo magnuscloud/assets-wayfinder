@@ -23,10 +23,9 @@ the right account, role and path, then checks each step.
 | Step | What | State |
 |---|---|---|
 | 1 | Client file format, `list`, `validate`, `doctor` for AWS | done |
-| 1b | `ui`: local web UI on port 9000 with favorites, groups by EC2, RDS, EKS, and doctor | done (Connect buttons arrive with step 2) |
-| 2 | `login` (org SSO or pasted STS credentials), `ssh` (SSM shell), `db` (port-forward, IAM DB token) | next |
-| 3 | `kube` (isolated kubeconfig, direct or SSM-forward) | planned |
-| 4 | UI: Connect buttons, active tunnels, prod confirmation | planned |
+| 1b | `ui`: local web UI on port 9000 with favorites, groups by EC2, RDS, EKS, and doctor | done |
+| 2 | `login` (org SSO or pasted STS credentials), `ssh` (SSM shell), `db` (tunnel, IAM token or secret), prod reason, audit log, UI Connect buttons | done |
+| 3 | `kube` (isolated kubeconfig, direct or SSM-forward) and the UI's EKS Connect | next |
 | 5 | Discovery from tags, Azure (Bastion) and GCP (IAP) providers | later |
 
 ## Quick start (Windows PowerShell)
@@ -70,23 +69,38 @@ node wayfinder.cjs validate "$HOME\.wayfinder\clients\acme.yaml"
 
 ```powershell
 node wayfinder.cjs ui                      # opens http://127.0.0.1:9000
-node wayfinder.cjs list
+node wayfinder.cjs login acme-prod         # org SSO, or paste STS credentials
+node wayfinder.cjs ssh acme-prod web-01    # shell through SSM
+node wayfinder.cjs db acme-prod orders-db  # host, port, password to clipboard; tunnel if needed
 node wayfinder.cjs doctor acme-prod
-node wayfinder.cjs doctor acme-prod orders-db
-node wayfinder.cjs doctor --json acme-prod
 ```
 
 Press Ctrl+C in PowerShell to stop the UI.
 
-**Signing in before `login` exists.** Doctor writes an isolated AWS config
-for each client. Until `login` ships in step 2, sign in with SSO using that
-file:
+## Connecting
 
-```powershell
-$env:AWS_CONFIG_FILE = "$HOME\.wayfinder\state\acme\aws\config"
-aws sso login --sso-session wayfinder-acme
-Remove-Item Env:AWS_CONFIG_FILE
-```
+- **login**: with `auth.method: sso`, runs `aws sso login` for the client's
+  SSO session and opens your browser. With `auth.method: sts`, paste the
+  three lines from the client's SSO portal (PowerShell, Command Prompt,
+  macOS/Linux or credentials-file format) and press Enter on an empty line.
+  Only temporary keys (`ASIA...`) are accepted, and only into Wayfinder's
+  per-client credentials file. Wayfinder checks the credentials belong to
+  the right account and discards them if not.
+- **ssh**: opens an SSM Session Manager shell on an EC2 instance. If you are
+  not signed in with SSO, sign-in starts first.
+- **db**: shows host, port and user, and copies the password to your
+  clipboard (an IAM auth token valid for 15 minutes, or the Secrets Manager
+  password). Use `--show-password` to print it instead. In `ssm-forward`
+  mode it also opens a port-forward tunnel on a local port (`local_port`,
+  or the database port + 10000) and keeps it open until you press Ctrl+C.
+- **Production accounts** (`env: prod`) ask for a reason or ticket before
+  `ssh` and `db` (or pass `--reason "INC-123"`). Every connection is written
+  to `<home>/audit.log` as one JSON line.
+
+In the UI, select an account to see whether you are signed in, and use
+**Sign in** (SSO opens a terminal window; STS shows a paste box). **Connect**
+and **Open tunnel** open a new terminal window running `ssh` or `db`, after
+asking for a reason on production.
 
 If your laptop reaches AWS through a proxy, set it for the session first:
 `$env:HTTPS_PROXY = "http://proxy.example:8080"`.
@@ -104,9 +118,12 @@ node wayfinder.cjs ui --no-browser     # print the link only
 
 ![Wayfinder UI with the doctor panel](docs/ui-doctor.png)
 
+![Connecting to a production resource](docs/ui-connect.png)
+
 The UI shows your favorites first, then every resource grouped by EC2, RDS
-and EKS, with an account switcher, search, and a Diagnose button that runs
-doctor and colors the health dot. Star a resource to pin it; favorites are
+and EKS, with an account switcher, sign-in status, search, Connect and Open
+tunnel buttons, and a Diagnose button that runs doctor and colors the health
+dot. Star a resource to pin it; favorites are
 saved in `<home>/favorites.json`.
 
 The UI is local and locked down:
