@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.4.0";
+const VERSION = "0.5.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -1572,9 +1572,11 @@ const UI_HTML = `<!DOCTYPE html>
     <div class="modal-actions"><button id="modal-cancel" class="btn">Cancel</button><button id="modal-ok" class="btn primary">OK</button></div>
   </div>
 </div>
+<div id="demo-banner" class="demo-banner" hidden>SAMPLE DATA: demo mode. These clients, resources and sessions are examples; nothing connects to AWS. <button id="demo-exit" class="btn small">Exit sample demo</button></div>
 <div id="prod-banner" class="prod-banner" hidden>Production account. Connections will ask for a reason before they start.</div>
 <div class="layout">
   <nav class="rail" aria-label="Views">
+    <button class="nav" id="nav-overview" data-view="overview" hidden>Overview</button>
     <button class="nav active" data-view="favorites">Favorites <span class="count" data-count="favorites"></span></button>
     <div class="nav-head">Resources</div>
     <button class="nav" data-view="ec2">EC2 instances <span class="count" data-count="ec2"></span></button>
@@ -1583,6 +1585,8 @@ const UI_HTML = `<!DOCTYPE html>
     <button class="nav" data-view="all">All <span class="count" data-count="all"></span></button>
     <div class="nav-head">Settings</div>
     <button class="nav" data-view="clients">Clients <span class="count" data-count="clients"></span></button>
+    <div class="nav-head">Demo</div>
+    <button class="nav demo-nav" id="demo-toggle" type="button">Sample demo</button>
   </nav>
   <main>
     <div id="error" class="error" hidden></div>
@@ -1675,6 +1679,20 @@ h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: v
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
 #modal-file { margin-bottom: 8px; border: 0; padding: 0; }
 .toolbar { display: flex; gap: 8px; margin-bottom: 16px; }
+.demo-banner { background: #5b3cc4; color: #fff; padding: 6px 16px; font-weight: 600; display: flex; align-items: center; gap: 12px; }
+.demo-banner .btn { margin-left: auto; }
+body.demo .topbar { border-bottom: 3px solid #8b6cf0; }
+.demo-nav { color: #5b3cc4; font-weight: 600; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 8px; }
+.tile { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+.tile-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+.tile-value { font-size: 28px; font-weight: 700; margin: 4px 0 2px; }
+.tile-sub { font-size: 12px; color: var(--muted); }
+.tile.bad .tile-value { color: var(--warn); }
+.tile.good .tile-value { color: var(--pass); }
+.cols { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+.kind { font-size: 10px; font-weight: 700; text-transform: uppercase; padding: 2px 6px; border-radius: 4px; color: #fff; background: var(--accent); vertical-align: 2px; }
+.kind-tunnel { background: #0f8a7e; } .kind-kubernetes { background: #6a4fd6; }
 .welcome { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 28px; max-width: 640px; }
 .welcome h2 { margin: 0 0 8px; font-size: 18px; }
 .welcome p { color: var(--muted); margin: 0 0 18px; }
@@ -1700,13 +1718,13 @@ h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: v
 // never as HTML.
 function uiBrowserApp() {
   const state = {
-    clients: [], problems: [], folder: "", draft: null, draftOriginal: null, draftError: "",
+    clients: [], problems: [], folder: "", draft: null, draftOriginal: null, draftError: "", demo: null, realView: "",
     accounts: [], resources: [], favorites: new Set(),
     account: "", view: "favorites", search: "", health: {},
   };
   const TYPE_LABEL = { ec2: "EC2 instances", rds: "RDS databases", eks: "EKS clusters" };
   const VIEW_TITLE = { favorites: "Favorites", ec2: "EC2 instances", rds: "RDS databases", eks: "EKS clusters", all: "All resources",
-    clients: "Clients", edit: "Client profile" };
+    clients: "Clients", edit: "Client profile", overview: "Overview" };
   const ENVS = ["dev", "test", "uat", "staging", "prod"];
   const CONNECT_LABEL = { ec2: "Connect", rds: "Open tunnel", eks: "Connect" };
   const $ = (id) => document.getElementById(id);
@@ -1759,8 +1777,27 @@ function uiBrowserApp() {
     });
   }
 
+  function updateCounts() {
+    const inAccount = state.resources.filter((r) => !state.account || r.account === state.account);
+    const counts = { favorites: inAccount.filter((r) => state.favorites.has(key(r))).length, all: inAccount.length };
+    for (const t of Object.keys(TYPE_LABEL)) counts[t] = inAccount.filter((r) => r.res.type === t).length;
+    counts.clients = state.clients.length;
+    for (const c of document.querySelectorAll("[data-count]")) c.textContent = counts[c.dataset.count] || "";
+  }
+
   function render() {
     $("view-title").textContent = VIEW_TITLE[state.view];
+    updateCounts();
+    document.body.classList.toggle("demo", !!state.demo);
+    $("demo-banner").hidden = !state.demo;
+    $("nav-overview").hidden = !state.demo;
+    $("demo-toggle").textContent = state.demo ? "Exit sample demo" : "Sample demo";
+    if (state.view === "overview" && state.demo) {
+      $("empty").hidden = true;
+      for (const b of document.querySelectorAll(".nav")) b.classList.toggle("active", b.dataset.view === "overview");
+      $("prod-banner").hidden = true;
+      return renderOverview();
+    }
     const navView = state.view === "edit" ? "clients" : state.view;
     for (const b of document.querySelectorAll(".nav")) b.classList.toggle("active", b.dataset.view === navView);
     $("search").disabled = state.view === "clients" || state.view === "edit";
@@ -1774,11 +1811,6 @@ function uiBrowserApp() {
       $("empty").hidden = true;
       return renderWelcome();
     }
-    const inAccount = state.resources.filter((r) => !state.account || r.account === state.account);
-    const counts = { favorites: inAccount.filter((r) => state.favorites.has(key(r))).length, all: inAccount.length };
-    for (const t of Object.keys(TYPE_LABEL)) counts[t] = inAccount.filter((r) => r.res.type === t).length;
-    counts.clients = state.clients.length;
-    for (const c of document.querySelectorAll("[data-count]")) c.textContent = counts[c.dataset.count] || "";
 
     const acct = state.accounts.find((a) => a.account.name === state.account);
     $("prod-banner").hidden = !(acct && isProd(acct.account));
@@ -1794,6 +1826,9 @@ function uiBrowserApp() {
         ? "No favorites yet. Open a resource list and click the star next to the ones you use often."
         : "No resources match.";
       return;
+    }
+    if (state.demo && state.view === "favorites" && state.demo.sessions.length) {
+      groups.append(el("h3", null, "Active sessions"), sessionList());
     }
     for (const t of Object.keys(TYPE_LABEL)) {
       const ofType = rows.filter((r) => r.res.type === t);
@@ -1819,7 +1854,7 @@ function uiBrowserApp() {
         el("button", { class: "star" + (fav ? " on" : ""), title: fav ? "Remove from favorites" : "Add to favorites",
           "aria-pressed": fav ? "true" : "false", onclick: () => toggleFavorite(k) }, fav ? "\u2605" : "\u2606"),
         el("button", { class: "btn", onclick: () => runDoctor(r.account, r.res.name) }, "Diagnose"),
-        r.res.type === "eks"
+        r.res.type === "eks" && !state.demo
           ? el("button", { class: "btn primary", disabled: true, title: "EKS connections arrive in the next release" }, CONNECT_LABEL[r.res.type])
           : el("button", { class: "btn primary", onclick: () => connect(r) }, CONNECT_LABEL[r.res.type])));
   }
@@ -1865,7 +1900,7 @@ function uiBrowserApp() {
 
   async function connect(r) {
     const acct = accountOf(r);
-    const go = async (reason) => {
+    const go = state.demo ? async (reason) => demoConnect(r, reason) : async (reason) => {
       const out = await api("/api/connect", { method: "POST", body: { account: r.account, resource: r.res.name, reason } });
       toast(out.message);
     };
@@ -1891,6 +1926,13 @@ function uiBrowserApp() {
     status.className = "signin-status";
     btn.hidden = !state.account;
     if (!state.account) return;
+    if (state.demo) {
+      const a = accountOf({ account: state.account });
+      status.textContent = "Signed in: " + a.role + "/you@company.com";
+      status.className = "signin-status ok";
+      btn.textContent = "Sign in again";
+      return;
+    }
     const asked = state.account;
     status.textContent = "Checking sign-in\u2026";
     try {
@@ -1910,6 +1952,7 @@ function uiBrowserApp() {
   }
 
   async function signIn() {
+    if (state.demo) return toast("Sample: in real use this opens SSO sign-in, or a box to paste STS credentials.");
     const entry = state.accounts.find((a) => a.account.name === state.account);
     if (!entry) return;
     const client = state.clients.find((c) => c.client === entry.client);
@@ -1938,6 +1981,11 @@ function uiBrowserApp() {
   async function toggleFavorite(k) {
     const next = new Set(state.favorites);
     if (next.has(k)) next.delete(k); else next.add(k);
+    if (state.demo) {
+      state.demo.favorites = [...next];
+      state.favorites = next;
+      return render();
+    }
     try {
       state.favorites = new Set(await api("/api/favorites", { method: "PUT", body: [...next] }));
       render();
@@ -1952,7 +2000,8 @@ function uiBrowserApp() {
     $("panel-summary").textContent = "";
     $("panel-body").replaceChildren(el("p", { class: "spinner" }, "Checking the connection path\u2026"));
     try {
-      const report = await api("/api/doctor", { method: "POST", body: resource ? { account, resource } : { account } });
+      const report = state.demo ? await new Promise((ok) => setTimeout(() => ok(demoReport(account, resource)), 600))
+        : await api("/api/doctor", { method: "POST", body: resource ? { account, resource } : { account } });
       renderReport(report, account, resource);
     } catch (e) {
       $("panel-body").replaceChildren(el("div", { class: "error" }, e.message));
@@ -2058,6 +2107,7 @@ function uiBrowserApp() {
   }
 
   function editClient(name) {
+    if (state.demo) return toast("Sample data can't be edited. Exit the sample demo to manage your own clients.");
     const c = state.clients.find((x) => x.client === name);
     state.draftOriginal = c ? c.client : null;
     state.draft = c
@@ -2181,6 +2231,7 @@ function uiBrowserApp() {
   }
 
   function deleteClient(name) {
+    if (state.demo) return toast("Sample data can't be edited. Exit the sample demo to manage your own clients.");
     modal({
       title: "Delete client " + name + "?",
       text: "This removes its profile file. Your sign-in, favorites and audit log are not changed.",
@@ -2196,6 +2247,7 @@ function uiBrowserApp() {
   }
 
   function importClient() {
+    if (state.demo) return toast("Sample data can't be edited. Exit the sample demo to manage your own clients.");
     const file = $("modal-file");
     file.value = "";
     file.hidden = false;
@@ -2233,16 +2285,271 @@ function uiBrowserApp() {
     });
   }
 
+  // ----- Sample demo -----
+  // Sample data for showing Wayfinder fully built and in use, without any
+  // AWS access. Nothing in demo mode calls the server or connects anywhere.
+
+  function demoData() {
+    let n = 0;
+    const iid = () => "i-0" + (0x3a7c91e5d2b4f6 + (n++) * 0x1f3d5b7).toString(16).slice(-15).padStart(15, "0");
+    const via = {};
+    const clients = [
+      { client: "acme-retail", auth: "sso", sso: { start_url: "https://acme-retail.awsapps.com/start", region: "ap-south-1" }, file: "acme-retail.yaml",
+        accounts: [
+          { name: "acme-dev", id: "411122223333", region: "ap-south-1", role: "DeveloperAccess", env: "dev" },
+          { name: "acme-uat", id: "411122224444", region: "ap-south-1", role: "DeveloperAccess", env: "uat" },
+          { name: "acme-prod", id: "411122225555", region: "ap-south-1", role: "ReadOnlyEngineer", env: "prod" },
+        ], resources: [] },
+      { client: "globex-bank", auth: "sts", file: "globex-bank.yaml",
+        accounts: [
+          { name: "globex-nonprod", id: "522233334444", region: "eu-west-2", role: "PlatformEngineer", env: "test" },
+          { name: "globex-prod", id: "522233335555", region: "eu-west-2", role: "PlatformReadOnly", env: "prod" },
+        ], resources: [] },
+      { client: "initech-health", auth: "sso", sso: { start_url: "https://initech.awsapps.com/start", region: "us-east-1" }, file: "initech-health.yaml",
+        accounts: [
+          { name: "initech-dev", id: "633344445555", region: "us-east-1", role: "EngineerAccess", env: "dev" },
+          { name: "initech-staging", id: "633344446666", region: "us-east-1", role: "EngineerAccess", env: "staging" },
+          { name: "initech-prod", id: "633344447777", region: "us-east-1", role: "SupportReadOnly", env: "prod" },
+        ], resources: [] },
+    ];
+    const add = (client, r) => clients.find((c) => c.client === client).resources.push(r);
+    const ec2 = (client, account, name, group) => add(client, { type: "ec2", name, account, group, instance_id: iid() });
+    const rds = (client, account, name, engine, port, group, mode, dbAuth) => {
+      const region = clients.find((c) => c.client === client).accounts.find((a) => a.name === account).region;
+      if (mode === "ssm-forward" && !via[account]) via[account] = iid();
+      add(client, { type: "rds", name, account, group, engine, port, endpoint: name + ".c9xk2mfa1b.". concat(region, ".rds.amazonaws.com"),
+        db_user: "app_readonly", db_auth: dbAuth || "iam", mode: mode === "ssm-forward" ? mode : undefined, via: mode === "ssm-forward" ? via[account] : undefined });
+    };
+    const eks = (client, account, name, mode) => {
+      if (mode === "ssm-forward" && !via[account]) via[account] = iid();
+      add(client, { type: "eks", name, account, cluster: name, mode: mode === "ssm-forward" ? mode : undefined, via: mode === "ssm-forward" ? via[account] : undefined, group: "Kubernetes" });
+    };
+
+    ec2("acme-retail", "acme-prod", "web-01", "Storefront");
+    ec2("acme-retail", "acme-prod", "web-02", "Storefront");
+    ec2("acme-retail", "acme-prod", "api-01", "Order API");
+    ec2("acme-retail", "acme-prod", "api-02", "Order API");
+    ec2("acme-retail", "acme-prod", "batch-01", "Batch jobs");
+    rds("acme-retail", "acme-prod", "orders-db", "postgres", 5432, "Order API", "ssm-forward");
+    rds("acme-retail", "acme-prod", "catalog-db", "mysql", 3306, "Storefront", "direct", "secret");
+    eks("acme-retail", "acme-prod", "acme-prod-main", "ssm-forward");
+    ec2("acme-retail", "acme-uat", "uat-web-01", "Storefront");
+    rds("acme-retail", "acme-uat", "uat-orders-db", "postgres", 5432, "Order API", "direct");
+    eks("acme-retail", "acme-uat", "acme-uat-main", "direct");
+    ec2("acme-retail", "acme-dev", "dev-tools-01", "Developer tools");
+    eks("acme-retail", "acme-dev", "acme-dev-main", "direct");
+
+    ec2("globex-bank", "globex-prod", "payments-app-01", "Payments");
+    ec2("globex-bank", "globex-prod", "payments-app-02", "Payments");
+    rds("globex-bank", "globex-prod", "ledger-db", "aurora-postgresql", 5432, "Payments", "ssm-forward", "secret");
+    eks("globex-bank", "globex-prod", "globex-prod-eks", "ssm-forward");
+    ec2("globex-bank", "globex-nonprod", "kyc-worker-01", "KYC");
+    rds("globex-bank", "globex-nonprod", "kyc-db", "mysql", 3306, "KYC", "direct", "secret");
+
+    ec2("initech-health", "initech-prod", "claims-01", "Claims");
+    rds("initech-health", "initech-prod", "claims-db", "postgres", 5432, "Claims", "ssm-forward");
+    eks("initech-health", "initech-prod", "initech-prod-eks", "direct");
+    ec2("initech-health", "initech-staging", "stg-claims-01", "Claims");
+    rds("initech-health", "initech-staging", "stg-claims-db", "postgres", 5432, "Claims", "direct");
+    ec2("initech-health", "initech-dev", "dev-jumpbox", "Developer tools");
+
+    const health = {};
+    for (const c of clients) for (const r of c.resources) health[r.account + "/" + r.name] = "pass";
+    health["acme-prod/batch-01"] = "fail";
+    health["acme-prod/catalog-db"] = "warn";
+    health["globex-nonprod/kyc-worker-01"] = "warn";
+
+    const now = Date.now();
+    const min = 60000;
+    return {
+      clients, health,
+      favorites: ["acme-prod/web-01", "acme-prod/api-01", "acme-prod/orders-db", "acme-prod/acme-prod-main", "globex-prod/ledger-db", "initech-prod/claims-01"],
+      sessions: [
+        { id: 1, kind: "Shell", account: "acme-prod", resource: "api-01", detail: "SSM shell", started: now - 12 * min },
+        { id: 2, kind: "Tunnel", account: "acme-prod", resource: "orders-db", detail: "localhost:15432 → orders-db:5432", started: now - 41 * min },
+        { id: 3, kind: "Kubernetes", account: "acme-uat", resource: "acme-uat-main", detail: "kubectl context acme-uat-main", started: now - 7 * min },
+      ],
+      activity: [
+        { time: now - 7 * min, user: "priya.n", action: "kube", account: "acme-uat", resource: "acme-uat-main" },
+        { time: now - 12 * min, user: "priya.n", action: "ssh", account: "acme-prod", resource: "api-01", reason: "INC-20418 order API latency" },
+        { time: now - 41 * min, user: "priya.n", action: "db", account: "acme-prod", resource: "orders-db", reason: "INC-20418 slow query check" },
+        { time: now - 95 * min, user: "rahul.k", action: "ssh", account: "globex-prod", resource: "payments-app-02", reason: "CHG-7731 patch verification" },
+        { time: now - 180 * min, user: "rahul.k", action: "login", account: "globex-prod" },
+        { time: now - 26 * 60 * min, user: "meera.s", action: "db", account: "initech-prod", resource: "claims-db", reason: "SR-5520 data fix review" },
+      ],
+      nextId: 4,
+    };
+  }
+
+  function demoReport(account, resource) {
+    const key = account + "/" + (resource || "");
+    const acct = state.accounts.find((a) => a.account.name === account).account;
+    const client = state.clients.find((c) => c.accounts.some((a) => a.name === account));
+    const R = (section, name, status, detail, hint) => ({ section, name, status, detail, hint });
+    const results = [
+      R("Local tools", "AWS CLI", "pass", "version 2.22.1"),
+      R("Local tools", "Session Manager plugin", "pass", "installed"),
+      R("Local tools", "kubectl", "pass", "installed"),
+      R("Private network path to AWS APIs", "HTTPS proxy", "pass", "set; the AWS CLI sends API calls through http://proxy.corp.local:8080"),
+    ];
+    let ip = 20;
+    for (const svc of ["sts", "ssm", "ssmmessages", "ec2messages", "eks"]) {
+      results.push(R("Private network path to AWS APIs", svc + "." + acct.region + ".amazonaws.com", "pass", "private IP 10.40.0." + (ip++) + ", port 443 reachable"));
+    }
+    results.push(R("Sign-in", "Credentials", "pass", "signed in as arn:aws:sts::" + acct.id + ":assumed-role/" + acct.role + "/you@company.com"));
+    const targets = state.resources.filter((r) => r.account === account && (!resource || r.res.name === resource));
+    for (const t of targets) {
+      const sec = t.res.type.toUpperCase() + " " + t.res.name;
+      const h = state.health[t.account + "/" + t.res.name];
+      if (t.res.type === "ec2") {
+        if (h === "fail") results.push(R(sec, "SSM agent on " + t.res.instance_id, "fail", "SSM agent status is ConnectionLost",
+          "The agent has lost contact. Check the instance is running and its route to the SSM endpoints"));
+        else if (h === "warn") results.push(R(sec, "SSM agent on " + t.res.instance_id, "warn", "online, agent 3.2.582 (an update is available)", "Ask the client to update the SSM agent"));
+        else results.push(R(sec, "SSM agent on " + t.res.instance_id, "pass", "online, agent 3.3.1802"));
+      } else if (t.res.type === "rds") {
+        if (t.res.mode === "ssm-forward") results.push(R(sec, "Tunnel instance " + t.res.via, "pass", "online, agent 3.3.1802"));
+        else if (h === "warn") results.push(R(sec, t.res.endpoint, "warn", "reachable, but resolves to public IP 3.110.24.17",
+          "Traffic would leave the private network. Ask the client's network team for DNS forwarding to the VPC"));
+        else results.push(R(sec, t.res.endpoint, "pass", "private IP 10.40.12.8, port " + t.res.port + " reachable"));
+      } else {
+        results.push(R(sec, "Cluster lookup", "pass", "ACTIVE, Kubernetes 1.31"));
+        results.push(t.res.mode === "ssm-forward" ? R(sec, "Tunnel instance " + t.res.via, "pass", "online, agent 3.3.1802")
+          : R(sec, t.res.cluster + ".gr7." + acct.region + ".eks.amazonaws.com", "pass", "private IP 10.40.8.14, port 443 reachable"));
+      }
+    }
+    void key;
+    return { client: client.client, account, results };
+  }
+
+  function minutesAgo(t) {
+    const m = Math.max(0, Math.round((Date.now() - t) / 60000));
+    if (m < 1) return "under a minute";
+    if (m < 60) return m + " min";
+    const h = Math.floor(m / 60);
+    return h < 24 ? h + " h " + (m % 60) + " min" : Math.floor(h / 24) + " d";
+  }
+
+  function demoConnect(r, reason) {
+    const kind = { ec2: "Shell", rds: "Tunnel", eks: "Kubernetes" }[r.res.type];
+    const port = r.res.type === "rds" ? (r.res.port + 10000) : 0;
+    const detail = r.res.type === "ec2" ? "SSM shell" : r.res.type === "rds"
+      ? (r.res.mode === "ssm-forward" ? "localhost:" + port + " → " + r.res.name + ":" + r.res.port : r.res.endpoint + ":" + r.res.port + " (direct)")
+      : "kubectl context " + r.res.cluster;
+    state.demo.sessions.unshift({ id: state.demo.nextId++, kind, account: r.account, resource: r.res.name, detail, started: Date.now() });
+    state.demo.activity.unshift({ time: Date.now(), user: "you", action: { ec2: "ssh", rds: "db", eks: "kube" }[r.res.type], account: r.account, resource: r.res.name, reason: reason || undefined });
+    toast("Sample: in real use this opens a terminal window. " + kind + " to " + r.res.name + " added to Active sessions.");
+    render();
+  }
+
+  function sessionList() {
+    const box = el("div", { class: "list" });
+    if (!state.demo.sessions.length) box.append(el("div", { class: "client-card" }, el("div", { class: "meta" }, "No active sessions."), el("span")));
+    for (const s of state.demo.sessions) {
+      box.append(el("div", { class: "client-card" },
+        el("div", null,
+          el("div", { class: "name" }, el("span", { class: "kind kind-" + s.kind.toLowerCase() }, s.kind), " " + s.resource),
+          el("div", { class: "meta" }, s.account + " · " + s.detail + " · open " + minutesAgo(s.started))),
+        el("div", { class: "actions" }, el("button", { class: "btn danger", onclick: () => {
+          state.demo.sessions = state.demo.sessions.filter((x) => x.id !== s.id);
+          toast("Sample: " + s.kind.toLowerCase() + " to " + s.resource + " closed.");
+          render();
+        } }, "Disconnect"))));
+    }
+    return box;
+  }
+
+  function renderOverview() {
+    const groups = $("groups");
+    groups.replaceChildren();
+    const all = state.resources;
+    const counts = { pass: 0, warn: 0, fail: 0 };
+    for (const r of all) counts[state.health[key(r)] || "pass"]++;
+    const tile = (label, value, sub, cls) => el("div", { class: "tile " + (cls || "") }, el("div", { class: "tile-label" }, label), el("div", { class: "tile-value" }, String(value)), el("div", { class: "tile-sub" }, sub));
+    groups.append(el("div", { class: "tiles" },
+      tile("Clients", state.clients.length, state.clients.filter((c) => c.auth === "sso").length + " SSO · " + state.clients.filter((c) => c.auth === "sts").length + " STS"),
+      tile("AWS accounts", state.accounts.length, state.accounts.filter((a) => isProd(a.account)).length + " production"),
+      tile("Resources", all.length, ["ec2", "rds", "eks"].map((t) => all.filter((r) => r.res.type === t).length + " " + t.toUpperCase()).join(" · ")),
+      tile("Healthy", Math.round((counts.pass / all.length) * 100) + "%", counts.warn + " warnings · " + counts.fail + " failing", counts.fail ? "bad" : ""),
+      tile("Active sessions", state.demo.sessions.length, "shells, tunnels, clusters"),
+      tile("Static keys on laptops", 0, "SSO and short-lived STS only", "good")));
+
+    const attention = all.filter((r) => ["warn", "fail"].includes(state.health[key(r)]));
+    groups.append(el("h3", null, "Needs attention"));
+    const list = el("div", { class: "list" });
+    for (const r of attention) list.append(renderRow(r));
+    groups.append(list);
+
+    const cols = el("div", { class: "cols" });
+    cols.append(el("div", null, el("h3", null, "Active sessions"), sessionList()));
+    const act = el("div", { class: "list" });
+    for (const a of state.demo.activity.slice(0, 8)) {
+      act.append(el("div", { class: "client-card" },
+        el("div", null,
+          el("div", { class: "name" }, a.action + " · " + (a.resource ? a.resource + " in " : "") + a.account),
+          el("div", { class: "meta" }, a.user + " · " + minutesAgo(a.time) + " ago" + (a.reason ? " · " + a.reason : ""))),
+        el("span")));
+    }
+    cols.append(el("div", null, el("h3", null, "Recent activity (audit log)"), act));
+    groups.append(cols);
+  }
+
+  function setDemo(on) {
+    if (on) {
+      state.demo = demoData();
+      state.realView = state.view;
+      state.view = "overview";
+      state.account = "";
+      history.replaceState(null, "", "#demo");
+    } else {
+      state.demo = null;
+      state.view = state.realView && state.realView !== "overview" ? state.realView : "favorites";
+      state.account = "";
+      history.replaceState(null, "", "#");
+    }
+    $("panel").hidden = true;
+    load();
+  }
+
+  function loadDemo() {
+    const d = state.demo;
+    state.clients = d.clients;
+    state.problems = [];
+    state.folder = "(sample data)";
+    state.accounts = [];
+    state.resources = [];
+    for (const c of d.clients) {
+      for (const a of c.accounts) state.accounts.push({ client: c.client, account: a });
+      for (const r of c.resources) state.resources.push({ client: c.client, account: r.account, res: r });
+    }
+    state.favorites = new Set(d.favorites);
+    state.health = d.health;
+    state.lastDemoHealth = d.health;
+    $("version").textContent = "sample";
+  }
+
   function showError(msg) {
     $("error").textContent = msg;
     $("error").hidden = !msg;
   }
 
   async function load() {
+    if (state.demo) {
+      loadDemo();
+      const sel = $("account");
+      sel.replaceChildren(el("option", { value: "" }, "All accounts"));
+      for (const { client, account } of state.accounts) {
+        sel.append(el("option", { value: account.name }, client + " \u00b7 " + account.name + " (" + account.env + ", " + account.region + ")"));
+      }
+      sel.value = state.account;
+      showError("");
+      render();
+      return;
+    }
     try {
       const [data, favs] = await Promise.all([api("/api/clients"), api("/api/favorites")]);
       $("version").textContent = data.version || "";
       showError("");
+      if (state.health === state.lastDemoHealth) state.health = {};
       state.clients = data.clients;
       state.problems = data.problems || [];
       state.folder = data.folder || "";
@@ -2268,9 +2575,12 @@ function uiBrowserApp() {
     }
   }
 
-  for (const b of document.querySelectorAll(".nav")) b.addEventListener("click", () => { state.view = b.dataset.view; render(); });
+  for (const b of document.querySelectorAll(".nav[data-view]")) b.addEventListener("click", () => { state.view = b.dataset.view; render(); });
   $("account").addEventListener("change", (e) => { state.account = e.target.value; render(); refreshSignIn(); });
   $("signin").addEventListener("click", signIn);
+  $("demo-toggle").addEventListener("click", () => setDemo(!state.demo));
+  $("demo-exit").addEventListener("click", () => setDemo(false));
+  if (location.hash === "#demo") { state.demo = demoData(); state.view = "overview"; }
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("modal").hidden = true; });
   $("search").addEventListener("input", (e) => { state.search = e.target.value; render(); });
   $("doctor-account").addEventListener("click", () => state.account && runDoctor(state.account));

@@ -138,6 +138,20 @@ The UI is local and locked down:
 - A strict Content Security Policy allows only the UI's own script.
 - The UI never sees credentials. It calls the same code as the CLI.
 
+## Sample demo
+
+Click **Sample demo** at the bottom of the sidebar (or open the UI link with
+`#demo` at the end) to see Wayfinder fully built and in use, without any AWS
+access. It loads three sample clients (SSO and STS), eight accounts and 25
+EC2, RDS and EKS resources, with an **Overview** page (totals, health, items
+that need attention, active sessions and the audit log), favorites, doctor
+results, the production reason prompt, and sessions you can open and
+disconnect. A purple banner marks everything as sample data; nothing
+connects anywhere, and your own client profiles are untouched. Click **Exit
+sample demo** to go back.
+
+![Sample demo overview](docs/ui-demo-overview.png)
+
 ## Client profiles
 
 Open **Clients** in the UI to add, edit, import or delete client profiles.
