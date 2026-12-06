@@ -31,6 +31,8 @@ the right account, role and path, then checks each step.
 
 ## Quick start (Windows PowerShell)
 
+node wayfinder.cjs ui
+
 **1. Install the tools** (once). If you already have Node.js 18+ for other
 assets, skip that line.
 
