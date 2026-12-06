@@ -46,11 +46,11 @@ const (
 
 // Client is one client's configuration file.
 type Client struct {
-	Version   int        `yaml:"version"`
-	Client    string     `yaml:"client"`
-	Auth      Auth       `yaml:"auth"`
-	Accounts  []Account  `yaml:"accounts"`
-	Resources []Resource `yaml:"resources"`
+	Version   int        `yaml:"version" json:"version"`
+	Client    string     `yaml:"client" json:"client"`
+	Auth      Auth       `yaml:"auth" json:"auth"`
+	Accounts  []Account  `yaml:"accounts" json:"accounts"`
+	Resources []Resource `yaml:"resources" json:"resources"`
 
 	// Path is the file the client was loaded from. Not part of the YAML.
 	Path string `yaml:"-"`
@@ -58,27 +58,27 @@ type Client struct {
 
 // Auth says how engineers sign in to this client's AWS accounts.
 type Auth struct {
-	Method string `yaml:"method"`
+	Method string `yaml:"method" json:"method"`
 	// SSO settings, required when Method is "sso".
-	SSO *SSO `yaml:"sso,omitempty"`
+	SSO *SSO `yaml:"sso,omitempty" json:"sso,omitempty"`
 }
 
 // SSO holds IAM Identity Center settings.
 type SSO struct {
-	StartURL string `yaml:"start_url"`
-	Region   string `yaml:"region"`
+	StartURL string `yaml:"start_url" json:"start_url"`
+	Region   string `yaml:"region" json:"region"`
 }
 
 // Account is one AWS account and the role engineers use in it.
 type Account struct {
-	Name   string `yaml:"name"`
-	ID     string `yaml:"id"`
-	Region string `yaml:"region"`
+	Name   string `yaml:"name" json:"name"`
+	ID     string `yaml:"id" json:"id"`
+	Region string `yaml:"region" json:"region"`
 	// Role is the permission set (SSO) or role name engineers use.
-	Role string `yaml:"role"`
+	Role string `yaml:"role" json:"role"`
 	// Env is a free label such as dev, test or prod. "prod" turns on
 	// confirmation prompts.
-	Env string `yaml:"env"`
+	Env string `yaml:"env" json:"env"`
 }
 
 // IsProd reports whether connections to this account need confirmation.
@@ -86,32 +86,32 @@ func (a Account) IsProd() bool { return a.Env == "prod" || a.Env == "production"
 
 // Resource is something engineers connect to.
 type Resource struct {
-	Name    string `yaml:"name"`
-	Type    string `yaml:"type"`
-	Account string `yaml:"account"`
-	Group   string `yaml:"group,omitempty"`
+	Name    string `yaml:"name" json:"name"`
+	Type    string `yaml:"type" json:"type"`
+	Account string `yaml:"account" json:"account"`
+	Group   string `yaml:"group,omitempty" json:"group,omitempty"`
 
 	// EC2: the instance to open a shell on.
-	InstanceID string `yaml:"instance_id,omitempty"`
+	InstanceID string `yaml:"instance_id,omitempty" json:"instance_id,omitempty"`
 
 	// RDS: the database endpoint and port.
-	Endpoint string `yaml:"endpoint,omitempty"`
-	Port     int    `yaml:"port,omitempty"`
-	Engine   string `yaml:"engine,omitempty"`
-	DBUser   string `yaml:"db_user,omitempty"`
-	DBAuth   string `yaml:"db_auth,omitempty"`
-	SecretID string `yaml:"secret_id,omitempty"`
+	Endpoint string `yaml:"endpoint,omitempty" json:"endpoint,omitempty"`
+	Port     int    `yaml:"port,omitempty" json:"port,omitempty"`
+	Engine   string `yaml:"engine,omitempty" json:"engine,omitempty"`
+	DBUser   string `yaml:"db_user,omitempty" json:"db_user,omitempty"`
+	DBAuth   string `yaml:"db_auth,omitempty" json:"db_auth,omitempty"`
+	SecretID string `yaml:"secret_id,omitempty" json:"secret_id,omitempty"`
 
 	// EKS: the cluster name. Endpoint (above) is optional for EKS and is
 	// looked up with `aws eks describe-cluster` when empty.
-	Cluster string `yaml:"cluster,omitempty"`
+	Cluster string `yaml:"cluster,omitempty" json:"cluster,omitempty"`
 
 	// RDS and EKS: how to reach the resource.
-	Mode string `yaml:"mode,omitempty"`
+	Mode string `yaml:"mode,omitempty" json:"mode,omitempty"`
 	// Via is the SSM-managed instance used for ssm-forward mode.
-	Via string `yaml:"via,omitempty"`
+	Via string `yaml:"via,omitempty" json:"via,omitempty"`
 	// LocalPort is the preferred local port for a tunnel. Zero picks one.
-	LocalPort int `yaml:"local_port,omitempty"`
+	LocalPort int `yaml:"local_port,omitempty" json:"local_port,omitempty"`
 }
 
 // Account returns the account with the given name.

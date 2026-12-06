@@ -28,17 +28,20 @@ type Env struct {
 	HomeDir        func() (string, error)
 	Runner         execx.Runner
 	Net            aws.Net
+	// OpenBrowser opens the UI. Nil means print the link only.
+	OpenBrowser func(url string) error
 }
 
 // DefaultEnv uses the real process environment.
 func DefaultEnv() Env {
 	return Env{
-		Stdout:  os.Stdout,
-		Stderr:  os.Stderr,
-		Getenv:  os.Getenv,
-		HomeDir: os.UserHomeDir,
-		Runner:  execx.OS{},
-		Net:     aws.SystemNet{},
+		Stdout:      os.Stdout,
+		Stderr:      os.Stderr,
+		Getenv:      os.Getenv,
+		HomeDir:     os.UserHomeDir,
+		Runner:      execx.OS{},
+		Net:         aws.SystemNet{},
+		OpenBrowser: openBrowser,
 	}
 }
 
@@ -50,10 +53,12 @@ Usage:
 Commands:
   list [account]               Show accounts and resources from your client files
   doctor <account> [resource]  Check every step of the connection path
+  ui [--port 9000] [--no-browser]
+                               Start the local web UI on 127.0.0.1
   validate <file>...           Check client files (for platform teams)
   version                      Print the version
 
-Coming next: login, ssh, db, kube, ui.
+Coming next: login, ssh, db, kube.
 
 Global flags (before the command):
   --home <dir>   Wayfinder folder (default: %%WAYFINDER_HOME%% or ~/.wayfinder)
@@ -93,7 +98,9 @@ func Run(ctx context.Context, e Env, args []string) int {
 		return withHome(e, *home, func(h string) int { return runList(e, h, cmdArgs) })
 	case "doctor":
 		return withHome(e, *home, func(h string) int { return runDoctor(ctx, e, h, cmdArgs) })
-	case "login", "ssh", "db", "kube", "ui":
+	case "ui":
+		return withHome(e, *home, func(h string) int { return runUI(ctx, e, h, cmdArgs) })
+	case "login", "ssh", "db", "kube":
 		fmt.Fprintf(e.Stderr, "wayfinder %s is not available yet. It is planned for the next release.\n", cmd)
 		return 2
 	default:

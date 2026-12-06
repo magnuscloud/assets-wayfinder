@@ -20,9 +20,10 @@ the right account, role and path, then checks each step.
 | Step | What | State |
 |---|---|---|
 | 1 | Client file format, `list`, `validate`, `doctor` for AWS | done |
+| 1b | `wayfinder ui`: local web UI on port 9000 with favorites, groups by EC2, RDS, EKS, and doctor | done (Connect buttons arrive with step 2) |
 | 2 | `login` (org SSO or pasted STS credentials), `ssh` (SSM shell), `db` (port-forward, IAM DB token) | next |
 | 3 | `kube` (isolated kubeconfig, direct or SSM-forward) | planned |
-| 4 | `wayfinder ui`: local web UI with favorites grouped by EC2, RDS, EKS | planned |
+| 4 | UI: Connect buttons, active tunnels, prod confirmation | planned |
 | 5 | Signed release builds, offline installer, security note | planned |
 | 6 | Discovery from tags, Azure (Bastion) and GCP (IAP) providers | later |
 
@@ -43,6 +44,32 @@ wayfinder doctor --json acme-prod      # for scripts and the future UI
 ```
 
 Set `WAYFINDER_HOME` or pass `--home <dir>` to use a different folder.
+
+## Local UI
+
+```
+wayfinder ui                 # opens http://127.0.0.1:9000 in your browser
+wayfinder ui --port 9100     # if 9000 is taken
+wayfinder ui --no-browser    # print the link only
+```
+
+![Wayfinder UI with the doctor panel](docs/ui-doctor.png)
+
+The UI shows your favorites first, then every resource grouped by EC2, RDS
+and EKS, with an account switcher, search, and a Diagnose button that runs
+doctor and colors the health dot. Star a resource to pin it; favorites are
+saved in `<home>/favorites.json`.
+
+The UI is local and locked down:
+
+- It listens on `127.0.0.1` only, never on the network.
+- Each launch prints a one-time link with a random token. The browser swaps
+  it for an HttpOnly, SameSite=Strict cookie; nothing works without it.
+- Requests must name `127.0.0.1` or `localhost` as the host (blocks DNS
+  rebinding), and changes must come from the UI's own origin (blocks
+  requests from other tabs).
+- A strict Content Security Policy allows only the UI's own scripts.
+- The UI never sees credentials. It calls the same code as the CLI.
 
 ## Client files
 
@@ -94,6 +121,7 @@ internal/provider       cloud-neutral provider interface
 internal/provider/aws   AWS provider (doctor today)
 internal/execx          runs native tools; a fake for tests
 internal/check          doctor results, text and JSON output
+internal/ui             local web UI server, favorites, embedded static files
 ```
 
 ## Development

@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wayfinder</title>
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="mark" aria-hidden="true">◆</span> Wayfinder <span id="version" class="version"></span></div>
+  <label class="account">
+    <span class="sr">Account</span>
+    <select id="account"></select>
+  </label>
+  <input id="search" type="search" placeholder="Search resources" aria-label="Search resources">
+  <button id="doctor-account" class="btn">Run doctor</button>
+</header>
+<div id="prod-banner" class="prod-banner" hidden>Production account. Connections will ask for a reason before they start.</div>
+<div class="layout">
+  <nav class="rail" aria-label="Views">
+    <button class="nav active" data-view="favorites">Favorites <span class="count" data-count="favorites"></span></button>
+    <div class="nav-head">Resources</div>
+    <button class="nav" data-view="ec2">EC2 instances <span class="count" data-count="ec2"></span></button>
+    <button class="nav" data-view="rds">RDS databases <span class="count" data-count="rds"></span></button>
+    <button class="nav" data-view="eks">EKS clusters <span class="count" data-count="eks"></span></button>
+    <button class="nav" data-view="all">All <span class="count" data-count="all"></span></button>
+  </nav>
+  <main>
+    <div id="error" class="error" hidden></div>
+    <h1 id="view-title">Favorites</h1>
+    <p id="empty" class="empty" hidden></p>
+    <div id="groups"></div>
+  </main>
+  <aside id="panel" class="panel" hidden aria-live="polite">
+    <div class="panel-head">
+      <h2 id="panel-title">Doctor</h2>
+      <button id="panel-close" class="btn ghost" aria-label="Close">Close</button>
+    </div>
+    <p id="panel-summary" class="summary"></p>
+    <div id="panel-body"></div>
+  </aside>
+</div>
+</body>
+</html>
