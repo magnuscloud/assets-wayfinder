@@ -301,7 +301,7 @@ async function withUI(fn) {
       if (cookie) headers.Cookie = `wayfinder_session=${TOKEN}`;
       if (origin) headers.Origin = origin;
       if (body !== undefined) headers["Content-Type"] = type;
-      const r = http.request({ port, method, path: p, headers }, (res) => {
+      const r = http.request({ host: "127.0.0.1", port, method, path: p, headers }, (res) => {
         let data = "";
         res.on("data", (c) => { data += c; });
         res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
