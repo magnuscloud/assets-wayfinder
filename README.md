@@ -27,23 +27,69 @@ the right account, role and path, then checks each step.
 | 5 | Signed release builds, offline installer, security note | planned |
 | 6 | Discovery from tags, Azure (Bastion) and GCP (IAP) providers | later |
 
-## Quick start (Windows)
+## Quick start (Windows PowerShell)
 
-1. Install [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html)
-   and the [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html).
-   Install kubectl if you use EKS.
-2. Build Wayfinder (Go 1.24 or later): `go build -o wayfinder.exe ./cmd/wayfinder`
-3. Copy your client's file into `%USERPROFILE%\.wayfinder\clients\`.
-4. Run:
+**1. Install the tools** (once). In PowerShell:
 
-```
-wayfinder list
-wayfinder doctor acme-prod
-wayfinder doctor acme-prod orders-db
-wayfinder doctor --json acme-prod      # for scripts and the future UI
+```powershell
+winget install --id Git.Git -e
+winget install --id GoLang.Go -e                    # Go 1.24 or later
+winget install --id Amazon.AWSCLI -e                # AWS CLI v2
+winget install --id Amazon.SessionManagerPlugin -e
+winget install --id Kubernetes.kubectl -e           # only if you use EKS
 ```
 
-Set `WAYFINDER_HOME` or pass `--home <dir>` to use a different folder.
+Close and reopen PowerShell so the new tools are on PATH, then check:
+`go version`, `aws --version`, `session-manager-plugin --version`.
+If winget is blocked on your laptop, use the MSI installers from the Go and
+AWS websites instead.
+
+**2. Build Wayfinder.**
+
+```powershell
+cd $HOME
+git clone https://github.com/magnuscloud/assets-wayfinder.git
+cd assets-wayfinder
+go build -o wayfinder.exe ./cmd/wayfinder
+.\wayfinder.exe version
+```
+
+**3. Add your client file.** Use the file from the client's platform team,
+or start from the example and edit the account IDs, roles and resources:
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\.wayfinder\clients" | Out-Null
+Copy-Item .\examples\acme.yaml "$HOME\.wayfinder\clients\"
+.\wayfinder.exe validate "$HOME\.wayfinder\clients\acme.yaml"
+```
+
+**4. Run it.**
+
+```powershell
+.\wayfinder.exe list
+.\wayfinder.exe doctor acme-prod
+.\wayfinder.exe doctor acme-prod orders-db
+.\wayfinder.exe ui                       # opens http://127.0.0.1:9000
+```
+
+Press Ctrl+C in PowerShell to stop the UI. To run `wayfinder` from any
+folder, copy `wayfinder.exe` to a folder on your PATH.
+
+**Signing in before `wayfinder login` exists.** Doctor writes an isolated
+AWS config for each client. Until `wayfinder login` ships in step 2, you can
+sign in with SSO using that file:
+
+```powershell
+$env:AWS_CONFIG_FILE = "$HOME\.wayfinder\state\acme\aws\config"
+aws sso login --sso-session wayfinder-acme
+Remove-Item Env:AWS_CONFIG_FILE
+```
+
+If your laptop reaches AWS through a proxy, set it for the session first:
+`$env:HTTPS_PROXY = "http://proxy.example:8080"`.
+
+Set `WAYFINDER_HOME` or pass `--home <dir>` to use a different folder than
+`$HOME\.wayfinder`.
 
 ## Local UI
 
