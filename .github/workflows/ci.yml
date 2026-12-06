@@ -10,12 +10,12 @@ jobs:
     strategy:
       matrix:
         os: [windows-latest, ubuntu-latest]
+        node: [18, 22]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-node@v4
         with:
-          go-version-file: go.mod
-      - run: go vet ./...
-      - run: go test ./...
-      - run: go build -o dist/ ./cmd/wayfinder
+          node-version: ${{ matrix.node }}
+      - run: node --test test/wayfinder.test.cjs
+      - run: node wayfinder.cjs validate examples/acme.yaml

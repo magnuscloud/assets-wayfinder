@@ -8,50 +8,51 @@ It does not replace the cloud's own tools. It wraps them: the AWS CLI, the
 Session Manager plugin and kubectl do the real work, and Wayfinder works out
 the right account, role and path, then checks each step.
 
+- **One file, nothing to install.** `wayfinder.cjs` runs on Node.js 18 or
+  later. No npm packages, no build step, no compiled binary for Windows to
+  block. Security teams can read the whole tool in one file.
 - No SSH keys, no long-lived credentials, no inbound ports.
 - Each client gets its own isolated AWS config. Your own `~/.aws/config` and
   `~/.aws/credentials` are never read or changed.
 - One file per client, owned by the client's platform team, says which
   accounts and resources exist.
-- Windows first. macOS and Linux builds come from the same code.
+- A CLI and a local web UI on `127.0.0.1:9000`.
 
 ## Status
 
 | Step | What | State |
 |---|---|---|
 | 1 | Client file format, `list`, `validate`, `doctor` for AWS | done |
-| 1b | `wayfinder ui`: local web UI on port 9000 with favorites, groups by EC2, RDS, EKS, and doctor | done (Connect buttons arrive with step 2) |
+| 1b | `ui`: local web UI on port 9000 with favorites, groups by EC2, RDS, EKS, and doctor | done (Connect buttons arrive with step 2) |
 | 2 | `login` (org SSO or pasted STS credentials), `ssh` (SSM shell), `db` (port-forward, IAM DB token) | next |
 | 3 | `kube` (isolated kubeconfig, direct or SSM-forward) | planned |
 | 4 | UI: Connect buttons, active tunnels, prod confirmation | planned |
-| 5 | Signed release builds, offline installer, security note | planned |
-| 6 | Discovery from tags, Azure (Bastion) and GCP (IAP) providers | later |
+| 5 | Discovery from tags, Azure (Bastion) and GCP (IAP) providers | later |
 
 ## Quick start (Windows PowerShell)
 
-**1. Install the tools** (once). In PowerShell:
+**1. Install the tools** (once). If you already have Node.js 18+ for other
+assets, skip that line.
 
 ```powershell
-winget install --id Git.Git -e
-winget install --id GoLang.Go -e                    # Go 1.24 or later
+winget install --id OpenJS.NodeJS.LTS -e
 winget install --id Amazon.AWSCLI -e                # AWS CLI v2
 winget install --id Amazon.SessionManagerPlugin -e
 winget install --id Kubernetes.kubectl -e           # only if you use EKS
 ```
 
-Close and reopen PowerShell so the new tools are on PATH, then check:
-`go version`, `aws --version`, `session-manager-plugin --version`.
-If winget is blocked on your laptop, use the MSI installers from the Go and
-AWS websites instead.
+Close and reopen PowerShell, then check: `node --version`, `aws --version`,
+`session-manager-plugin --version`. If winget is blocked, use the MSI
+installers from the Node.js and AWS websites.
 
-**2. Build Wayfinder.**
+**2. Get Wayfinder.** Clone the repository, or just download
+`wayfinder.cjs` and `examples/acme.yaml`; nothing else is needed.
 
 ```powershell
 cd $HOME
 git clone https://github.com/magnuscloud/assets-wayfinder.git
 cd assets-wayfinder
-go build -o wayfinder.exe ./cmd/wayfinder
-.\wayfinder.exe version
+node wayfinder.cjs version
 ```
 
 **3. Add your client file.** Use the file from the client's platform team,
@@ -60,24 +61,24 @@ or start from the example and edit the account IDs, roles and resources:
 ```powershell
 New-Item -ItemType Directory -Force "$HOME\.wayfinder\clients" | Out-Null
 Copy-Item .\examples\acme.yaml "$HOME\.wayfinder\clients\"
-.\wayfinder.exe validate "$HOME\.wayfinder\clients\acme.yaml"
+node wayfinder.cjs validate "$HOME\.wayfinder\clients\acme.yaml"
 ```
 
 **4. Run it.**
 
 ```powershell
-.\wayfinder.exe list
-.\wayfinder.exe doctor acme-prod
-.\wayfinder.exe doctor acme-prod orders-db
-.\wayfinder.exe ui                       # opens http://127.0.0.1:9000
+node wayfinder.cjs ui                      # opens http://127.0.0.1:9000
+node wayfinder.cjs list
+node wayfinder.cjs doctor acme-prod
+node wayfinder.cjs doctor acme-prod orders-db
+node wayfinder.cjs doctor --json acme-prod
 ```
 
-Press Ctrl+C in PowerShell to stop the UI. To run `wayfinder` from any
-folder, copy `wayfinder.exe` to a folder on your PATH.
+Press Ctrl+C in PowerShell to stop the UI.
 
-**Signing in before `wayfinder login` exists.** Doctor writes an isolated
-AWS config for each client. Until `wayfinder login` ships in step 2, you can
-sign in with SSO using that file:
+**Signing in before `login` exists.** Doctor writes an isolated AWS config
+for each client. Until `login` ships in step 2, sign in with SSO using that
+file:
 
 ```powershell
 $env:AWS_CONFIG_FILE = "$HOME\.wayfinder\state\acme\aws\config"
@@ -88,15 +89,15 @@ Remove-Item Env:AWS_CONFIG_FILE
 If your laptop reaches AWS through a proxy, set it for the session first:
 `$env:HTTPS_PROXY = "http://proxy.example:8080"`.
 
-Set `WAYFINDER_HOME` or pass `--home <dir>` to use a different folder than
-`$HOME\.wayfinder`.
+Set `WAYFINDER_HOME` or pass `--home <dir>` (before the command) to use a
+different folder than `$HOME\.wayfinder`.
 
 ## Local UI
 
-```
-wayfinder ui                 # opens http://127.0.0.1:9000 in your browser
-wayfinder ui --port 9100     # if 9000 is taken
-wayfinder ui --no-browser    # print the link only
+```powershell
+node wayfinder.cjs ui                  # http://127.0.0.1:9000, opens your browser
+node wayfinder.cjs ui --port 9100      # if 9000 is taken
+node wayfinder.cjs ui --no-browser     # print the link only
 ```
 
 ![Wayfinder UI with the doctor panel](docs/ui-doctor.png)
@@ -114,25 +115,27 @@ The UI is local and locked down:
 - Requests must name `127.0.0.1` or `localhost` as the host (blocks DNS
   rebinding), and changes must come from the UI's own origin (blocks
   requests from other tabs).
-- A strict Content Security Policy allows only the UI's own scripts.
+- A strict Content Security Policy allows only the UI's own script.
 - The UI never sees credentials. It calls the same code as the CLI.
 
 ## Client files
 
 See [examples/acme.yaml](examples/acme.yaml) for a complete, commented file.
-The main parts are:
+Files go in `<home>/clients/` and may be `.yaml` or `.json`.
 
 - `auth.method`: `sso` for the client's org SSO (IAM Identity Center), or
   `sts` for temporary credentials copied from the client's SSO portal.
-- `accounts`: name, 12-digit ID, region, role (the SSO permission set) and
-  env. Accounts with `env: prod` will ask for confirmation before connecting.
+- `accounts`: name, 12-digit ID (in quotes), region, role (the SSO
+  permission set) and env. Accounts with `env: prod` get a red banner and
+  will ask for confirmation before connecting.
 - `resources`: `ec2` (instance ID), `rds` (endpoint and port) and `eks`
   (cluster name). RDS and EKS use `mode: direct` (default) when the laptop
   routes to the VPC, or `mode: ssm-forward` with `via: <instance-id>` to
   tunnel through an SSM-managed instance in the VPC.
 
-Unknown keys are rejected, and every problem is reported at once. Platform
-teams can check a file with `wayfinder validate acme.yaml`.
+Wayfinder reads plain block YAML (maps, lists, values, comments). Anchors,
+`{ }` maps and multi-line strings are rejected with a line number. Unknown
+keys are rejected, and every problem is reported at once.
 
 ## What doctor checks
 
@@ -156,27 +159,13 @@ to fix.
 
 Doctor exits with code 1 if any check fails.
 
-## Layout
-
-```
-cmd/wayfinder           entry point
-internal/cli            commands
-internal/config         client file schema, loading and validation
-internal/awsenv         per-client AWS CLI config and environment
-internal/provider       cloud-neutral provider interface
-internal/provider/aws   AWS provider (doctor today)
-internal/execx          runs native tools; a fake for tests
-internal/check          doctor results, text and JSON output
-internal/ui             local web UI server, favorites, embedded static files
-```
-
 ## Development
 
-```
-go vet ./...
-go test ./...
-GOOS=windows GOARCH=amd64 go build -o dist/wayfinder.exe ./cmd/wayfinder
+```powershell
+node --test test/wayfinder.test.cjs
 ```
 
-Tests use a fake command runner and fake network, so they never call AWS.
-CI runs on Windows and Linux.
+`wayfinder.cjs` is organized in numbered sections (YAML reader, client
+schema, AWS config isolation, tool runner, doctor, UI server, UI page,
+command line). Tests use a fake tool runner and fake network, so they never
+call AWS. CI runs on Windows and Linux with Node 18 and 22.

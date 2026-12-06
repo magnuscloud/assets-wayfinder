@@ -1,13 +1,13 @@
 # Example client file. A client's platform team owns this file and gives it
 # to engineers, who copy it to %USERPROFILE%\.wayfinder\clients\ (Windows)
-# or ~/.wayfinder/clients/ (Mac, Linux). Check it with: wayfinder validate acme.yaml
+# or ~/.wayfinder/clients/ (Mac, Linux). Check it with: node wayfinder.cjs validate acme.yaml
 version: 1
 client: acme
 
 # How engineers sign in.
-#   sso: the client's org SSO (AWS IAM Identity Center), via `wayfinder login`.
+#   sso: the client's org SSO (AWS IAM Identity Center), via `node wayfinder.cjs login` (coming next).
 #   sts: temporary credentials copied from the client's SSO portal and pasted
-#        into `wayfinder login`. Remove the sso block when you use sts.
+#        into `node wayfinder.cjs login` (coming next). Remove the sso block when you use sts.
 auth:
   method: sso
   sso:
