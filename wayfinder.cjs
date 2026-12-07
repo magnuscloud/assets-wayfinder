@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.12.0";
+const VERSION = "0.13.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -246,7 +246,11 @@ class ValidationError extends Error {
   }
 }
 
-const isProd = (account) => account.env === "prod" || account.env === "production";
+// An account is production when its environment is "prod" or "production"
+// (always), or is marked production in the environments list in Settings.
+const isProd = (account, envs) => account.env === "prod" || account.env === "production" ||
+  (Array.isArray(envs) && envs.some((e) => e.prod && e.name === account.env));
+const prodEnvs = (home) => loadSettings(home).environments;
 const modeOf = (res) => res.mode || MODE_DIRECT;
 
 function isObj(v) {
@@ -1279,7 +1283,7 @@ async function dbCredentials(deps, env, account, res) {
 async function confirmAndAudit(deps, io, opts, client, account, res, action) {
   if (opts.audited) return true; // the UI already asked and logged
   let reason = "";
-  if (isProd(account)) {
+  if (isProd(account, prodEnvs(deps.home))) {
     io.out(`\n${account.name} is a PRODUCTION account.\n`);
     reason = cleanReason(opts.reason || await io.prompt("Reason or ticket for this connection: "));
     if (!reason) {
@@ -1520,7 +1524,7 @@ async function kubeCommand(deps, io, opts, client, account, res) {
   }
 
   const context = `${account.name}-${res.name}`;
-  io.out(`\nConnected to ${res.cluster} (Kubernetes ${cluster.version}) in ${account.name}${isProd(account) ? " [PRODUCTION]" : ""}.\n` +
+  io.out(`\nConnected to ${res.cluster} (Kubernetes ${cluster.version}) in ${account.name}${isProd(account, prodEnvs(deps.home)) ? " [PRODUCTION]" : ""}.\n` +
     `A new shell is starting with KUBECONFIG set to the context ${context}. Try: kubectl get nodes\n` +
     `Type exit to leave${forward ? " and close the tunnel" : ""}.\n\n`);
   let code;
@@ -1762,7 +1766,7 @@ async function kubeCloud(deps, io, opts, client, account, res) {
     return 0;
   }
   const context = `${account.name}-${res.name}`;
-  io.out(`\nConnected to ${res.cluster} in ${account.name}${isProd(account) ? " [PRODUCTION]" : ""}.\n` +
+  io.out(`\nConnected to ${res.cluster} in ${account.name}${isProd(account, prodEnvs(deps.home)) ? " [PRODUCTION]" : ""}.\n` +
     `A new shell is starting with KUBECONFIG set for this cluster. Try: kubectl get nodes\nType exit to leave.\n\n`);
   const shellEnv = { KUBECONFIG: file, WAYFINDER_CONTEXT: context };
   for (const k of ["AZURE_CONFIG_DIR", "AZURE_EXTENSION_DIR", "CLOUDSDK_CONFIG", "CLOUDSDK_CORE_PROJECT"]) if (env[k]) shellEnv[k] = env[k];
@@ -2123,15 +2127,31 @@ const SHELL_CHOICES = {
   linux: [["auto", "Your login shell"], ["bash", "bash"], ["zsh", "zsh"]],
 };
 const platformKey = (p) => (p === "win32" || p === "darwin" ? p : "linux");
-const DEFAULT_SETTINGS = { terminal: "auto", shell: "auto" };
+// The environments offered for accounts, in order. prod: connections ask
+// for a reason and are marked production.
+const DEFAULT_ENVIRONMENTS = [{ name: "dev" }, { name: "test" }, { name: "uat" }, { name: "staging" }, { name: "prod", prod: true }];
+const DEFAULT_SETTINGS = { terminal: "auto", shell: "auto", environments: DEFAULT_ENVIRONMENTS };
+
+function checkEnvironments(list) {
+  if (!Array.isArray(list) || !list.length) throw new Error("environments must be a list with at least one entry");
+  if (list.length > 30) throw new Error("at most 30 environments");
+  const seen = new Set();
+  return list.map((e, i) => {
+    const name = isObj(e) && typeof e.name === "string" ? e.name.trim().toLowerCase() : "";
+    if (!/^[a-z0-9][a-z0-9_-]{0,23}$/.test(name)) throw new Error(`environment ${i + 1}: use 1-24 lowercase letters, digits, dashes or underscores`);
+    if (seen.has(name)) throw new Error(`environment "${name}" is listed twice`);
+    seen.add(name);
+    // prod and production are always production.
+    return name === "prod" || name === "production" || e.prod === true ? { name, prod: true } : { name };
+  });
+}
 
 function loadSettings(home) {
-  try {
-    const v = JSON.parse(fs.readFileSync(path.join(home, "settings.json"), "utf8"));
-    return { ...DEFAULT_SETTINGS, ...(isObj(v) ? v : {}) };
-  } catch {
-    return { ...DEFAULT_SETTINGS };
-  }
+  let v = {};
+  try { v = JSON.parse(fs.readFileSync(path.join(home, "settings.json"), "utf8")); } catch { v = {}; }
+  const out = { ...DEFAULT_SETTINGS, ...(isObj(v) ? v : {}) };
+  try { out.environments = checkEnvironments(out.environments); } catch { out.environments = DEFAULT_ENVIRONMENTS; }
+  return out;
 }
 
 function saveSettings(home, input, platform = process.platform) {
@@ -2143,6 +2163,7 @@ function saveSettings(home, input, platform = process.platform) {
     if (!allowed.includes(input[k])) throw new Error(`${k} must be one of: ${allowed.join(", ")}`);
     next[k] = input[k];
   }
+  if (input.environments !== undefined) next.environments = checkEnvironments(input.environments);
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
   return next;
@@ -2524,7 +2545,7 @@ function createUIHandler(opts) {
           if (!target) return json(res, 404, { error: `no resource named "${body.resource}" in account ${account.name}` });
           const action = ACTION_BY_TYPE[target.type];
           const reason = cleanReason(body.reason);
-          if (isProd(account) && !reason) return json(res, 400, { error: "a reason is required for production", needsReason: true });
+          if (isProd(account, prodEnvs(opts.home)) && !reason) return json(res, 400, { error: "a reason is required for production", needsReason: true });
           auditLog(opts.home, { client: client.client, account: account.name, resource: target.name, action, reason: reason || undefined, via: "ui" });
           try { launch([action, account.name, target.name, "--audited", "--pause"], termEnv); } catch (e) { return json(res, 500, { error: e.message }); }
           return json(res, 200, { ok: true, action,
@@ -2616,6 +2637,7 @@ const UI_HTML = `<!DOCTYPE html>
     <button class="nav" data-view="all">All <span class="count" data-count="all"></span></button>
     <div class="nav-head">Settings</div>
     <button class="nav" data-view="clients">Clients <span class="count" data-count="clients"></span></button>
+    <button class="nav" data-view="environments">Environments</button>
     <button class="nav" data-view="terminal">Terminal</button>
     <div class="nav-head">Demo</div>
     <button class="nav demo-nav" id="demo-toggle" type="button">Sample demo</button>
@@ -2747,6 +2769,15 @@ body.demo .topbar { border-bottom: 3px solid #8b6cf0; }
 .chip.ok { background: #e3f5ea; color: var(--pass); } .chip.off { background: #fdecec; color: var(--fail); } .chip.part { background: #fff3dc; color: var(--warn); }
 .crumb { border: 0; background: none; padding: 0; color: var(--accent); font: inherit; cursor: pointer; }
 .crumb:hover { text-decoration: underline; }
+.linkish { border: 0; background: none; padding: 0; font: inherit; color: var(--accent); cursor: pointer; text-decoration: underline; }
+.env-list { border: 1px solid var(--line); border-radius: 8px; margin-bottom: 10px; }
+.env-row { display: flex; align-items: flex-end; gap: 12px; padding: 10px 12px; border-top: 1px solid var(--line); }
+.env-row:first-child { border-top: 0; }
+.env-row .spacer { flex: 1; }
+.env-row .badge { margin-bottom: 8px; }
+.check-label { display: flex; align-items: center; gap: 6px; height: 32px; font-size: 13px; }
+.note-muted { color: var(--muted); font-size: 12px; margin-bottom: 8px; }
+.env-actions { margin-top: 14px; }
 .crumb-sep { color: var(--muted); margin: 0 8px; font-weight: 400; }
 .table td.nowrap { white-space: nowrap; }
 .detail-bar { align-items: center; max-width: 1100px; }
@@ -2796,8 +2827,13 @@ function uiBrowserApp() {
     eks: "EKS clusters", aks: "AKS clusters", gke: "GKE clusters" };
   const KINDS = { servers: ["ec2", "azure-vm", "gcp-vm"], databases: ["rds", "azure-db", "gcp-db"], kubernetes: ["eks", "aks", "gke"] };
   const VIEW_TITLE = { favorites: "Favorites", servers: "Servers", databases: "Databases", kubernetes: "Kubernetes clusters", all: "All resources",
-    clients: "Clients", client: "Client", edit: "Client profile", overview: "Overview", terminal: "Terminal" };
-  const ENVS = ["dev", "test", "uat", "staging", "prod"];
+    clients: "Clients", client: "Client", environments: "Environments", edit: "Client profile", overview: "Overview", terminal: "Terminal" };
+  // Environments come from Settings; this is the list until they load.
+  state.envs = [{ name: "dev" }, { name: "test" }, { name: "uat" }, { name: "staging" }, { name: "prod", prod: true }];
+  // An account's environment choices: the list, plus its current value if
+  // that was removed from the list, so editing never changes it silently.
+  const envOptions = (cur) => state.envs.map((e) => [e.name, e.name + (e.prod ? " (production)" : "")])
+    .concat(cur && !state.envs.some((e) => e.name === cur) ? [[cur, cur + " (not in list)"]] : []);
   const CLOUD_LABEL = { aws: "AWS", azure: "Azure", gcp: "Google Cloud" };
   const TYPES_BY_CLOUD = { aws: ["ec2", "rds", "eks"], azure: ["azure-vm", "azure-db", "aks"], gcp: ["gcp-vm", "gcp-db", "gke"] };
   const TYPE_OPTION = { ec2: "EC2 instance", rds: "RDS database", eks: "EKS cluster", "azure-vm": "Azure VM", "azure-db": "Azure database (private endpoint)",
@@ -2839,7 +2875,7 @@ function uiBrowserApp() {
   }
 
   const key = (r) => r.account + "/" + r.res.name;
-  const isProd = (a) => a.env === "prod" || a.env === "production";
+  const isProd = (a) => a.env === "prod" || a.env === "production" || state.envs.some((e) => e.prod && e.name === a.env);
   const accountOf = (r) => state.accounts.find((a) => a.account.name === r.account).account;
 
   function describe(res) {
@@ -2891,11 +2927,11 @@ function uiBrowserApp() {
     }
     const navView = state.view === "edit" || state.view === "client" ? "clients" : state.view;
     for (const b of document.querySelectorAll(".nav")) b.classList.toggle("active", b.dataset.view === navView);
-    $("search").disabled = ["clients", "client", "edit", "terminal"].includes(state.view);
-    if (state.view === "terminal") {
+    $("search").disabled = ["clients", "client", "edit", "terminal", "environments"].includes(state.view);
+    if (state.view === "terminal" || state.view === "environments") {
       $("empty").hidden = true;
       $("prod-banner").hidden = true;
-      return renderTerminal();
+      return state.view === "terminal" ? renderTerminal() : renderEnvironments();
     }
     if (state.view === "clients" || state.view === "client" || state.view === "edit") {
       $("empty").hidden = true;
@@ -3248,6 +3284,60 @@ function uiBrowserApp() {
         } }, "Save"))));
   }
 
+  // Settings > Environments: the list offered for accounts, and which ones
+  // are production (connections ask for a reason and are logged with it).
+  function renderEnvironments() {
+    const groups = $("groups");
+    const list = state.envDraft || (state.envDraft = state.envs.map((e) => ({ ...e })));
+    const used = (name) => state.accounts.filter((a) => a.account.env === name).length;
+    const box = el("div", { class: "form" },
+      el("h2", null, "Environments"),
+      el("p", { class: "help" }, "The environments you can pick for an account, in this order. Mark the ones that are production: connecting to their accounts asks for a reason or ticket, " +
+        "which goes in your audit log, and they are shown in red. prod and production are always production. Removing an environment does not change accounts that use it. Saved on this laptop only."));
+    const rows = el("div", { class: "env-list" });
+    list.forEach((e, i) => {
+      const n = used(e.name);
+      const prodBox = el("input", { type: "checkbox", "aria-label": "Production" });
+      prodBox.checked = !!e.prod || e.name === "prod" || e.name === "production";
+      prodBox.disabled = e.name === "prod" || e.name === "production";
+      prodBox.addEventListener("change", () => { e.prod = prodBox.checked; render(); });
+      rows.append(el("div", { class: "env-row" },
+        field("Name", e.name, (v) => { e.name = v.trim().toLowerCase(); }, { placeholder: "e.g. qa", width: "180px", onChange: render }),
+        el("label", { class: "check-label" }, prodBox, " Production"),
+        el("span", { class: "badge" + (prodBox.checked ? " prod" : "") }, e.name || "-"),
+        el("span", { class: "note-muted" }, n ? "used by " + n + " account" + (n === 1 ? "" : "s") : "not used"),
+        el("span", { class: "spacer" }),
+        el("button", { class: "btn small", disabled: i === 0, title: "Move up", onclick: () => { list.splice(i - 1, 0, list.splice(i, 1)[0]); render(); } }, "\u2191"),
+        el("button", { class: "btn small", disabled: i === list.length - 1, title: "Move down", onclick: () => { list.splice(i + 1, 0, list.splice(i, 1)[0]); render(); } }, "\u2193"),
+        el("button", { class: "btn small danger", disabled: list.length === 1, onclick: () => { list.splice(i, 1); render(); } }, "Remove")));
+    });
+    box.append(rows,
+      el("button", { class: "btn small", onclick: () => { list.push({ name: "" }); render(); } }, "Add environment"),
+      el("div", { class: "form-actions env-actions" },
+        el("button", { class: "btn primary", onclick: saveEnvironments }, "Save"),
+        el("button", { class: "btn", onclick: () => { state.envDraft = null; render(); } }, "Undo changes")));
+    groups.replaceChildren(box);
+  }
+
+  async function saveEnvironments() {
+    const list = state.envDraft.filter((e) => e.name);
+    if (state.demo) {
+      state.envs = list.map((e) => ({ ...e }));
+      state.envDraft = null;
+      render();
+      return toast("Sample demo: changed for this demo only.");
+    }
+    try {
+      const view = await api("/api/settings", { method: "PUT", body: { environments: list } });
+      state.envs = view.settings.environments;
+      state.envDraft = null;
+      toast("Saved " + state.envs.length + " environments.");
+      render();
+    } catch (e) {
+      toast(e.message, true);
+    }
+  }
+
   // ---- Clients list and client detail ----
 
   const SIGNIN_LABEL = { sso: "Org SSO", sts: "Pasted STS", azure: "Azure sign-in (az)", gcp: "Google sign-in (gcloud)" };
@@ -3554,7 +3644,8 @@ function uiBrowserApp() {
     // Accounts
     const accounts = el("div", { class: "form" },
       el("h2", null, "Cloud accounts"),
-      el("p", { class: "help" }, "One entry per AWS account, Azure subscription or Google Cloud project. Accounts marked prod ask for a reason before connecting."));
+      el("p", { class: "help" }, "One entry per AWS account, Azure subscription or Google Cloud project. Accounts in a production environment ask for a reason before connecting. ",
+        el("button", { class: "linkish", onclick: () => { state.view = "environments"; render(); } }, "Edit the environment list")));
     d.accounts.forEach((a, i) => {
       const cloud = cloudOf(a);
       const fields = [
@@ -3572,7 +3663,7 @@ function uiBrowserApp() {
           field("Region", a.region, (v) => { a.region = v; }, { placeholder: "ap-south-1", width: "120px" }),
           field("Sign-in", a.signin || d.auth.method, (v) => { a.signin = v; render(); }, { options: [["sso", "Org SSO (client's)"], ["sts", "Pasted STS"]] }),
           field((a.signin || d.auth.method) === "sso" ? "Role (permission set)" : "Role (optional)", a.role, (v) => { a.role = v; }, { placeholder: "ReadOnlyEngineer", width: "170px" }),
-          field("Environment", a.env, (v) => { a.env = v; }, { options: ENVS }),
+          field("Environment", a.env, (v) => { a.env = v; }, { options: envOptions(a.env) }),
           field("Bastion host (optional)", a.bastion, (v) => { a.bastion = v; }, { placeholder: "i-0abc...", width: "190px",
             onChange: () => { for (const r of d.resources) if (r.account === a.name && r.mode === "ssm-forward") prefillVia(r); render(); },
             hint: "SSM-managed instance used for SSM forward connections in this account" }));
@@ -3580,13 +3671,13 @@ function uiBrowserApp() {
         fields.push(
           field("Subscription ID", a.subscription, (v) => { a.subscription = v; }, { placeholder: "0b1c2d3e-....", width: "290px" }),
           field("Tenant (ID or domain)", a.tenant, (v) => { a.tenant = v; }, { placeholder: "contoso.onmicrosoft.com", width: "200px" }),
-          field("Environment", a.env, (v) => { a.env = v; }, { options: ENVS }),
+          field("Environment", a.env, (v) => { a.env = v; }, { options: envOptions(a.env) }),
           field("Azure Bastion (optional)", a.bastion, (v) => { a.bastion = v; }, { placeholder: "bas-hub", width: "150px", hint: "Bastion used to reach VMs (Standard or Premium, native client on)" }),
           field("Bastion resource group", a.bastion_group, (v) => { a.bastion_group = v; }, { placeholder: "rg-network-hub", width: "150px" }));
       } else {
         fields.push(
           field("Project ID", a.project, (v) => { a.project = v; }, { placeholder: "acme-dev-123", width: "170px" }),
-          field("Environment", a.env, (v) => { a.env = v; }, { options: ENVS }));
+          field("Environment", a.env, (v) => { a.env = v; }, { options: envOptions(a.env) }));
       }
       fields.push(
         el("button", { class: "btn small", title: "Find this account's servers, databases and clusters in " + CLOUD_LABEL[cloud], onclick: () => discoverInto(a) }, "Discover"),
@@ -4186,7 +4277,8 @@ function uiBrowserApp() {
       return;
     }
     try {
-      const [data, favs] = await Promise.all([api("/api/clients"), api("/api/favorites")]);
+      const [data, favs, settings] = await Promise.all([api("/api/clients"), api("/api/favorites"), api("/api/settings").catch(() => null)]);
+      if (settings && settings.settings.environments) state.envs = settings.settings.environments;
       $("version").textContent = data.version || "";
       showError("");
       if (state.health === state.lastDemoHealth) state.health = {};
@@ -4211,7 +4303,7 @@ function uiBrowserApp() {
     }
   }
 
-  for (const b of document.querySelectorAll(".nav[data-view]")) b.addEventListener("click", () => { state.view = b.dataset.view; render(); });
+  for (const b of document.querySelectorAll(".nav[data-view]")) b.addEventListener("click", () => { state.view = b.dataset.view; state.envDraft = null; render(); });
   $("account").addEventListener("change", (e) => {
     state.account = e.target.value;
     const entry = state.accounts.find((a) => a.account.name === state.account);
@@ -4376,7 +4468,7 @@ async function main(argv, io) {
         for (const a of c.accounts) {
           if (args[0] && a.name !== args[0]) continue;
           const where = { aws: () => `${a.id}, ${a.region}`, azure: () => `Azure subscription ${a.subscription}`, gcp: () => `GCP project ${a.project}` }[cloudOf(a)]();
-          io.out(`${a.name}  (client ${c.client}, ${where}, ${isProd(a) ? "PROD" : a.env || "no env"})\n`);
+          io.out(`${a.name}  (client ${c.client}, ${where}, ${isProd(a, prodEnvs(home())) ? "PROD" : a.env || "no env"})\n`);
           for (const t of TYPES_BY_CLOUD[cloudOf(a)]) {
             const rs = resourcesIn(c, a.name).filter((r) => r.type === t);
             if (!rs.length) continue;

@@ -1307,14 +1307,38 @@ test("planTerminal: default console, Windows Terminal, iTerm2 and Linux terminal
 
 test("settings: saved per laptop, only known choices accepted", async () => {
   const home = cliHome();
-  assert.deepEqual(w.loadSettings(home), { terminal: "auto", shell: "auto" });
-  assert.deepEqual(w.saveSettings(home, { shell: "git-bash", terminal: "windows-terminal" }, "win32"), { terminal: "windows-terminal", shell: "git-bash" });
+  const ENVS = [{ name: "dev" }, { name: "test" }, { name: "uat" }, { name: "staging" }, { name: "prod", prod: true }];
+  assert.deepEqual(w.loadSettings(home), { terminal: "auto", shell: "auto", environments: ENVS });
+  assert.deepEqual(w.saveSettings(home, { shell: "git-bash", terminal: "windows-terminal" }, "win32"), { terminal: "windows-terminal", shell: "git-bash", environments: ENVS });
   assert.throws(() => w.saveSettings(home, { shell: "git-bash" }, "linux"), /shell must be one of: auto, bash, zsh/);
   assert.throws(() => w.saveSettings(home, { terminal: "calc.exe" }, "win32"), /terminal must be one of/);
   const view = w.settingsView(home, "win32", finder({ wt: "C:\\wt.exe" }));
   assert.equal(view.settings.shell, "git-bash");
   assert.deepEqual(view.terminal.map((c) => [c.value, c.found]), [["auto", true], ["windows-terminal", true]]);
   assert.equal(view.shell.find((c) => c.value === "pwsh").found, false);
+});
+
+test("settings: environments list is editable and decides production", async () => {
+  const home = cliHome();
+  const saved = w.saveSettings(home, { environments: [{ name: " QA " }, { name: "dr", prod: true }, { name: "production" }] });
+  assert.deepEqual(saved.environments, [{ name: "qa" }, { name: "dr", prod: true }, { name: "production", prod: true }]);
+  assert.deepEqual(w.loadSettings(home).environments, saved.environments);
+  assert.throws(() => w.saveSettings(home, { environments: [] }), /at least one/);
+  assert.throws(() => w.saveSettings(home, { environments: [{ name: "a b" }] }), /lowercase/);
+  assert.throws(() => w.saveSettings(home, { environments: [{ name: "qa" }, { name: "QA" }] }), /listed twice/);
+  // A broken list in the file falls back to the defaults.
+  fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify({ environments: "nope" }));
+  assert.equal(w.loadSettings(home).environments.find((e) => e.prod).name, "prod");
+});
+
+test("ui: an environment marked production asks for a reason", async () => {
+  const home = cliHome();
+  w.saveSettings(home, { environments: [{ name: "dev", prod: true }, { name: "prod" }] });
+  await withUI2(home, async (post) => {
+    const r = await post("/api/connect", { account: "acme-dev", resource: "billing-db" });
+    assert.equal(r.status, 400);
+    assert.equal(r.body.needsReason, true);
+  });
 });
 
 test("cli settings shows and sets choices; kube opens the chosen shell, --shell overrides it", async () => {

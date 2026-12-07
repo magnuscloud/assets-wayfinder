@@ -62,6 +62,7 @@ Wayfinder works out the right account, role and path, then checks each step.
 | Terminal choice | Pick the window Connect opens and the shell `kube` opens (PowerShell, cmd, Git Bash, Windows Terminal, iTerm2, ...) | 0.10 |
 | One SSO per client | A client's one org SSO serves every account set to SSO, with one Sign in; each AWS account picks SSO or pasted STS | 0.11 |
 | Client pages | Client picker in the top bar; **Sign in** next to every client with its sign-in status; click a client's name for a page with its sign-in method, accounts and resources | 0.12 |
+| Environments | Edit the environment list (Settings > Environments) and mark which ones are production | 0.13 |
 
 Windows is the main target today; macOS and Linux work for the CLI and UI
 and will get more polish later.
@@ -353,6 +354,18 @@ returns to it.
 ![Client page](docs/ui-client-detail.png)
 
 ![Client picker in the top bar](docs/ui-client-picker.png)
+
+### Environments
+
+**Settings > Environments** holds the environments you can pick for an
+account (default: dev, test, uat, staging, prod). Add, rename, reorder or
+remove them, and tick **Production** on any that are production: connecting
+to their accounts asks for a reason or ticket, which goes in the audit log,
+and they show in red. `prod` and `production` are always production.
+Removing an environment leaves accounts that use it unchanged. The list is
+saved in `<home>/settings.json` as `environments`, so the CLI uses it too.
+
+![Environments settings](docs/ui-environments.png)
 
 From the list you can also add, edit, import or delete client profiles.
 Every save is validated and written as `<home>/clients/<client>.yaml`, so
