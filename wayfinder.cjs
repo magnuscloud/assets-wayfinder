@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.15.0";
+const VERSION = "0.15.1";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -743,15 +743,43 @@ const systemRunner = {
   },
 };
 
+// Inside WSL there is usually no Linux browser, so the sign-ins of the AWS
+// CLI, az and gcloud (which honour BROWSER) could not open one. This script
+// opens the URL in the Windows default browser. The URL goes through an
+// environment variable, so & and # in it are never parsed by a shell.
+const WSL_BROWSER_SH = `#!/bin/sh
+# Written by Wayfinder: opens a URL in the Windows default browser from WSL.
+cd /mnt/c 2>/dev/null
+WF_URL="$1" WSLENV="WF_URL:$WSLENV" exec powershell.exe -NoProfile -NonInteractive -Command 'Start-Process $env:WF_URL'
+`;
+
+// The BROWSER value for tools run inside WSL: the engineer's own BROWSER,
+// else wslview (from wslu), else Wayfinder's script. null outside WSL.
+function wslBrowser(env = process.env, find = lookPath, write = writeWslBrowserScript) {
+  if (!inWsl() || env.BROWSER) return null;
+  return find("wslview") || write();
+}
+
+function writeWslBrowserScript() {
+  const dir = path.join(os.tmpdir(), `wayfinder-${typeof process.getuid === "function" ? process.getuid() : "u"}`);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, "open-in-windows-browser.sh");
+  fs.writeFileSync(file, WSL_BROWSER_SH, { mode: 0o700 });
+  fs.chmodSync(file, 0o700);
+  return file;
+}
+
 // Runs a tool attached to this terminal (shells, tunnels, SSO sign-in).
 // Ctrl+C goes to the tool; Wayfinder waits for it to finish.
 systemRunner.interactive = function interactive(envOverrides, name, args) {
   const file = lookPath(name);
   if (!file) return Promise.reject(new Error(`${name} not found`));
+  let browser = null;
+  try { browser = wslBrowser(); } catch { /* sign-in prints the URL anyway */ }
   return new Promise((resolve, reject) => {
     const ignore = () => {};
     process.on("SIGINT", ignore);
-    const child = childProcess.spawn(file, args, { env: mergeEnv(process.env, envOverrides), stdio: "inherit" });
+    const child = childProcess.spawn(file, args, { env: mergeEnv(process.env, { ...(browser ? { BROWSER: browser } : {}), ...envOverrides }), stdio: "inherit" });
     child.on("error", (e) => { process.removeListener("SIGINT", ignore); reject(e); });
     child.on("close", (code) => { process.removeListener("SIGINT", ignore); resolve(code === null ? 1 : code); });
   });
@@ -2301,7 +2329,8 @@ function planTerminal(platform, choice, node, script, args, home, find, options 
     const launcher = options.launcher;
     if (!launcher || /[\s;"']/.test(launcher)) throw new Error("the Wayfinder folder path has characters Windows Terminal cannot pass on");
     if (!WSL_DISTRO.test(options.distro || "")) throw new Error("unknown WSL distribution");
-    const body = ["#!/bin/sh", 'rm -f "$0"', `export PATH=${sh(options.path || "/usr/local/bin:/usr/bin:/bin")} WAYFINDER_HOME=${sh(home)}`,
+    const keep = Object.entries(options.keepEnv || {}).filter(([k, v]) => /^[A-Z_][A-Z0-9_]*$/.test(k) && typeof v === "string").map(([k, v]) => ` ${k}=${sh(v)}`).join("");
+    const body = ["#!/bin/sh", 'rm -f "$0"', `export PATH=${sh(options.path || "/usr/local/bin:/usr/bin:/bin")} WAYFINDER_HOME=${sh(home)}${keep}`,
       `cd ${sh(options.cwd || home)} 2>/dev/null`, `exec ${sh(node)} ${sh(script)} --home ${sh(home)} ${args.map(sh).join(" ")}`, ""].join("\n");
     const profile = options.profile && !/[;"]/.test(options.profile) ? ["--profile", options.profile] : [];
     return { file: options.wt, args: ["-w", "new", "new-tab", ...profile, "--title", "Wayfinder", "wsl.exe", "--distribution", options.distro, "--exec", "/bin/sh", launcher],
@@ -2553,7 +2582,11 @@ function listWslDistros(wsl) {
 
 function launchTerminal(args, env, choice = "auto", options = {}) {
   for (const a of args) if (!SAFE_ARG.test(a)) throw new Error(`refusing to launch with argument ${JSON.stringify(a)}`);
-  const opts = choice === "wsl-wt" ? { ...options, path: env.PATH || process.env.PATH, cwd: process.cwd(),
+  const keepEnv = {};
+  for (const k of ["BROWSER", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "LANG", "AWS_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"]) {
+    if (typeof (env[k] ?? process.env[k]) === "string") keepEnv[k] = env[k] ?? process.env[k];
+  }
+  const opts = choice === "wsl-wt" ? { ...options, keepEnv, path: env.PATH || process.env.PATH, cwd: process.cwd(),
     launcher: path.join(env.WAYFINDER_HOME, "state", `launch-${crypto.randomBytes(6).toString("hex")}.sh`) } : options;
   const plan = planTerminal(process.platform, choice, process.execPath, __filename, args, env.WAYFINDER_HOME, findProgram, opts);
   for (const [f, text] of Object.entries(plan.files || {})) {
@@ -2866,6 +2899,10 @@ function openBrowser(url) {
   if (IS_WINDOWS) [cmd, args] = ["rundll32", ["url.dll,FileProtocolHandler", url]];
   else if (process.platform === "darwin") [cmd, args] = ["open", [url]];
   else [cmd, args] = ["xdg-open", [url]];
+  // Inside WSL: the Windows default browser (see wslBrowser).
+  let browser = null;
+  try { browser = wslBrowser(); } catch { /* fall back to xdg-open */ }
+  if (browser) [cmd, args] = [browser, [url]];
   const child = childProcess.spawn(cmd, args, { detached: true, stdio: "ignore", windowsHide: true });
   child.on("error", () => {});
   child.unref();
@@ -4955,7 +4992,7 @@ module.exports = {
   findAccount, findResource, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, isPrivateIP,
   doctor, formatReport, createUIHandler, startUI, saveFavorites, loadFavorites, main, UI_SCRIPT, UI_HTML,
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
-  kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, windowFor, wslProfileName, stripJsonComments, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
+  kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, wslBrowser, WSL_BROWSER_SH, windowFor, wslProfileName, stripJsonComments, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
   parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,
 };
 

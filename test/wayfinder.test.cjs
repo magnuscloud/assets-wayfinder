@@ -1488,3 +1488,20 @@ test("Wayfinder inside WSL: windows open as Windows Terminal tabs running wsl.ex
     assert.equal(fs.existsSync(launcher), false);
   }
 });
+
+test("Inside WSL, sign-ins open the Windows browser and Connect tabs keep BROWSER and proxy settings", () => {
+  assert.match(w.WSL_BROWSER_SH, /WF_URL="\$1" WSLENV="WF_URL:\$WSLENV" exec powershell\.exe .*'Start-Process \$env:WF_URL'/);
+  if (process.platform !== "win32") {
+    // Run the script with a fake powershell.exe: the URL arrives whole, & and # included.
+    const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "wf-browser-"));
+    fs.writeFileSync(path.join(dir, "powershell.exe"), '#!/bin/sh\nprintf "%s" "$WF_URL"\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(dir, "b.sh"), w.WSL_BROWSER_SH, { mode: 0o755 });
+    const url = "https://x.awsapps.com/start/#/device?user_code=AB-CD&a=1";
+    const out = require("node:child_process").execFileSync("/bin/sh", [path.join(dir, "b.sh"), url], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } }).toString();
+    assert.equal(out, url);
+  }
+  const have = finder({ wt: "/mnt/c/wt.exe" });
+  const plan = w.planTerminal("linux", "wsl-wt", "/n", "/s", ["login", "acme"], "/h", have,
+    { wt: "/mnt/c/wt.exe", distro: "Ubuntu", profile: "Ubuntu", launcher: "/h/state/l.sh", keepEnv: { BROWSER: "wslview", HTTPS_PROXY: "http://p:8080", "bad name": "x" } });
+  assert.match(plan.files["/h/state/l.sh"], /export PATH='[^']*' WAYFINDER_HOME='\/h' BROWSER='wslview' HTTPS_PROXY='http:\/\/p:8080'\n/);
+});

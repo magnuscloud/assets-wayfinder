@@ -349,6 +349,12 @@ node wayfinder.cjs kube acme-prod eks-main --shell cmd   # just this once
   script under `<home>/state/` that deletes itself. It needs Windows interop
   with the Windows PATH appended (the WSL defaults) so `wt.exe` can be found;
   without it a Linux terminal opens and the Connect message says why.
+  WSL usually has no Linux browser, so for sign-ins (`aws sso login`,
+  `az login`, `gcloud auth login`) and for opening the UI, Wayfinder sets
+  `BROWSER` to open your **Windows** default browser (0.15.1): your own
+  `BROWSER` if set, else `wslview` if installed, else a small script that
+  runs `powershell.exe Start-Process`. If no browser opens, the sign-in
+  window still shows the URL and code to open yourself.
 
 ![Terminal settings](docs/ui-terminal-settings.png)
 
