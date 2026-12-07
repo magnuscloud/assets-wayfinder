@@ -925,7 +925,7 @@ test("multicloud: wrong types, keys and missing fields are reported", () => {
   bad(`  - name: x\n    type: gcp-vm\n    account: globex-gcp-dev\n    instance: x\n    zone: europe-west2-a\n    mode: ssm-forward\n`, /mode does not apply to gcp-vm/);
   bad(`  - name: x\n    type: azure-vm\n    account: globex-azure-prod\n    resource_id: /subscriptions/11111111-2222-3333-4444-555555555555/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/x\n`,
     /resource_id is in subscription 11111111-2222-3333-4444-555555555555/);
-  assert.throws(() => w.parseClient(fs.readFileSync(MULTI, "utf8").replace("    bastion: bas-globex-hub            # Azure Bastion (Standard or Premium, native client on)\n    bastion_group: rg-network-hub      # its resource group\n", "    region: eu-west-1\n")),
+  assert.throws(() => w.parseClient(fs.readFileSync(MULTI, "utf8").replace(/\r\n/g, "\n").replace("    bastion: bas-globex-hub            # Azure Bastion (Standard or Premium, native client on)\n    bastion_group: rg-network-hub      # its resource group\n", "    region: eu-west-1\n")),
     /region does not apply to azure accounts[\s\S]*app-01\): account globex-azure-prod needs bastion and bastion_group/);
   assert.throws(() => w.parseClient(MINIMAL.replace("auth:\n  method: sts\n", "")), /auth is required/);
 });
