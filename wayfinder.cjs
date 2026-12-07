@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.10.1";
+const VERSION = "0.11.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -183,6 +183,11 @@ const MODE_SSM_FORWARD = "ssm-forward"; // tunnel through an SSM-managed instanc
 // it says cloud: azure or cloud: gcp.
 const CLOUDS = ["aws", "azure", "gcp"];
 const cloudOf = (account) => account.cloud || "aws";
+// How an AWS account signs in: its own signin key, else the client's
+// auth.method. A client has at most one org SSO (auth.sso); every account
+// that signs in with SSO uses it, so one SSO sign-in covers them all.
+const signinOf = (client, account) => cloudOf(account) !== "aws" ? "" : account.signin || (client.auth ? client.auth.method : "");
+const ssoAccounts = (client) => client.accounts.filter((a) => signinOf(client, a) === AUTH_SSO);
 const TYPES_BY_CLOUD = {
   aws: ["ec2", "rds", "eks"],
   azure: ["azure-vm", "azure-db", "aks"],
@@ -195,14 +200,14 @@ const KEYS = {
   client: ["version", "client", "auth", "accounts", "resources"],
   auth: ["method", "sso"],
   sso: ["start_url", "region"],
-  account: ["name", "cloud", "id", "region", "role", "subscription", "tenant", "project", "env", "bastion", "bastion_group"],
+  account: ["name", "cloud", "id", "region", "role", "signin", "subscription", "tenant", "project", "env", "bastion", "bastion_group"],
   resource: ["name", "type", "account", "group", "instance_id", "resource_id", "instance", "zone", "os", "endpoint", "port", "engine", "db_user",
     "db_auth", "secret_id", "cluster", "resource_group", "location", "mode", "via", "local_port"],
 };
 // Keys each cloud's accounts may use, and keys each non-AWS resource type
 // may use (AWS types keep their own checks below).
 const ACCOUNT_KEYS = {
-  aws: ["name", "cloud", "id", "region", "role", "env", "bastion"],
+  aws: ["name", "cloud", "id", "region", "role", "signin", "env", "bastion"],
   azure: ["name", "cloud", "subscription", "tenant", "env", "bastion", "bastion_group"],
   gcp: ["name", "cloud", "project", "env"],
 };
@@ -267,9 +272,11 @@ function validateClient(c) {
   if (!isObj(c.auth)) {
     if (c.auth !== undefined || hasAws) add("auth is required (it says how you sign in to AWS)");
   } else unknown(auth, KEYS.auth, "auth");
-  if (auth.method === AUTH_SSO) {
+  const anySso = accountList.some((a) => isObj(a) && (a.cloud === undefined || a.cloud === "aws") && (a.signin || auth.method) === AUTH_SSO);
+  if (isObj(c.auth) && auth.method !== AUTH_SSO && auth.method !== AUTH_STS) add(`auth.method must be "sso" or "sts", got "${str(auth.method)}"`);
+  if (anySso) {
     if (!isObj(auth.sso)) {
-      add("auth.sso is required when auth.method is sso");
+      add("auth.sso (the client's one org SSO: start_url and region) is required when any AWS account signs in with sso");
     } else {
       unknown(auth.sso, KEYS.sso, "auth.sso");
       let ok = false;
@@ -280,10 +287,8 @@ function validateClient(c) {
       if (!ok) add("auth.sso.start_url must be an https URL");
       if (!RE.region.test(str(auth.sso.region))) add(`auth.sso.region "${str(auth.sso.region)}" is not an AWS region`);
     }
-  } else if (auth.method === AUTH_STS) {
-    if (auth.sso !== undefined) add("auth.sso must be empty when auth.method is sts");
-  } else if (isObj(c.auth)) {
-    add(`auth.method must be "sso" or "sts", got "${str(auth.method)}"`);
+  } else if (auth.sso !== undefined && (auth.method === AUTH_STS || !hasAws)) {
+    add("auth.sso must be empty when no AWS account signs in with sso");
   }
 
   const accounts = Array.isArray(c.accounts) ? c.accounts : [];
@@ -321,7 +326,8 @@ function validateClient(c) {
     }
     if (typeof a.id !== "string" || !RE.accountId.test(a.id)) add(`${where}: id must be a 12-digit AWS account ID in quotes, like "123456789012"`);
     if (!RE.region.test(str(a.region))) add(`${where}: region "${str(a.region)}" is not an AWS region`);
-    if (auth.method === AUTH_SSO && !a.role) add(`${where}: role (the SSO permission set) is required with sso sign-in`);
+    if (a.signin !== undefined && a.signin !== AUTH_SSO && a.signin !== AUTH_STS) add(`${where}: signin must be "sso" or "sts", got "${str(a.signin)}"`);
+    if ((a.signin || auth.method) === AUTH_SSO && !a.role) add(`${where}: role (the SSO permission set) is required with sso sign-in`);
     if (a.role && !RE.role.test(str(a.role))) add(`${where}: role "${str(a.role)}" has characters AWS does not allow`);
     if (a.bastion !== undefined) {
       if (!RE.instance.test(str(a.bastion))) add(`${where}: bastion "${str(a.bastion)}" is not an EC2 or managed instance ID`);
@@ -491,7 +497,7 @@ function clientToYaml(c) {
   const q = (v) => (typeof v === "number" || typeof v === "boolean" ? String(v) : JSON.stringify(String(v)));
   const lines = ["# Wayfinder client profile. Edit it in the Wayfinder UI (Clients), or by hand.", `version: ${SCHEMA_VERSION}`, `client: ${q(c.client)}`];
   if (c.auth) lines.push("auth:", `  method: ${q(c.auth.method)}`);
-  if (c.auth && c.auth.method === AUTH_SSO) lines.push("  sso:", `    start_url: ${q(c.auth.sso.start_url)}`, `    region: ${q(c.auth.sso.region)}`);
+  if (c.auth && c.auth.sso && ssoAccounts(c).length) lines.push("  sso:", `    start_url: ${q(c.auth.sso.start_url)}`, `    region: ${q(c.auth.sso.region)}`);
   const list = (name, items, keys) => {
     lines.push(`${name}:`);
     if (!items.length) {
@@ -565,7 +571,9 @@ function saveClientProfile(dir, input, original) {
   if (isObj(data)) {
     data.version = SCHEMA_VERSION;
     if (data.resources === undefined) data.resources = [];
-    if (isObj(data.auth) && data.auth.method === AUTH_STS) delete data.auth.sso;
+    // A client has one org SSO; drop it when no AWS account uses it.
+    if (isObj(data.auth) && Array.isArray(data.accounts) && !data.accounts.some((a) => isObj(a) && (a.cloud === undefined || a.cloud === "aws") && (a.signin || data.auth.method) === AUTH_SSO)) delete data.auth.sso;
+    if (Array.isArray(data.accounts) && isObj(data.auth)) for (const a of data.accounts) if (isObj(a) && a.signin === data.auth.method) delete a.signin;
   }
   const c = validateClient(data);
   const { clients } = loadClientDirLenient(dir);
@@ -620,12 +628,11 @@ const ssoSessionName = (client) => `wayfinder-${client.client}`;
 
 function renderAwsConfig(client) {
   const out = [`# Generated by Wayfinder from ${client.path ? path.basename(client.path) : "the client file"}. Do not edit; changes are overwritten.`];
-  const sso = !!client.auth && client.auth.method === AUTH_SSO;
   for (const a of client.accounts.filter((x) => cloudOf(x) === "aws")) {
     out.push("", `[profile ${a.name}]`, `region = ${a.region}`);
-    if (sso) out.push(`sso_session = ${ssoSessionName(client)}`, `sso_account_id = ${a.id}`, `sso_role_name = ${a.role}`);
+    if (signinOf(client, a) === AUTH_SSO) out.push(`sso_session = ${ssoSessionName(client)}`, `sso_account_id = ${a.id}`, `sso_role_name = ${a.role}`);
   }
-  if (sso) {
+  if (ssoAccounts(client).length) {
     out.push("", `[sso-session ${ssoSessionName(client)}]`, `sso_start_url = ${client.auth.sso.start_url}`,
       `sso_region = ${client.auth.sso.region}`, "sso_registration_scopes = sso:account:access");
   }
@@ -931,7 +938,7 @@ async function doctor(deps, client, account, resource) {
   }
 
   // Sign-in.
-  if (client.auth.method === AUTH_SSO) {
+  if (signinOf(client, account) === AUTH_SSO) {
     const sso = client.auth.sso;
     const hosts = [new URL(sso.start_url).hostname, `oidc.${sso.region}.amazonaws.com`, `portal.sso.${sso.region}.amazonaws.com`];
     for (const h of hosts) {
@@ -1289,7 +1296,7 @@ async function ensureSignedIn(deps, io, client, account) {
   if (who.ok) return true;
   // Pasted credentials need someone at the keyboard: a terminal window, such
   // as the one the UI's Connect button opens, asks for them right there.
-  if (cloudOf(account) !== "aws" || client.auth.method === AUTH_SSO || io.interactive) {
+  if (cloudOf(account) !== "aws" || signinOf(client, account) === AUTH_SSO || io.interactive) {
     io.out(`Not signed in to ${account.name} (${who.reason}). Starting sign-in...\n`);
     return (await login(deps, io, client, account)) === 0;
   }
@@ -1299,9 +1306,11 @@ async function ensureSignedIn(deps, io, client, account) {
 
 async function login(deps, io, client, account, opts = {}) {
   if (cloudOf(account) !== "aws") return loginCloud(deps, io, client, account, opts);
-  if (client.auth.method === AUTH_SSO) {
+  if (signinOf(client, account) === AUTH_SSO) {
     const env = awsEnv(writeAwsConfig(deps.home, client), account);
-    io.out(`Signing in to ${client.client} through SSO. A browser window will open; approve the request there.\n`);
+    const names = ssoAccounts(client).map((a) => a.name);
+    io.out(`Signing in to ${client.client}'s org SSO (${client.auth.sso.start_url}). One sign-in covers all its SSO accounts: ${names.join(", ")}.\n` +
+      "A browser window will open; approve the request there.\n");
     const code = await deps.runner.interactive(env, "aws", ["sso", "login", "--sso-session", ssoSessionName(client)]);
     if (code !== 0) {
       io.err("SSO sign-in did not finish. Run doctor to check the sign-in hosts.\n");
@@ -1321,11 +1330,12 @@ async function login(deps, io, client, account, opts = {}) {
   }
   const who = await whoAmI(deps, client, account);
   if (!who.ok) {
-    if (client.auth.method === AUTH_STS) removeStsCredentials(deps.home, client, account);
+    if (signinOf(client, account) === AUTH_STS) removeStsCredentials(deps.home, client, account);
     io.err(`Sign-in check failed: ${who.reason}\n`);
     return 1;
   }
   io.out(`Signed in to ${account.name} as ${who.arn}\n`);
+  if (signinOf(client, account) === AUTH_SSO && ssoAccounts(client).length > 1) io.out(`The same SSO sign-in works for ${ssoAccounts(client).filter((a) => a !== account).map((a) => a.name).join(", ")}.\n`);
   return 0;
 }
 
@@ -2484,20 +2494,20 @@ function createUIHandler(opts) {
           if (route === "POST /api/login") {
             // Without the AWS CLI the sign-in window could only print an
             // error and close, so say so here instead.
-            if (cloudOf(account) === "aws" && client.auth.method === AUTH_SSO && deps.runner.lookPath && !deps.runner.lookPath("aws")) {
+            if (signinOf(client, account) === AUTH_SSO && deps.runner.lookPath && !deps.runner.lookPath("aws")) {
               return json(res, 400, { error: "The AWS CLI was not found on this laptop. Install it (Run doctor lists what is missing), then Sign in again" });
             }
             if (cloudOf(account) !== "aws") {
               try { launch(["login", account.name, "--pause"], termEnv); } catch (e) { return json(res, 500, { error: e.message }); }
               return json(res, 200, { ok: true, message: `A terminal window opened to sign in to ${CLOUD_NAME[cloudOf(account)]}. Finish in your browser, then check again.` });
             }
-            if (client.auth.method !== AUTH_SSO) return json(res, 400, { error: "this client signs in with pasted credentials", paste: true });
+            if (signinOf(client, account) !== AUTH_SSO) return json(res, 400, { error: "this account signs in with pasted credentials", paste: true });
             try { launch(["login", account.name, "--pause"], termEnv); } catch (e) { return json(res, 500, { error: e.message }); }
-            return json(res, 200, { ok: true, message: "A terminal window opened for SSO sign-in. Approve the request in your browser, then check again." });
+            return json(res, 200, { ok: true, message: `A terminal window opened for ${client.client}'s SSO sign-in. Approve the request in your browser; it covers all ${ssoAccounts(client).length} SSO account(s).` });
           }
 
           if (route === "POST /api/credentials") {
-            if (cloudOf(account) !== "aws" || client.auth.method !== AUTH_STS) return json(res, 400, { error: "this account does not sign in with pasted credentials" });
+            if (signinOf(client, account) !== AUTH_STS) return json(res, 400, { error: "this account does not sign in with pasted credentials" });
             let creds;
             try { creds = parseStsCredentials(body.text); } catch (e) { return json(res, 400, { error: e.message }); }
             writeStsCredentials(opts.home, client, account, creds);
@@ -2766,6 +2776,10 @@ function uiBrowserApp() {
     aks: "AKS cluster", "gcp-vm": "Google Cloud VM", "gcp-db": "Cloud SQL / database (private IP)", gke: "GKE cluster" };
   const ACTION = { ec2: "ssh", "azure-vm": "ssh", "gcp-vm": "ssh", rds: "db", "azure-db": "db", "gcp-db": "db", eks: "kube", aks: "kube", gke: "kube" };
   const cloudOf = (a) => (a && a.cloud) || "aws";
+  // How an AWS account signs in: its own choice, else the client's default.
+  // Every SSO account of a client uses the client's one org SSO.
+  const signinOf = (c, a) => cloudOf(a) !== "aws" ? "" : (a.signin || c.auth || "");
+  const ssoAccountsOf = (c) => c.accounts.filter((a) => signinOf(c, a) === "sso");
   const connectLabel = (res) => (ACTION[res.type] === "ssh" ? (res.os === "windows" ? "Remote Desktop" : "Connect")
     : res.type === "rds" ? "Open tunnel" : ACTION[res.type] === "db" ? "Get details" : "Connect");
   const whereOf = (a) => ({ aws: () => a.region, azure: () => "Azure", gcp: () => "GCP " + a.project }[cloudOf(a)]());
@@ -3036,7 +3050,7 @@ function uiBrowserApp() {
     const entry = state.accounts.find((a) => a.account.name === name);
     if (!entry) return toast("No account named " + name + ". Save the client first.", true);
     const client = state.clients.find((c) => c.client === entry.client);
-    if (client && client.auth === "sts" && cloudOf(entry.account) === "aws") {
+    if (client && signinOf(client, entry.account) === "sts") {
       modal({
         title: "Sign in to " + name,
         text: "Paste the temporary credentials for this account from the client's SSO portal. Any format works: PowerShell, Command Prompt, macOS/Linux or the credentials-file block. They are saved only in Wayfinder's folder for this client and expire on their own.",
@@ -3209,13 +3223,20 @@ function uiBrowserApp() {
         el("div", null,
           el("div", { class: "name" }, c.client),
           el("div", { class: "meta" }, [
-            [...new Set(c.accounts.map(cloudOf))].map((cl) => cl === "aws" ? "AWS (" + (c.auth === "sso" ? "org SSO" : "pasted STS") + ")" : CLOUD_LABEL[cl]).join(", "),
+            [...new Set(c.accounts.map(cloudOf))].map((cl) => cl === "aws"
+              ? "AWS (" + [...new Set(c.accounts.map((a) => signinOf(c, a)).filter(Boolean))].sort().map((m) => m === "sso" ? "org SSO" : "pasted STS").join(" + ") + ")"
+              : CLOUD_LABEL[cl]).join(", "),
             c.accounts.length + " account" + (c.accounts.length === 1 ? "" : "s"),
             c.resources.length + " resource" + (c.resources.length === 1 ? "" : "s"),
             c.file,
           ].join(" · ")),
-          c.accounts.length ? el("div", { class: "signin-row" }, ...c.accounts.map((a) =>
-            el("button", { class: "btn small", title: "Sign in to " + a.name, onclick: () => signIn(a.name) }, "Sign in: " + a.name))) : null),
+          // One org SSO per client: a single Sign in covers every SSO
+          // account. Pasted-STS, Azure and GCP accounts sign in one by one.
+          c.accounts.length ? el("div", { class: "signin-row" },
+            ssoAccountsOf(c).length ? el("button", { class: "btn small", title: "One SSO sign-in for " + ssoAccountsOf(c).map((a) => a.name).join(", ") + (c.sso ? " (" + c.sso.start_url + ")" : ""),
+              onclick: () => signIn(ssoAccountsOf(c)[0].name) }, "Sign in with SSO (" + ssoAccountsOf(c).length + " account" + (ssoAccountsOf(c).length === 1 ? "" : "s") + ")") : null,
+            ...c.accounts.filter((a) => signinOf(c, a) !== "sso").map((a) =>
+              el("button", { class: "btn small", title: "Sign in to " + a.name, onclick: () => signIn(a.name) }, "Sign in: " + a.name))) : null),
         el("div", { class: "actions" },
           el("button", { class: "btn", onclick: () => editClient(c.client) }, "Edit"),
           el("button", { class: "btn danger", onclick: () => deleteClient(c.client) }, "Delete"))));
@@ -3229,9 +3250,10 @@ function uiBrowserApp() {
     const c = state.clients.find((x) => x.client === name);
     state.draftOriginal = c ? c.client : null;
     state.draft = c
-      ? JSON.parse(JSON.stringify({ client: c.client, auth: { method: c.auth || "sso", sso: c.sso || { start_url: "", region: "" } }, accounts: c.accounts, resources: c.resources }))
+      ? JSON.parse(JSON.stringify({ client: c.client, auth: { method: c.auth || "sso", sso: c.sso || { start_url: "", region: "" } },
+        accounts: c.accounts.map((a) => cloudOf(a) === "aws" ? { ...a, signin: signinOf({ auth: c.auth || "sso" }, a) } : a), resources: c.resources }))
       : { client: "", auth: { method: "sso", sso: { start_url: "", region: "" } },
-        accounts: [{ name: "", cloud: "aws", id: "", region: "", role: "", env: "dev" }], resources: [] };
+        accounts: [{ name: "", cloud: "aws", id: "", region: "", role: "", signin: "sso", env: "dev" }], resources: [] };
     state.draftError = "";
     state.view = "edit";
     render();
@@ -3256,16 +3278,23 @@ function uiBrowserApp() {
     const hasAws = d.accounts.some((a) => cloudOf(a) === "aws");
 
     // Client and sign-in
-    const sso = d.auth.method === "sso";
+    const SIGNIN_OPTIONS = [["sso", "Org SSO (IAM Identity Center)"], ["sts", "Pasted STS credentials"]];
+    const usesSso = d.accounts.some((a) => cloudOf(a) === "aws" && (a.signin || d.auth.method) === "sso");
     groups.append(el("div", { class: "form" },
       el("h2", null, "Client and sign-in"),
-      el("p", { class: "help" }, (hasAws ? "AWS sign-in: org SSO uses the client's AWS IAM Identity Center; pasted STS credentials are the temporary keys you copy from the client's SSO portal. " : "") +
+      el("p", { class: "help" }, (hasAws ? "A client has one org SSO (its AWS IAM Identity Center). Every AWS account set to Org SSO uses it, so one Sign in covers them all. " +
+        "Pasted STS credentials are the temporary keys you copy from the client's SSO portal, one account at a time. " : "") +
         "Azure and Google Cloud accounts sign in with your client identity through az and gcloud; nothing to set here."),
       el("div", { class: "fields" },
         field("Client name", d.client, (v) => { d.client = v.toLowerCase(); }, { placeholder: "acme", width: "160px", hint: "Lowercase letters, digits and dashes" }),
-        hasAws ? field("AWS sign-in", d.auth.method, (v) => { d.auth.method = v; render(); }, { options: [["sso", "Org SSO (IAM Identity Center)"], ["sts", "Pasted STS credentials"]] }) : null,
-        hasAws && sso ? field("SSO start URL", d.auth.sso.start_url, (v) => { d.auth.sso.start_url = v; }, { placeholder: "https://acme.awsapps.com/start", width: "300px" }) : null,
-        hasAws && sso ? field("SSO region", d.auth.sso.region, (v) => { d.auth.sso.region = v; }, { placeholder: "ap-south-1", width: "130px" }) : null)));
+        hasAws ? field("Default AWS sign-in", d.auth.method, (v) => {
+          // Accounts that followed the old default follow the new one.
+          for (const a of d.accounts) if (cloudOf(a) === "aws" && (a.signin || d.auth.method) === d.auth.method) a.signin = v;
+          d.auth.method = v;
+          render();
+        }, { options: SIGNIN_OPTIONS, hint: "For new accounts; each account can choose below" }) : null,
+        hasAws && usesSso ? field("SSO start URL", d.auth.sso.start_url, (v) => { d.auth.sso.start_url = v; }, { placeholder: "https://acme.awsapps.com/start", width: "300px", hint: "The client's one SSO portal" }) : null,
+        hasAws && usesSso ? field("SSO region", d.auth.sso.region, (v) => { d.auth.sso.region = v; }, { placeholder: "ap-south-1", width: "130px" }) : null)));
 
     // Accounts
     const accounts = el("div", { class: "form" },
@@ -3286,7 +3315,8 @@ function uiBrowserApp() {
         fields.push(
           field("Account ID", a.id, (v) => { a.id = v; }, { placeholder: "123456789012", width: "130px" }),
           field("Region", a.region, (v) => { a.region = v; }, { placeholder: "ap-south-1", width: "120px" }),
-          field(sso ? "Role (permission set)" : "Role (optional)", a.role, (v) => { a.role = v; }, { placeholder: "ReadOnlyEngineer", width: "170px" }),
+          field("Sign-in", a.signin || d.auth.method, (v) => { a.signin = v; render(); }, { options: [["sso", "Org SSO (client's)"], ["sts", "Pasted STS"]] }),
+          field((a.signin || d.auth.method) === "sso" ? "Role (permission set)" : "Role (optional)", a.role, (v) => { a.role = v; }, { placeholder: "ReadOnlyEngineer", width: "170px" }),
           field("Environment", a.env, (v) => { a.env = v; }, { options: ENVS }),
           field("Bastion host (optional)", a.bastion, (v) => { a.bastion = v; }, { placeholder: "i-0abc...", width: "190px",
             onChange: () => { for (const r of d.resources) if (r.account === a.name && r.mode === "ssm-forward") prefillVia(r); render(); },
@@ -3311,7 +3341,7 @@ function uiBrowserApp() {
     accounts.append(el("button", { class: "btn small", onclick: () => {
       const last = d.accounts[d.accounts.length - 1];
       d.accounts.push(last && cloudOf(last) !== "aws" ? { name: "", cloud: cloudOf(last), env: "dev", tenant: last.tenant }
-        : { name: "", cloud: "aws", id: "", region: last ? last.region : "", role: "", env: "dev" });
+        : { name: "", cloud: "aws", id: "", region: last ? last.region : "", role: "", signin: d.auth.method, env: "dev" });
       render();
     } }, "Add account"));
     groups.append(accounts);
@@ -3451,13 +3481,18 @@ function uiBrowserApp() {
 
   function draftForSave() {
     const d = JSON.parse(JSON.stringify(state.draft));
-    const ACCOUNT_KEEP = { aws: ["id", "region", "role", "bastion"], azure: ["cloud", "subscription", "tenant", "bastion", "bastion_group"], gcp: ["cloud", "project"] };
+    const ACCOUNT_KEEP = { aws: ["id", "region", "role", "signin", "bastion"], azure: ["cloud", "subscription", "tenant", "bastion", "bastion_group"], gcp: ["cloud", "project"] };
     for (const a of d.accounts) {
       const keep = ["name", "env"].concat(ACCOUNT_KEEP[cloudOf(a)]);
       for (const k of Object.keys(a)) if (!keep.includes(k)) delete a[k];
     }
     if (!d.accounts.some((a) => cloudOf(a) === "aws")) delete d.auth;
-    else if (d.auth.method !== "sso") delete d.auth.sso;
+    else {
+      // Keep the client's one SSO only if some account uses it, and write
+      // signin only where an account differs from the client default.
+      if (!d.accounts.some((a) => cloudOf(a) === "aws" && (a.signin || d.auth.method) === "sso")) delete d.auth.sso;
+      for (const a of d.accounts) if (a.signin === d.auth.method) delete a.signin;
+    }
     for (const r of d.resources) {
       const keep = { ec2: ["instance_id"], rds: ["endpoint", "port", "engine", "db_user", "db_auth", "secret_id", "mode", "via", "local_port"],
         eks: ["cluster", "endpoint", "mode", "via"], "azure-vm": ["resource_id", "os"], "gcp-vm": ["instance", "zone", "os"],
@@ -3566,6 +3601,7 @@ function uiBrowserApp() {
           { name: "acme-dev", id: "411122223333", region: "ap-south-1", role: "DeveloperAccess", env: "dev" },
           { name: "acme-uat", id: "411122224444", region: "ap-south-1", role: "DeveloperAccess", env: "uat" },
           { name: "acme-prod", id: "411122225555", region: "ap-south-1", role: "ReadOnlyEngineer", env: "prod" },
+          { name: "acme-partner", id: "411122226666", region: "ap-south-1", signin: "sts", env: "test" },
         ], resources: [] },
       { client: "globex-bank", auth: "sts", file: "globex-bank.yaml",
         accounts: [
@@ -3788,7 +3824,7 @@ function uiBrowserApp() {
     for (const r of all) counts[state.health[key(r)] || "pass"]++;
     const tile = (label, value, sub, cls) => el("div", { class: "tile " + (cls || "") }, el("div", { class: "tile-label" }, label), el("div", { class: "tile-value" }, String(value)), el("div", { class: "tile-sub" }, sub));
     groups.append(el("div", { class: "tiles" },
-      tile("Clients", state.clients.length, state.clients.filter((c) => c.accounts.some((a) => cloudOf(a) !== "aws")).length + " multi-cloud · " + state.clients.filter((c) => c.auth === "sts").length + " on pasted STS"),
+      tile("Clients", state.clients.length, state.clients.filter((c) => c.accounts.some((a) => cloudOf(a) !== "aws")).length + " multi-cloud · " + state.clients.filter((c) => c.accounts.some((a) => signinOf(c, a) === "sts")).length + " using pasted STS"),
       tile("Cloud accounts", state.accounts.length, ["aws", "azure", "gcp"].map((c) => state.accounts.filter((a) => cloudOf(a.account) === c).length + " " + (c === "gcp" ? "GCP" : CLOUD_LABEL[c])).join(" · ")),
       tile("Resources", all.length, Object.keys(KINDS).map((k) => all.filter((r) => KINDS[k].includes(r.res.type)).length + " " + k).join(" · ")),
       tile("Healthy", Math.round((counts.pass / all.length) * 100) + "%", counts.warn + " warnings · " + counts.fail + " failing", counts.fail ? "bad" : ""),
@@ -3924,6 +3960,7 @@ Usage:
 
 Commands:
   login <account>                  Sign in: AWS org SSO or pasted STS credentials, Azure (az), Google Cloud (gcloud)
+  login <client>                   Sign in to the client's one org SSO; covers every account that uses SSO
   ssh <account> <resource>         Shell on a VM: EC2 through SSM, Azure through Bastion, GCP through IAP
                                    (Windows VMs: Remote Desktop)
   db <account> <resource>          Reach a database (tunnel if needed) and copy its password or token
@@ -4191,7 +4228,7 @@ async function main(argv, io) {
       }
       const need = cmd === "login" ? 1 : 2;
       if (pos.length !== need) {
-        io.err(cmd === "login" ? "usage: node wayfinder.cjs login <account>\n"
+        io.err(cmd === "login" ? "usage: node wayfinder.cjs login <account | client>\n"
           : `usage: node wayfinder.cjs ${cmd} <account> <resource> [--reason "ticket"]${cmd === "db" ? " [--show-password]" : cmd === "kube" ? " [--print]" : ""}\n`);
         return 2;
       }
@@ -4199,7 +4236,11 @@ async function main(argv, io) {
       if (!clients) return 1;
       let code;
       try {
-        const { client, account } = findAccount(clients, pos[0]);
+        // login also takes a client name: it signs in to that client's one
+        // org SSO, which covers every account that uses it.
+        const byClient = cmd === "login" && !clients.some((c) => c.accounts.some((a) => a.name === pos[0])) ? clients.find((c) => c.client === pos[0]) : null;
+        if (byClient && !ssoAccounts(byClient).length) throw new Error(`client ${byClient.client} has no accounts that sign in with SSO; sign in per account: node wayfinder.cjs login <account>`);
+        const { client, account } = byClient ? { client: byClient, account: ssoAccounts(byClient)[0] } : findAccount(clients, pos[0]);
         if (cmd === "login") {
           code = await login(deps(), io, client, account, flags);
         } else {

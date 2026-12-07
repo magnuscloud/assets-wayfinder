@@ -73,7 +73,10 @@ const invalid = {
   "unknown key": [MINIMAL + "extra: 1\n", 'unknown key "extra"'],
   "unquoted account id": [MINIMAL.replace('"111111111111"', "111111111111"), "12-digit AWS account ID in quotes"],
   "bad region": [MINIMAL.replace("eu-west-1", "europe"), "not an AWS region"],
-  "sso without block": [MINIMAL.replace("method: sts", "method: sso"), "auth.sso is required"],
+  "sso without block": [MINIMAL.replace("method: sts", "method: sso"), "auth.sso (the client's one org SSO"],
+  "sso account in sts client without block": [MINIMAL.replace("eu-west-1\n", "eu-west-1\n    role: Dev\n    signin: sso\n"), "auth.sso (the client's one org SSO"],
+  "bad account signin": [MINIMAL.replace("eu-west-1\n", "eu-west-1\n    signin: password\n"), 'signin must be "sso" or "sts"'],
+  "unused sso block": [MINIMAL.replace("method: sts", "method: sts\n  sso:\n    start_url: https://x.awsapps.com/start\n    region: eu-west-1"), "auth.sso must be empty"],
   "bad method": [MINIMAL.replace("method: sts", "method: password"), "auth.method must be"],
   "sso without role": [MINIMAL.replace("method: sts", "method: sso\n  sso:\n    start_url: https://x.awsapps.com/start\n    region: eu-west-1"), "role (the SSO permission set) is required"],
   "unknown account": [res("  - name: web\n    type: ec2\n    account: nope\n    instance_id: i-0abc1234def567890\n"), 'account "nope" is not listed'],
@@ -623,6 +626,96 @@ test("ui: pasted STS credentials are checked and saved", async () => {
     const r = await post("/api/credentials", { account: "acme-prod", text });
     assert.equal(r.status, 200, JSON.stringify(r.body));
     assert.match(fs.readFileSync(path.join(home, "state", "acme", "aws", "credentials"), "utf8"), /\[acme-prod\]/);
+  });
+});
+
+// ---------- one org SSO per client, sign-in chosen per account ----------
+
+const MIXED = `
+version: 1
+client: acme
+auth:
+  method: sso
+  sso:
+    start_url: https://acme.awsapps.com/start
+    region: ap-south-1
+accounts:
+  - name: acme-prod
+    id: "222222222222"
+    region: ap-south-1
+    role: ReadOnlyEngineer
+    env: prod
+  - name: acme-dev
+    id: "111111111111"
+    region: ap-south-1
+    role: DeveloperAccess
+  - name: acme-vendor
+    id: "333333333333"
+    region: eu-west-1
+    signin: sts
+resources: []
+`;
+
+test("one sso per client: SSO accounts share one session, STS accounts have none", () => {
+  const c = w.parseClient(MIXED);
+  const cfg = w.renderAwsConfig(c);
+  assert.equal(cfg.match(/\[sso-session /g).length, 1);
+  assert.match(cfg, /\[profile acme-dev\]\nregion = ap-south-1\nsso_session = wayfinder-acme\n/);
+  assert.match(cfg, /\[profile acme-prod\]\nregion = ap-south-1\nsso_session = wayfinder-acme\n/);
+  assert.match(cfg, /\[profile acme-vendor\]\nregion = eu-west-1\n(?!sso)/);
+  // An STS client can still use its one SSO for chosen accounts.
+  const sts = w.parseClient(MIXED.replace("method: sso", "method: sts").replace("    signin: sts\n", "").replace("    role: DeveloperAccess\n", "    role: DeveloperAccess\n    signin: sso\n"));
+  assert.deepEqual(w.renderAwsConfig(sts).match(/sso_account_id = \d+/g), ["sso_account_id = 111111111111"]);
+});
+
+test("one sso per client: login <client> signs in once; login on an STS account asks for a paste", async () => {
+  const home = tmp();
+  fs.mkdirSync(path.join(home, "clients"));
+  fs.writeFileSync(path.join(home, "clients", "acme.yaml"), MIXED);
+  let r = await cli(["login", "acme"], home);
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(r.runner.interactiveCalls.map((c) => c.line), ["aws sso login --sso-session wayfinder-acme"]);
+  assert.match(r.out, /One sign-in covers all its SSO accounts: acme-prod, acme-dev\./);
+  r = await cli(["login", "acme-prod"], home);
+  assert.equal(r.runner.interactiveCalls[0].line, "aws sso login --sso-session wayfinder-acme");
+  r = await cli(["login", "acme-vendor"], home, { readBlock: async () => "nonsense" });
+  assert.equal(r.code, 1);
+  assert.match(r.out, /Paste the temporary credentials/);
+  assert.equal(r.runner.interactiveCalls.length, 0);
+  fs.writeFileSync(path.join(home, "clients", "acme.yaml"), MINIMAL);
+  r = await cli(["login", "acme"], home);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /no accounts that sign in with SSO/);
+});
+
+test("one sso per client: saving drops a redundant signin and an unused SSO block", () => {
+  const dir = tmp();
+  const input = w.parseClient(MIXED);
+  input.accounts[1].signin = "sso";
+  w.saveClientProfile(dir, JSON.parse(JSON.stringify({ ...input, path: undefined })));
+  const yaml = fs.readFileSync(path.join(dir, "acme.yaml"), "utf8");
+  assert.equal(yaml.match(/signin:/g).length, 1);
+  assert.match(yaml, /signin: "sts"/);
+  const allSts = { client: "beta", auth: { method: "sso", sso: { start_url: "https://b.awsapps.com/start", region: "us-east-1" } },
+    accounts: [{ name: "beta-dev", id: "444444444444", region: "us-east-1", signin: "sts" }] };
+  const saved = w.saveClientProfile(dir, allSts);
+  assert.equal(saved.auth.sso, undefined);
+});
+
+test("ui: in a mixed client, STS accounts take a paste and SSO accounts open the client's one SSO sign-in", async () => {
+  const home = tmp();
+  fs.mkdirSync(path.join(home, "clients"));
+  fs.writeFileSync(path.join(home, "clients", "acme.yaml"), MIXED);
+  await withUI2(home, async (post, launched) => {
+    let r = await post("/api/login", { account: "acme-vendor" });
+    assert.equal(r.status, 400);
+    assert.equal(r.body.paste, true);
+    r = await post("/api/login", { account: "acme-dev" });
+    assert.equal(r.status, 200);
+    assert.match(r.body.message, /covers all 2 SSO account/);
+    assert.deepEqual(launched[0].args, ["login", "acme-dev", "--pause"]);
+    r = await post("/api/credentials", { account: "acme-dev", text: "x" });
+    assert.match(r.body.error, /does not sign in with pasted credentials/);
   });
 });
 

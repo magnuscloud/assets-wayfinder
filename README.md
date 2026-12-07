@@ -60,6 +60,7 @@ Wayfinder works out the right account, role and path, then checks each step.
 | Google Cloud | Google sign-in, VMs through IAP (shell or RDP), GKE, Cloud SQL on private IP | 0.9 |
 | Packaging | Versioned releases with SHA-256 checksums, offline install guide, security note | 0.9 |
 | Terminal choice | Pick the window Connect opens and the shell `kube` opens (PowerShell, cmd, Git Bash, Windows Terminal, iTerm2, ...) | 0.10 |
+| One SSO per client | A client's one org SSO serves every account set to SSO, with one Sign in; each AWS account picks SSO or pasted STS | 0.11 |
 
 Windows is the main target today; macOS and Linux work for the CLI and UI
 and will get more polish later.
@@ -144,7 +145,8 @@ node wayfinder.cjs validate "$HOME\.wayfinder\clients\acme.yaml"
 
 ```powershell
 node wayfinder.cjs ui                      # opens http://127.0.0.1:9000
-node wayfinder.cjs login acme-prod         # sign in
+node wayfinder.cjs login acme              # sign in to the client's SSO (all its SSO accounts)
+node wayfinder.cjs login acme-prod         # or sign in from one account
 node wayfinder.cjs ssh acme-prod web-01    # shell on a server
 node wayfinder.cjs db acme-prod orders-db  # host, port, password to clipboard; tunnel if needed
 node wayfinder.cjs kube acme-prod eks-main # shell with kubectl set up for the cluster
@@ -157,8 +159,11 @@ every command and option.
 
 ## Connecting to AWS
 
-- **login**: with `auth.method: sso`, runs `aws sso login` for the client's
-  SSO session and opens your browser. With `auth.method: sts`, paste the
+- **login**: a client has one org SSO. For an account that signs in with
+  SSO, `login` runs `aws sso login` for that client's SSO session and opens
+  your browser; the one sign-in covers every SSO account of the client, and
+  `login <client>` does the same by client name. For an account that signs
+  in with pasted STS credentials, paste the
   three lines from the client's SSO portal (PowerShell, Command Prompt,
   macOS/Linux or credentials-file format) and press Enter on an empty line.
   Only temporary keys (`ASIA...`) are accepted, and only into Wayfinder's
@@ -249,12 +254,14 @@ Windows VMs, **Open tunnel** for RDS, or **Get details** for Azure and
 Google Cloud databases. Connect opens a new terminal window running the same
 command as the CLI, after asking for a reason on production.
 
-Sign in from the top bar (pick the account first), or with the **Sign in**
-button under each account on the Clients page. AWS SSO, Azure and Google
+Sign in from the top bar (pick the account first), or on the Clients page:
+each client has one **Sign in with SSO** button for all its SSO accounts,
+and a **Sign in** button for each pasted-STS, Azure or Google Cloud account.
+AWS SSO, Azure and Google
 Cloud open a terminal window for the browser sign-in; pasted STS credentials
 go in a paste box. The top bar shows "Signed in" once the sign-in finishes.
 If you press Connect before signing in, the terminal window signs you in
-first (for STS clients it asks you to paste the credentials there).
+first (for STS accounts it asks you to paste the credentials there).
 
 The UI is local and locked down:
 
@@ -323,10 +330,11 @@ Every save is validated and written as `<home>/clients/<client>.yaml`, so
 the same file works from the CLI and can be shared with teammates.
 
 - **Client and sign-in**: the client name and, if it has AWS accounts, the
-  AWS sign-in (org SSO with start URL and region, or pasted STS
-  credentials). Azure and Google Cloud need nothing here.
-- **Cloud accounts**: each has a **Cloud**: AWS account (ID, region, role,
-  optional bastion instance), Azure subscription (subscription ID, tenant,
+  default AWS sign-in and the client's one org SSO (start URL and region),
+  shown when any account uses SSO. Azure and Google Cloud need nothing here.
+- **Cloud accounts**: each has a **Cloud**: AWS account (ID, region,
+  **Sign-in**: the client's org SSO or pasted STS, role, optional bastion
+  instance), Azure subscription (subscription ID, tenant,
   optional Azure Bastion and its resource group) or Google Cloud project
   (project ID). Each has an environment; `prod` asks for a reason before
   connecting.
@@ -356,12 +364,16 @@ See [examples/acme.yaml](examples/acme.yaml) (AWS) and
 and Google Cloud) for complete, commented files. Files go in
 `<home>/clients/` and may be `.yaml` or `.json`.
 
-- `auth.method` (needed only with AWS accounts): `sso` for the client's org
-  SSO (IAM Identity Center), or `sts` for temporary credentials copied from
-  the client's SSO portal.
+- `auth.method` (needed only with AWS accounts): the default sign-in for AWS
+  accounts: `sso` for the client's org SSO (IAM Identity Center), or `sts`
+  for temporary credentials copied from the client's SSO portal.
+- `auth.sso`: the client's one org SSO, `start_url` and `region`. There is
+  only one per client, and every AWS account that signs in with SSO uses it.
+  Required when any account uses SSO; leave it out otherwise.
 - `accounts`, by `cloud` (default `aws`):
   - `aws`: `id` (12 digits, in quotes), `region`, `role` (the SSO permission
-    set), optional `bastion`: an SSM-managed instance in the VPC that any
+    set), optional `signin` (`sso` or `sts`) when the account differs from
+    `auth.method`, optional `bastion`: an SSM-managed instance in the VPC that any
     `ssm-forward` resource without its own `via` tunnels through.
   - `azure`: `subscription`, `tenant` (ID or domain), optional `bastion` and
     `bastion_group` (needed for Azure VMs).

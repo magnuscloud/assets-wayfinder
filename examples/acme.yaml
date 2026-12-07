@@ -4,10 +4,14 @@
 version: 1
 client: acme
 
-# How engineers sign in.
-#   sso: the client's org SSO (AWS IAM Identity Center), via `node wayfinder.cjs login` (coming next).
+# How engineers sign in to AWS. method is the default for every account.
+#   sso: the client's org SSO (AWS IAM Identity Center). A client has one SSO;
+#        every account that signs in with sso uses it, and one
+#        `node wayfinder.cjs login acme` signs in to all of them.
 #   sts: temporary credentials copied from the client's SSO portal and pasted
-#        into `node wayfinder.cjs login` (coming next). Remove the sso block when you use sts.
+#        into `node wayfinder.cjs login <account>`, one account at a time.
+# An account can differ from the default with `signin: sts` or `signin: sso`.
+# Leave out the sso block when no account uses sso.
 auth:
   method: sso
   sso:
@@ -26,6 +30,11 @@ accounts:
     region: ap-south-1
     role: ReadOnlyEngineer
     env: prod                 # prod asks for confirmation before connecting
+  # An account outside the client's SSO signs in with pasted STS credentials:
+  # - name: acme-partner
+  #   id: "333333333333"
+  #   region: ap-south-1
+  #   signin: sts
 
 resources:
   # EC2: shell through SSM Session Manager. No SSH keys, no inbound ports.
