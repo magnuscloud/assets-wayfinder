@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.21.2";
+const VERSION = "0.22.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -3333,6 +3333,12 @@ body.demo .topbar { border-bottom: 3px solid #8b6cf0; }
 .check-label { display: flex; align-items: center; gap: 6px; height: 32px; font-size: 13px; }
 .note-muted { color: var(--muted); font-size: 12px; margin-bottom: 8px; }
 .env-actions { margin-top: 14px; }
+.seg { display: inline-flex; align-items: center; gap: 0; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--surface); }
+.seg-label { font-size: 12px; color: var(--muted); padding: 0 10px; }
+.seg-btn { border: 0; border-left: 1px solid var(--line); background: var(--surface); font: inherit; font-size: 12px; padding: 5px 12px; cursor: pointer; color: var(--text); }
+.seg-btn.on { background: #e8eefc; color: var(--accent); font-weight: 600; }
+.list-tools { display: flex; justify-content: flex-end; margin: -4px 0 -10px; }
+.form-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .via-note { align-self: center; margin-top: 18px; }
 .manage-bar { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; max-width: 1100px; align-items: flex-end; }
 .manage-bar .spacer { flex: 1; }
@@ -3537,12 +3543,13 @@ function uiBrowserApp() {
       if (groups.childNodes.length) { groups.append(el("p", { class: "empty" }, $("empty").textContent)); $("empty").hidden = true; }
       return;
     }
-    for (const t of Object.keys(TYPE_LABEL)) {
-      const ofType = rows.filter((r) => r.res.type === t);
-      if (!ofType.length) continue;
-      groups.append(el("h3", null, TYPE_LABEL[t]));
+    groups.append(el("div", { class: "list-tools" }, groupToggle()));
+    for (const g of groupKeys(rows.map((r) => groupKeyOf(r.res)))) {
+      const inGroup = rows.filter((r) => groupKeyOf(r.res) === g)
+        .sort((x, y) => typeRank(x.res.type) - typeRank(y.res.type) || x.res.name.localeCompare(y.res.name));
+      groups.append(el("h3", null, groupTitle(g) + " ", el("span", { class: "count" }, "(" + inGroup.length + ")")));
       const list = el("div", { class: "list" });
-      for (const r of ofType) list.append(renderRow(r));
+      for (const r of inGroup) list.append(renderRow(r));
       groups.append(list);
     }
   }
@@ -3554,7 +3561,7 @@ function uiBrowserApp() {
     const health = state.health[k] || "";
     return el("div", { class: "row" },
       el("span", { class: "dot " + health, title: health ? "Last doctor result: " + health : "Not checked yet" }),
-      el("div", { class: "name" }, r.res.name, el("small", null, [r.account, r.res.group].filter(Boolean).join(" \u00b7 "))),
+      el("div", { class: "name" }, r.res.name, el("small", null, [r.account, state.groupBy === "group" ? TYPE_SHORT[r.res.type] : r.res.group].filter(Boolean).join(" \u00b7 "))),
       el("span", { class: "badge" + (isProd(acct) ? " prod" : "") }, acct.env || "-"),
       el("span", { class: "detail", title: describe(r.res) }, describe(r.res)),
       el("div", { class: "actions" },
@@ -3935,6 +3942,30 @@ function uiBrowserApp() {
   const SIGNIN_LABEL = { sso: "Org SSO", sts: "Pasted STS", azure: "Azure sign-in (az)", gcp: "Google sign-in (gcloud)" };
   const signinKind = (c, a) => cloudOf(a) === "aws" ? (signinOf(c, a) || "sso") : cloudOf(a);
   const TYPE_SHORT = { ec2: "EC2", rds: "RDS", eks: "EKS", "azure-vm": "Azure VM", "azure-db": "Azure DB", aks: "AKS", "gcp-vm": "GCP VM", "gcp-db": "Cloud SQL", gke: "GKE" };
+  // Resource lists are grouped by the resources' Group (default) or by type.
+  // The choice is kept in this browser.
+  state.groupBy = (() => { try { return localStorage.getItem("wayfinder.groupBy") === "type" ? "type" : "group"; } catch { return "group"; } })();
+  const groupKeyOf = (res) => (state.groupBy === "type" ? res.type : String(res.group || "").trim());
+  const groupTitle = (k) => (state.groupBy === "type" ? TYPE_LABEL[k] || k : k || "Ungrouped");
+  // Keys in display order: types in list order; groups A-Z, Ungrouped last.
+  function groupKeys(keys) {
+    const uniq = [...new Set(keys)];
+    if (state.groupBy === "type") return Object.keys(TYPE_LABEL).filter((t) => uniq.includes(t)).concat(uniq.filter((k) => !TYPE_LABEL[k]));
+    return uniq.filter(Boolean).sort((a, b) => a.localeCompare(b)).concat(uniq.includes("") ? [""] : []);
+  }
+  const typeRank = (t) => Object.keys(TYPE_LABEL).indexOf(t);
+  function groupToggle() {
+    const pick = (v) => () => {
+      state.groupBy = v;
+      try { localStorage.setItem("wayfinder.groupBy", v); } catch { /* not kept */ }
+      render();
+    };
+    return el("div", { class: "seg", role: "group", "aria-label": "Group resources by" },
+      el("span", { class: "seg-label" }, "Group by"),
+      el("button", { class: "seg-btn" + (state.groupBy === "group" ? " on" : ""), "aria-pressed": state.groupBy === "group" ? "true" : "false", onclick: pick("group") }, "Group"),
+      el("button", { class: "seg-btn" + (state.groupBy === "type" ? " on" : ""), "aria-pressed": state.groupBy === "type" ? "true" : "false", onclick: pick("type") }, "Type"));
+  }
+
   const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
   const accountIdOf = (a) => ({ aws: a.id, azure: a.subscription, gcp: a.project }[cloudOf(a)] || "");
 
@@ -4138,17 +4169,19 @@ function uiBrowserApp() {
     groups.append(acc);
 
     // Resources
-    const res = el("div", { class: "form" }, el("h2", null, "Resources"));
+    const res = el("div", { class: "form" }, el("div", { class: "form-head" }, el("h2", null, "Resources"), groupToggle()));
     const rt = el("table", { class: "table" }, el("thead", null, el("tr", null,
       ...["", "Name", "Type", "Account", "Connection", "Target", ""].map((h) => el("th", null, h)))));
     const rtb = el("tbody");
     const order = Object.keys(TYPE_LABEL);
-    const sorted = c.resources.slice().sort((x, y) => order.indexOf(x.type) - order.indexOf(y.type) || x.account.localeCompare(y.account) || x.name.localeCompare(y.name));
-    let lastType = "";
+    const gOrder = groupKeys(c.resources.map(groupKeyOf));
+    const sorted = c.resources.slice().sort((x, y) => gOrder.indexOf(groupKeyOf(x)) - gOrder.indexOf(groupKeyOf(y)) ||
+      order.indexOf(x.type) - order.indexOf(y.type) || x.account.localeCompare(y.account) || x.name.localeCompare(y.name));
+    let lastGroup = null;
     for (const r of sorted) {
-      if (r.type !== lastType) {
-        lastType = r.type;
-        rtb.append(el("tr", { class: "group-row" }, el("th", { colspan: "7" }, (TYPE_LABEL[r.type] || r.type) + " (" + c.resources.filter((x) => x.type === r.type).length + ")")));
+      if (groupKeyOf(r) !== lastGroup) {
+        lastGroup = groupKeyOf(r);
+        rtb.append(el("tr", { class: "group-row" }, el("th", { colspan: "7" }, groupTitle(lastGroup) + " (" + c.resources.filter((x) => groupKeyOf(x) === lastGroup).length + ")")));
       }
       const a = c.accounts.find((x) => x.name === r.account);
       const row = { client: c.client, account: r.account, res: r };
@@ -4406,7 +4439,7 @@ function uiBrowserApp() {
     // Resources
     const accountOptions = [["", "Choose…"]].concat(d.accounts.filter((a) => a.name).map((a) => [a.name, a.name + " (" + CLOUD_LABEL[cloudOf(a)] + ")"]));
     const resources = el("div", { class: "form" },
-      el("h2", null, "Resources"),
+      el("div", { class: "form-head" }, el("h2", null, "Resources"), groupToggle()),
       el("p", { class: "help" }, "Pick the account first; the types follow its cloud. AWS: direct means your laptop reaches the database or cluster over the private network, " +
         "SSM forward tunnels through an SSM-managed instance (the via instance). Azure VMs connect through the account's Azure Bastion, Google Cloud VMs through IAP."));
     const named = d.accounts.filter((a) => a.name);
@@ -4421,7 +4454,7 @@ function uiBrowserApp() {
         field("Account", r.account, (v) => { r.account = v; fitType(r); if (r.mode === "ssm-forward") prefillVia(r, !r.viaTyped); render(); }, { options: accountOptions }),
         field("Type", r.type, (v) => { r.type = v; render(); }, { options: types.map((t) => [t, TYPE_OPTION[t]]) }),
         field("Name", r.name, (v) => { r.name = v.toLowerCase(); }, { placeholder: "web-01", width: "150px" }),
-        field("Group (optional)", r.group, (v) => { r.group = v; }, { placeholder: "Web tier", width: "140px" }),
+        field("Group (optional)", r.group, (v) => { r.group = v; }, { placeholder: "Web tier", width: "140px", onChange: render, hint: "Resources are listed by group" }),
         el("button", { class: "btn small danger", onclick: () => { d.resources.splice(i, 1); render(); } }, "Remove"));
       const specific = el("div", { class: "fields" });
       const modeFields = () => {
@@ -4480,11 +4513,11 @@ function uiBrowserApp() {
           field("Cluster name", r.cluster, (v) => { r.cluster = v; }, { placeholder: "gke-prod", width: "180px" }),
           field("Location (region or zone)", r.location, (v) => { r.location = v; }, { placeholder: "europe-west2", width: "160px" }));
       }
-      (byType[r.type] = byType[r.type] || []).push(el("div", { class: "item" }, common, specific));
+      const g = groupKeyOf(r);
+      (byType[g] = byType[g] || []).push(el("div", { class: "item" }, common, specific));
     });
-    for (const t of Object.keys(TYPE_LABEL).concat(Object.keys(byType).filter((k) => !TYPE_LABEL[k]))) {
-      if (!byType[t]) continue;
-      resources.append(el("h4", { class: "type-head" }, (TYPE_LABEL[t] || t) + " ", el("span", { class: "count" }, "(" + byType[t].length + ")")), ...byType[t]);
+    for (const g of groupKeys(Object.keys(byType))) {
+      resources.append(el("h4", { class: "type-head" }, groupTitle(g) + " ", el("span", { class: "count" }, "(" + byType[g].length + ")")), ...byType[g]);
     }
     resources.append(el("button", { class: "btn small", onclick: () => {
       const acct = named.length === 1 ? named[0] : null;

@@ -65,6 +65,7 @@ Wayfinder works out the right account, role and path, then checks each step.
 | Environments | Edit the environment list (Settings > Environments) and mark which ones are production | 0.13 |
 | Accounts and resources pages | Settings > **Cloud accounts** (pick a client) and **Resources** (pick a client and account) edit just those parts of a client; resources grouped by type (0.20) | 0.19 |
 | Overview and active sessions | **Overview** page (counts, sign-in by client, active sessions, recent audit log) and **Active sessions** on Favorites, with Disconnect | 0.21 |
+| Resource groups | Resource lists (Servers, Databases, Kubernetes, All, client page, Settings > Resources) are grouped by each resource's **Group**, with Ungrouped last; **Group by: Type** switches to type headings | 0.22 |
 
 Windows is the main target today; macOS and Linux work for the CLI and UI
 and will get more polish later.
@@ -264,6 +265,13 @@ window. A session started on the other side (Windows vs WSL, which keep
 separate process lists) is shown but has to be closed in its window.
 
 ![Overview](docs/ui-overview.png)
+
+Resource lists are grouped by each resource's **Group** (set in the client
+editor or Settings > Resources), A to Z with **Ungrouped** last, each with
+a count. **Group by: Type** at the top right switches to EC2 instances, RDS
+databases, EKS clusters and so on; the choice is kept in your browser.
+
+![Resources grouped by Group](docs/ui-groups.png)
 
 The sidebar shows **Overview**, **Favorites**, then **Servers**, **Databases** and
 **Kubernetes** across all clouds, **All**, and **Clients**. The top bar has

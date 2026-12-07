@@ -1673,3 +1673,12 @@ test("discover saves unsaved changes first and stops if the save fails", () => {
   assert.match(w.UI_SCRIPT, /onclick: \(\) => saveThenDiscover\(a\.name, opts\.only === "accounts"\)/);
   assert.match(w.UI_SCRIPT, /if \(draftChanged\(\)\) \{[\s\S]*?if \(!await saveInPlace\(\)\) return;/);
 });
+
+test("resource lists group by Group by default, with a toggle to group by type", () => {
+  const groups = new Function("TYPE_LABEL", "state", w.UI_SCRIPT.match(/  function groupKeys\(keys\) \{[\s\S]*?\n  \}/)[0] + "; return groupKeys;");
+  const TL = { ec2: "EC2 instances", rds: "RDS databases", eks: "EKS clusters" };
+  assert.deepEqual(groups(TL, { groupBy: "group" })(["Web", "", "API", "Web"]), ["API", "Web", ""]);
+  assert.deepEqual(groups(TL, { groupBy: "type" })(["eks", "ec2", "rds", "ec2"]), ["ec2", "rds", "eks"]);
+  assert.match(w.UI_SCRIPT, /localStorage\.getItem\("wayfinder\.groupBy"\) === "type" \? "type" : "group"/);
+  assert.match(w.UI_SCRIPT, /k \|\| "Ungrouped"/);
+});
