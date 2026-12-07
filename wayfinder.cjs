@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.19.0";
+const VERSION = "0.20.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -3199,6 +3199,9 @@ body.demo .topbar { border-bottom: 3px solid #8b6cf0; }
 .manage-bar { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; max-width: 1100px; align-items: flex-end; }
 .manage-bar .spacer { flex: 1; }
 .manage-bar .chip { margin-bottom: 6px; }
+.type-head { margin: 16px 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.type-head:first-of-type { margin-top: 4px; }
+.table tr.group-row th { background: var(--bg); color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; padding: 6px 8px; text-align: left; }
 .page-help { color: var(--muted); margin: 0 0 12px; max-width: 1100px; }
 .crumb-sep { color: var(--muted); margin: 0 8px; font-weight: 400; }
 .table td.nowrap { white-space: nowrap; }
@@ -3997,7 +4000,12 @@ function uiBrowserApp() {
     const rtb = el("tbody");
     const order = Object.keys(TYPE_LABEL);
     const sorted = c.resources.slice().sort((x, y) => order.indexOf(x.type) - order.indexOf(y.type) || x.account.localeCompare(y.account) || x.name.localeCompare(y.name));
+    let lastType = "";
     for (const r of sorted) {
+      if (r.type !== lastType) {
+        lastType = r.type;
+        rtb.append(el("tr", { class: "group-row" }, el("th", { colspan: "7" }, (TYPE_LABEL[r.type] || r.type) + " (" + c.resources.filter((x) => x.type === r.type).length + ")")));
+      }
       const a = c.accounts.find((x) => x.name === r.account);
       const row = { client: c.client, account: r.account, res: r };
       const k = key(row);
@@ -4253,6 +4261,8 @@ function uiBrowserApp() {
       el("p", { class: "help" }, "Pick the account first; the types follow its cloud. AWS: direct means your laptop reaches the database or cluster over the private network, " +
         "SSM forward tunnels through an SSM-managed instance (the via instance). Azure VMs connect through the account's Azure Bastion, Google Cloud VMs through IAP."));
     const named = d.accounts.filter((a) => a.name);
+    // Grouped by type (EC2, RDS, EKS, Azure VMs, ...), in the list order.
+    const byType = {};
     d.resources.forEach((r, i) => {
       if (opts.account && r.account !== opts.account) return;
       if (!r.account && named.length === 1) r.account = named[0].name;
@@ -4312,8 +4322,12 @@ function uiBrowserApp() {
           field("Cluster name", r.cluster, (v) => { r.cluster = v; }, { placeholder: "gke-prod", width: "180px" }),
           field("Location (region or zone)", r.location, (v) => { r.location = v; }, { placeholder: "europe-west2", width: "160px" }));
       }
-      resources.append(el("div", { class: "item" }, common, specific));
+      (byType[r.type] = byType[r.type] || []).push(el("div", { class: "item" }, common, specific));
     });
+    for (const t of Object.keys(TYPE_LABEL).concat(Object.keys(byType).filter((k) => !TYPE_LABEL[k]))) {
+      if (!byType[t]) continue;
+      resources.append(el("h4", { class: "type-head" }, (TYPE_LABEL[t] || t) + " ", el("span", { class: "count" }, "(" + byType[t].length + ")")), ...byType[t]);
+    }
     resources.append(el("button", { class: "btn small", onclick: () => {
       const acct = named.length === 1 ? named[0] : null;
       const pick = opts.account ? draftAccount(opts.account) : acct;

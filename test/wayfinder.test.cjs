@@ -404,6 +404,9 @@ test("settings has Cloud accounts and Resources pages that reuse the client edit
   // Saves go through the same API as the client editor, keyed by the client.
   assert.match(w.UI_SCRIPT, /api\("\/api\/client", \{ method: "PUT", body: \{ client: draftForSave\(\), original: state\.manageKey \} \}\)/);
   assert.match(w.UI_SCRIPT, /if \(opts\.account && r\.account !== opts\.account\) return;/);
+  // Resources are grouped by type, with a heading and count per group.
+  assert.match(w.UI_SCRIPT, /class: "type-head"/);
+  assert.match(w.UI_SCRIPT, /class: "group-row"/);
 });
 
 test("top bar has a client picker before the account picker", () => {
