@@ -1568,3 +1568,79 @@ test("Windows Terminal: connections open as tabs in one Wayfinder window unless 
   assert.equal(w.saveSettings(home, { wt_window: "new" }).wt_window, "new");
   assert.throws(() => w.saveSettings(home, { wt_window: "x" }), /wt_window must be one of: tabs, new/);
 });
+
+// ---------- active sessions and activity ----------
+
+test("sessions: a connect records itself while it runs and removes the record after", async () => {
+  const home = cliHome();
+  const runner = healthy();
+  let during = null;
+  const plain = runner.interactive;
+  runner.interactive = async function (env, name, args) {
+    during = w.listSessions(home);
+    return plain.call(this, env, name, args);
+  };
+  const r = await cli(["ssh", "acme-prod", "web-01", "--reason", "INC-1"], home, { runner });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(during.length, 1);
+  assert.equal(during[0].pid, process.pid);
+  assert.equal(during[0].kind, "Shell");
+  assert.equal(during[0].client, "acme");
+  assert.equal(during[0].account, "acme-prod");
+  assert.equal(during[0].resource, "web-01");
+  assert.equal(during[0].endable, true);
+  assert.deepEqual(w.listSessions(home), []);
+});
+
+test("sessions: dead processes are dropped, end kills the process", async () => {
+  const home = cliHome();
+  const client = { client: "acme" };
+  const account = { name: "acme-dev", env: "dev" };
+  const a = w.startSession(home, "db", client, account, { name: "billing-db", type: "rds", endpoint: "db.local", port: 5432, mode: "ssm-forward" }, 111);
+  const b = w.startSession(home, "kube", client, account, { name: "eks-dev", type: "eks", cluster: "dev" }, 222);
+  let list = w.listSessions(home, (pid) => pid === 222);
+  assert.deepEqual(list.map((s) => s.id), [b.id]);
+  assert.equal(list[0].kind, "Kubernetes");
+  assert.equal(fs.existsSync(a.file), false, "dead session's record is removed");
+  const killed = [];
+  // endSession re-lists with the real check, so use this process's pid.
+  const c = w.startSession(home, "db", client, account, { name: "billing-db", type: "rds", endpoint: "db.local", port: 5432 }, process.pid);
+  const ended = w.endSession(home, c.id, (pid) => killed.push(pid));
+  assert.equal(ended.kind, "Tunnel");
+  assert.deepEqual(killed, [process.pid]);
+  assert.equal(fs.existsSync(c.file), false);
+  assert.throws(() => w.endSession(home, c.id, () => {}), /already ended/);
+});
+
+test("ui: sessions and recent audit entries", async () => {
+  const home = cliHome();
+  const s = w.startSession(home, "ssh", { client: "acme" }, { name: "acme-prod", env: "prod" }, { name: "web-01", type: "ec2" }, process.pid);
+  fs.writeFileSync(path.join(home, "audit.log"), [1, 2, 3].map((i) => JSON.stringify({ time: `2026-12-0${i}T00:00:00Z`, action: "ssh", account: "acme-prod", resource: "web-0" + i })).join("\n") + "\n{bad\n");
+  let r = await api2(home, "GET", "/api/sessions");
+  assert.equal(r.status, 200);
+  assert.equal(r.body.sessions[0].resource, "web-01");
+  assert.deepEqual(r.body.activity.map((e) => e.resource), ["web-03", "web-02", "web-01"]);
+  assert.deepEqual(w.readAudit(home, 2).map((e) => e.resource), ["web-03", "web-02"]);
+  // Ending goes through the injected killer in tests.
+  const killed = [];
+  const handler = w.createUIHandler({ port: 9000, token: TOKEN, home, version: "test",
+    deps: { home, runner: healthy(), net: fakeNet(), getenv: () => undefined, launchTerminal: () => {}, killTree: (pid) => killed.push(pid) } });
+  const server = http.createServer(handler);
+  await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+  try {
+    r = await new Promise((resolve, reject) => {
+      const body = JSON.stringify({ id: s.id });
+      const q = http.request({ host: "127.0.0.1", port: server.address().port, method: "POST", path: "/api/sessions/end",
+        headers: { Host: "127.0.0.1:9000", Cookie: `wayfinder_session=${TOKEN}`, Origin: ORIGIN, "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) } }, (res) => {
+        let data = "";
+        res.on("data", (c) => { data += c; });
+        res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(data) }));
+      });
+      q.on("error", reject);
+      q.end(body);
+    });
+  } finally { server.close(); }
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(killed, [process.pid]);
+  assert.deepEqual(w.listSessions(home), []);
+});

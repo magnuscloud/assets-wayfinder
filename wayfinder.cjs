@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.20.0";
+const VERSION = "0.21.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -782,6 +782,16 @@ function writeWslBrowserScript() {
   return file;
 }
 
+// Tools this process started, so ending a session (SIGTERM from the UI's
+// End button) can end them too.
+const LIVE_CHILDREN = new Set();
+function track(child) {
+  LIVE_CHILDREN.add(child);
+  child.on("exit", () => LIVE_CHILDREN.delete(child));
+  child.on("error", () => LIVE_CHILDREN.delete(child));
+  return child;
+}
+
 // Runs a tool attached to this terminal (shells, tunnels, SSO sign-in).
 // Ctrl+C goes to the tool; Wayfinder waits for it to finish.
 systemRunner.interactive = function interactive(envOverrides, name, args) {
@@ -792,7 +802,7 @@ systemRunner.interactive = function interactive(envOverrides, name, args) {
   return new Promise((resolve, reject) => {
     const ignore = () => {};
     process.on("SIGINT", ignore);
-    const child = childProcess.spawn(file, args, { env: mergeEnv(process.env, { ...(browser ? { BROWSER: browser } : {}), ...envOverrides }), stdio: "inherit" });
+    const child = track(childProcess.spawn(file, args, { env: mergeEnv(process.env, { ...(browser ? { BROWSER: browser } : {}), ...envOverrides }), stdio: "inherit" }));
     child.on("error", (e) => { process.removeListener("SIGINT", ignore); reject(e); });
     child.on("close", (code) => { process.removeListener("SIGINT", ignore); resolve(code === null ? 1 : code); });
   });
@@ -802,7 +812,7 @@ systemRunner.interactive = function interactive(envOverrides, name, args) {
 systemRunner.background = function background(envOverrides, name, args) {
   const file = lookPath(name);
   if (!file) throw new Error(`${name} not found`);
-  const child = childProcess.spawn(file, args, { env: mergeEnv(process.env, envOverrides), stdio: "ignore", windowsHide: true });
+  const child = track(childProcess.spawn(file, args, { env: mergeEnv(process.env, envOverrides), stdio: "ignore", windowsHide: true }));
   child.on("error", () => {});
   return {
     stop() {
@@ -834,7 +844,7 @@ systemRunner.shell = function shell(envOverrides, label, choice = "auto", wslDis
   return new Promise((resolve, reject) => {
     const ignore = () => {};
     process.on("SIGINT", ignore);
-    const child = childProcess.spawn(file, args, { env, stdio: "inherit" });
+    const child = track(childProcess.spawn(file, args, { env, stdio: "inherit" }));
     child.on("error", (e) => { process.removeListener("SIGINT", ignore); reject(e); });
     child.on("close", (code) => { process.removeListener("SIGINT", ignore); resolve(code === null ? 1 : code); });
   });
@@ -1243,6 +1253,118 @@ function auditLog(home, entry) {
   const line = JSON.stringify({ time: new Date().toISOString(), user, ...entry }) + "\n";
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
   fs.appendFileSync(path.join(home, "audit.log"), line, { mode: 0o600 });
+}
+
+// ---------------------------------------------------------------------------
+// Active sessions
+//
+// Each ssh, db and kube command writes <home>/state/sessions/<id>.json while
+// it runs (its own process id, what it connects to, when it started) and
+// removes it when it ends. The UI lists the files whose process is still
+// alive and can end one: taskkill on Windows, SIGTERM elsewhere, which the
+// command passes on to the tools it started. Works the same in a console
+// window, a Windows Terminal tab or WSL, since the file is written by the
+// command itself.
+// ---------------------------------------------------------------------------
+
+const sessionsDir = (home) => path.join(home, "state", "sessions");
+const SESSION_KIND = { ssh: "Shell", rdp: "Desktop", db: "Tunnel", kube: "Kubernetes" };
+
+function sessionDetail(res) {
+  if (res.type === "ec2") return "SSM shell" + (res.os === "windows" ? " (Remote Desktop)" : "");
+  if (res.type === "azure-vm") return "Azure Bastion" + (res.os === "windows" ? " (Remote Desktop)" : "");
+  if (res.type === "gcp-vm") return "IAP tunnel" + (res.os === "windows" ? " (Remote Desktop)" : "");
+  if (res.type === "rds") return modeOf(res) === MODE_SSM_FORWARD ? `SSM forward to ${res.endpoint}:${res.port}` : `${res.endpoint}:${res.port} (direct)`;
+  if (res.type === "azure-db" || res.type === "gcp-db") return `${res.endpoint}:${res.port}`;
+  if (res.type === "eks") return `cluster ${res.cluster}` + (modeOf(res) === MODE_SSM_FORWARD ? " via SSM" : "");
+  return `cluster ${res.cluster}`;
+}
+
+// Records this process as an active session. end() removes the record.
+function startSession(home, action, client, account, res, pid = process.pid) {
+  const id = `${Date.now().toString(36)}-${pid}`;
+  const dir = sessionsDir(home);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, `${id}.json`);
+  const kind = action === "ssh" && res.os === "windows" ? "rdp" : action;
+  fs.writeFileSync(file, JSON.stringify({ id, pid, platform: process.platform, wsl: inWsl(), action, kind: SESSION_KIND[kind],
+    client: client.client, account: account.name, env: account.env || "", resource: res.name, type: res.type, detail: sessionDetail(res),
+    started: new Date().toISOString() }) + "\n", { mode: 0o600 });
+  let ended = false;
+  const end = () => { if (!ended) { ended = true; try { fs.unlinkSync(file); } catch { /* already gone */ } } };
+  return { id, file, end };
+}
+
+// Ends this command and the tools it started when the UI asks it to.
+function endOnSignal(session) {
+  const stop = () => {
+    for (const c of LIVE_CHILDREN) { try { c.kill("SIGTERM"); } catch { /* gone */ } }
+    session.end();
+    process.exit(143);
+  };
+  for (const sig of ["SIGTERM", "SIGHUP"]) { try { process.on(sig, stop); } catch { /* not on this platform */ } }
+  process.on("exit", session.end);
+}
+
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; }
+}
+
+// Active sessions, newest first. Records whose process has gone are removed.
+// Records written on another system (Windows vs WSL) can't be checked and
+// are left alone.
+function listSessions(home, alive = pidAlive) {
+  let names = [];
+  try { names = fs.readdirSync(sessionsDir(home)).filter((n) => n.endsWith(".json")); } catch { return []; }
+  const out = [];
+  for (const n of names) {
+    const file = path.join(sessionsDir(home), n);
+    let s;
+    try { s = JSON.parse(fs.readFileSync(file, "utf8")); } catch { continue; }
+    if (!isObj(s) || !Number.isInteger(s.pid)) continue;
+    const here = s.platform === process.platform && !!s.wsl === inWsl();
+    if (here && !alive(s.pid)) { try { fs.unlinkSync(file); } catch { /* gone */ } continue; }
+    out.push({ ...s, endable: here });
+  }
+  return out.sort((a, b) => String(b.started).localeCompare(String(a.started)));
+}
+
+function endSession(home, id, kill = killTree) {
+  const s = listSessions(home).find((x) => x.id === id);
+  if (!s) throw new Error("that session has already ended");
+  if (!s.endable) throw new Error("that session runs on the other side (Windows or WSL); close its window there");
+  kill(s.pid);
+  try { fs.unlinkSync(path.join(sessionsDir(home), `${s.id}.json`)); } catch { /* gone */ }
+  return s;
+}
+
+function killTree(pid) {
+  if (IS_WINDOWS) {
+    childProcess.spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+  } else {
+    process.kill(pid, "SIGTERM");
+  }
+}
+
+// The last entries of the audit log, newest first.
+function readAudit(home, limit = 20) {
+  let text = "";
+  try {
+    const file = path.join(home, "audit.log");
+    const size = fs.statSync(file).size;
+    const fd = fs.openSync(file, "r");
+    const len = Math.min(size, 64 * 1024);
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, size - len);
+    fs.closeSync(fd);
+    text = buf.toString("utf8");
+  } catch { return []; }
+  const out = [];
+  for (const line of text.split("\n").reverse()) {
+    if (out.length >= limit) break;
+    try { const e = JSON.parse(line); if (isObj(e)) out.push(e); } catch { /* partial or bad line */ }
+  }
+  return out;
 }
 
 const REASON_MAX = 200;
@@ -2844,6 +2966,17 @@ function createUIHandler(opts) {
           try { saveSettings(opts.home, body); } catch (e) { return json(res, 400, { error: e.message }); }
           return json(res, 200, settingsView(opts.home));
         }
+        case "GET /api/sessions":
+          return json(res, 200, { sessions: listSessions(opts.home), activity: readAudit(opts.home, 20) });
+        case "POST /api/sessions/end": {
+          let body;
+          try { body = await readJSON(req); } catch (e) { return json(res, 400, { error: e.message }); }
+          if (!isObj(body) || typeof body.id !== "string") return json(res, 400, { error: "id is required" });
+          try {
+            const s = endSession(opts.home, body.id, (opts.deps && opts.deps.killTree) || killTree);
+            return json(res, 200, { ok: true, message: `Ended ${s.kind.toLowerCase()} to ${s.resource}.` });
+          } catch (e) { return json(res, 400, { error: e.message }); }
+        }
         case "GET /api/favorites":
           return json(res, 200, loadFavorites(favFile));
         case "PUT /api/favorites": {
@@ -3044,7 +3177,7 @@ const UI_HTML = `<!DOCTYPE html>
 <div id="prod-banner" class="prod-banner" hidden>Production account. Connections will ask for a reason before they start.</div>
 <div class="layout">
   <nav class="rail" aria-label="Views">
-    <button class="nav" id="nav-overview" data-view="overview" hidden>Overview</button>
+    <button class="nav" id="nav-overview" data-view="overview">Overview <span class="count" data-count="sessions" title="Active sessions"></span></button>
     <button class="nav active" data-view="favorites">Favorites <span class="count" data-count="favorites"></span></button>
     <div class="nav-head">Resources</div>
     <button class="nav" data-view="servers">Servers <span class="count" data-count="servers"></span></button>
@@ -3173,6 +3306,7 @@ body.demo .topbar { border-bottom: 3px solid #8b6cf0; }
 .tile.good .tile-value { color: var(--pass); }
 .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
 .kind { font-size: 10px; font-weight: 700; text-transform: uppercase; padding: 2px 6px; border-radius: 4px; color: #fff; background: var(--accent); vertical-align: 2px; }
+.badge.inline { margin-left: 6px; vertical-align: 2px; }
 .kind-tunnel { background: #0f8a7e; } .kind-kubernetes { background: #6a4fd6; } .kind-desktop { background: #b4561b; }
 .welcome { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 28px; max-width: 640px; }
 .welcome h2 { margin: 0 0 8px; font-size: 18px; }
@@ -3334,6 +3468,7 @@ function uiBrowserApp() {
     const counts = { favorites: inAccount.filter((r) => state.favorites.has(key(r))).length, all: inAccount.length };
     for (const k of Object.keys(KINDS)) counts[k] = inAccount.filter((r) => KINDS[k].includes(r.res.type)).length;
     counts.clients = state.clients.length;
+    counts.sessions = currentSessions().length ? currentSessions().length + " live" : "";
     counts.accounts = state.accounts.length;
     counts.resources = state.resources.length;
     for (const c of document.querySelectorAll("[data-count]")) c.textContent = counts[c.dataset.count] || "";
@@ -3344,10 +3479,10 @@ function uiBrowserApp() {
     updateCounts();
     document.body.classList.toggle("demo", !!state.demo);
     $("demo-banner").hidden = !state.demo;
-    $("nav-overview").hidden = !state.demo;
     $("demo-toggle").textContent = state.demo ? "Exit sample demo" : "Sample demo";
-    if (state.view === "overview" && state.demo) {
+    if (state.view === "overview") {
       $("empty").hidden = true;
+      $("search").disabled = true;
       for (const b of document.querySelectorAll(".nav")) b.classList.toggle("active", b.dataset.view === "overview");
       $("prod-banner").hidden = true;
       return renderOverview();
@@ -3386,14 +3521,17 @@ function uiBrowserApp() {
     const groups = $("groups");
     groups.replaceChildren();
     $("empty").hidden = rows.length > 0;
+    if (state.view === "favorites" && currentSessions().length) {
+      groups.append(el("h3", null, "Active sessions"), sessionList());
+      if (!rows.length) groups.append(el("h3", null, "Favorites"));
+    }
     if (!rows.length) {
       $("empty").textContent = state.view === "favorites"
         ? "No favorites yet. Open a resource list and click the star next to the ones you use often."
         : "No resources match.";
+      // Keep the sessions above the message.
+      if (groups.childNodes.length) { groups.append(el("p", { class: "empty" }, $("empty").textContent)); $("empty").hidden = true; }
       return;
-    }
-    if (state.demo && state.view === "favorites" && state.demo.sessions.length) {
-      groups.append(el("h3", null, "Active sessions"), sessionList());
     }
     for (const t of Object.keys(TYPE_LABEL)) {
       const ofType = rows.filter((r) => r.res.type === t);
@@ -3470,6 +3608,8 @@ function uiBrowserApp() {
     const go = state.demo ? async (reason) => demoConnect(r, reason) : async (reason) => {
       const out = await api("/api/connect", { method: "POST", body: { account: r.account, resource: r.res.name, reason } });
       toast(out.message);
+      // The new window registers its session once it starts.
+      for (const ms of [2500, 6000, 12000]) setTimeout(refreshSessions, ms);
     };
     if (!isProd(acct)) {
       try { await go(""); } catch (e) { toast(e.message, true); }
@@ -3549,7 +3689,7 @@ function uiBrowserApp() {
     const c = entry && state.clients.find((x) => x.client === entry.client);
     const names = c && signinOf(c, entry.account) === "sso" ? ssoAccountsOf(c).map((a) => a.name) : [name];
     forgetSignIn(names);
-    if (state.view === "clients" || state.view === "client") render();
+    if (["clients", "client", "overview"].includes(state.view)) render();
   }
 
   // Signs in to one account: a paste box for STS clients, otherwise a
@@ -3828,7 +3968,7 @@ function uiBrowserApp() {
       }
       signinState[n] = { ...s, at: Date.now() };
     }));
-    if (state.view === "clients" || state.view === "client") render();
+    if (["clients", "client", "overview"].includes(state.view)) render();
   }
   function forgetSignIn(names) { for (const n of names) delete signinState[n]; }
 
@@ -4722,19 +4862,53 @@ function uiBrowserApp() {
     render();
   }
 
+  // Active sessions: sample ones in the demo, else the ones the server finds
+  // (each ssh, db and kube window records itself while it runs).
+  const currentSessions = () => (state.demo ? state.demo.sessions : state.sessions || []);
+  const startedAt = (t) => (typeof t === "string" ? Date.parse(t) : t);
+
+  let sessionsSeen = "";
+  async function refreshSessions() {
+    if (state.demo) return;
+    let got;
+    try { got = await api("/api/sessions"); } catch { return; }
+    const sig = JSON.stringify(got);
+    if (sig === sessionsSeen || state.demo) return;
+    sessionsSeen = sig;
+    state.sessions = got.sessions;
+    state.activity = got.activity;
+    updateCounts();
+    if (state.view === "overview" || state.view === "favorites") render();
+  }
+
+  async function endSessionNow(s) {
+    if (state.demo) {
+      state.demo.sessions = state.demo.sessions.filter((x) => x.id !== s.id);
+      toast("Sample: " + s.kind.toLowerCase() + " to " + s.resource + " closed.");
+      return render();
+    }
+    try {
+      const out = await api("/api/sessions/end", { method: "POST", body: { id: s.id } });
+      toast(out.message);
+    } catch (e) {
+      toast(e.message, true);
+    }
+    refreshSessions();
+  }
+
   function sessionList() {
     const box = el("div", { class: "list" });
-    if (!state.demo.sessions.length) box.append(el("div", { class: "client-card" }, el("div", { class: "meta" }, "No active sessions."), el("span")));
-    for (const s of state.demo.sessions) {
+    const list = currentSessions();
+    if (!list.length) box.append(el("div", { class: "client-card" }, el("div", { class: "meta" }, "No active sessions. Connect to a server, database or cluster and it shows here while its window is open."), el("span")));
+    for (const s of list) {
+      const prod = isProd({ env: s.env || (state.accounts.find((a) => a.account.name === s.account) || { account: {} }).account.env });
       box.append(el("div", { class: "client-card" },
         el("div", null,
-          el("div", { class: "name" }, el("span", { class: "kind kind-" + s.kind.toLowerCase() }, s.kind), " " + s.resource),
-          el("div", { class: "meta" }, s.account + " · " + s.detail + " · open " + minutesAgo(s.started))),
-        el("div", { class: "actions" }, el("button", { class: "btn danger", onclick: () => {
-          state.demo.sessions = state.demo.sessions.filter((x) => x.id !== s.id);
-          toast("Sample: " + s.kind.toLowerCase() + " to " + s.resource + " closed.");
-          render();
-        } }, "Disconnect"))));
+          el("div", { class: "name" }, el("span", { class: "kind kind-" + s.kind.toLowerCase() }, s.kind), " " + s.resource, prod ? el("span", { class: "badge prod inline" }, "prod") : null),
+          el("div", { class: "meta" }, [s.client, s.account, s.detail, "open " + minutesAgo(startedAt(s.started))].filter(Boolean).join(" · "))),
+        el("div", { class: "actions" }, el("button", { class: "btn danger", disabled: s.endable === false,
+          title: s.endable === false ? "Started on the other side (Windows or WSL); close its window there" : "Ends the session and closes its window",
+          onclick: () => endSessionNow(s) }, "Disconnect"))));
     }
     return box;
   }
@@ -4743,35 +4917,64 @@ function uiBrowserApp() {
     const groups = $("groups");
     groups.replaceChildren();
     const all = state.resources;
+    const sessions = currentSessions();
+    const names = state.accounts.map((a) => a.account.name);
+    if (!state.demo) checkAccounts(names);
+    const known = names.filter((n) => signinState[n] && signinState[n].ok !== undefined);
+    const okCount = names.filter((n) => signinState[n] && signinState[n].ok).length;
     const counts = { pass: 0, warn: 0, fail: 0 };
     for (const r of all) counts[state.health[key(r)] || "pass"]++;
-    const tile = (label, value, sub, cls) => el("div", { class: "tile " + (cls || "") }, el("div", { class: "tile-label" }, label), el("div", { class: "tile-value" }, String(value)), el("div", { class: "tile-sub" }, sub));
+    const prodAccounts = state.accounts.filter((a) => isProd(a.account)).length;
     groups.append(el("div", { class: "tiles" },
       tile("Clients", state.clients.length, state.clients.filter((c) => c.accounts.some((a) => cloudOf(a) !== "aws")).length + " multi-cloud · " + state.clients.filter((c) => c.accounts.some((a) => signinOf(c, a) === "sts")).length + " using pasted STS"),
       tile("Cloud accounts", state.accounts.length, ["aws", "azure", "gcp"].map((c) => state.accounts.filter((a) => cloudOf(a.account) === c).length + " " + (c === "gcp" ? "GCP" : CLOUD_LABEL[c])).join(" · ")),
       tile("Resources", all.length, Object.keys(KINDS).map((k) => all.filter((r) => KINDS[k].includes(r.res.type)).length + " " + k).join(" · ")),
-      tile("Healthy", Math.round((counts.pass / all.length) * 100) + "%", counts.warn + " warnings · " + counts.fail + " failing", counts.fail ? "bad" : ""),
-      tile("Active sessions", state.demo.sessions.length, "shells, tunnels, clusters"),
-      tile("Static keys on laptops", 0, "SSO, Entra ID, Google sign-in, short-lived STS", "good")));
+      state.demo
+        ? tile("Healthy", all.length ? Math.round((counts.pass / all.length) * 100) + "%" : "-", counts.warn + " warnings · " + counts.fail + " failing", counts.fail ? "bad" : "")
+        : tile("Signed in", known.length < names.length ? "…" : okCount + " / " + names.length, known.length < names.length ? "checking sign-in" : okCount === names.length && names.length ? "all accounts ready" : "use Sign in below",
+          known.length === names.length && names.length ? (okCount === names.length ? "good" : "bad") : ""),
+      tile("Active sessions", sessions.length, "shells, tunnels, clusters"),
+      state.demo ? tile("Static keys on laptops", 0, "SSO, Entra ID, Google sign-in, short-lived STS", "good")
+        : tile("Production accounts", prodAccounts, prodAccounts ? "ask for a reason on connect" : "none")));
+
+    if (!state.clients.length) {
+      groups.append(el("p", { class: "empty" }, "No clients yet. Add one under Settings, Clients."));
+      return;
+    }
 
     const attention = all.filter((r) => ["warn", "fail"].includes(state.health[key(r)]));
-    groups.append(el("h3", null, "Needs attention"));
-    const list = el("div", { class: "list" });
-    for (const r of attention) list.append(renderRow(r));
-    groups.append(list);
+    if (attention.length) {
+      groups.append(el("h3", null, "Needs attention (last Diagnose)"));
+      const list = el("div", { class: "list" });
+      for (const r of attention) list.append(renderRow(r));
+      groups.append(list);
+    }
 
     const cols = el("div", { class: "cols" });
     cols.append(el("div", null, el("h3", null, "Active sessions"), sessionList()));
+    const signin = el("div", { class: "list" });
+    for (const c of state.clients) {
+      signin.append(el("div", { class: "client-card" },
+        el("div", null,
+          el("button", { class: "client-link", onclick: () => openClient(c.client) }, c.client),
+          el("div", { class: "meta" }, signInTargets(c).map((t) => t.label + (t.label === "Org SSO" ? "" : " (" + t.sub + ")")).join(" · ") || "No accounts")),
+        el("div", { class: "actions" }, statusChip(c.accounts.map((a) => a.name)),
+          el("button", { class: "btn", onclick: () => clientSignIn(c) }, "Sign in"))));
+    }
+    cols.append(el("div", null, el("h3", null, "Sign-in by client"), signin));
+    groups.append(cols);
+
+    const activity = state.demo ? state.demo.activity : state.activity || [];
     const act = el("div", { class: "list" });
-    for (const a of state.demo.activity.slice(0, 8)) {
+    if (!activity.length) act.append(el("div", { class: "client-card" }, el("div", { class: "meta" }, "Nothing yet. Connections and sign-ins you make are logged here."), el("span")));
+    for (const a of activity.slice(0, 10)) {
       act.append(el("div", { class: "client-card" },
         el("div", null,
           el("div", { class: "name" }, a.action + " · " + (a.resource ? a.resource + " in " : "") + a.account),
-          el("div", { class: "meta" }, a.user + " · " + minutesAgo(a.time) + " ago" + (a.reason ? " · " + a.reason : ""))),
+          el("div", { class: "meta" }, (a.user || "") + " · " + minutesAgo(startedAt(a.time)) + " ago" + (a.reason ? " · " + a.reason : ""))),
         el("span")));
     }
-    cols.append(el("div", null, el("h3", null, "Recent activity (audit log)"), act));
-    groups.append(cols);
+    groups.append(el("h3", null, "Recent activity (audit log)"), act);
   }
 
   function setDemo(on) {
@@ -4871,6 +5074,8 @@ function uiBrowserApp() {
       fillPickers();
       render();
       refreshSignIn();
+      sessionsSeen = "";
+      refreshSessions();
     } catch (e) {
       showError("Could not load: " + e.message);
     }
@@ -4897,6 +5102,7 @@ function uiBrowserApp() {
   });
   $("signin").addEventListener("click", signIn);
   $("demo-toggle").addEventListener("click", () => setDemo(!state.demo));
+  setInterval(() => { if (!document.hidden) refreshSessions(); }, 5000);
   $("demo-exit").addEventListener("click", () => setDemo(false));
   if (location.hash === "#demo") { state.demo = demoData(); state.view = "overview"; }
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("modal").hidden = true; });
@@ -5215,7 +5421,10 @@ async function main(argv, io) {
           const res = findResource(client, account.name, pos[1]);
           if (!res) throw new Error(`no resource named "${pos[1]}" in account ${account.name}`);
           const run = { ssh: sshCommand, db: dbCommand, kube: kubeCommand }[cmd];
-          code = await run(deps(), io, flags, client, account, res);
+          // Shown under Active sessions in the UI while it runs.
+          const session = flags.print ? null : startSession(home(), cmd, client, account, res);
+          if (session && io.ownProcess) endOnSignal(session);
+          try { code = await run(deps(), io, flags, client, account, res); } finally { if (session) session.end(); }
         }
       } catch (e) {
         io.err(e.message + "\n");
@@ -5235,6 +5444,7 @@ async function main(argv, io) {
 module.exports = {
   VERSION, parseYaml, YamlError, parseClient, validateClient, ValidationError, loadClientFile, loadClientDir,
   findAccount, findResource, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, isPrivateIP,
+  startSession, listSessions, endSession, readAudit,
   doctor, formatReport, createUIHandler, startUI, saveFavorites, loadFavorites, main, UI_SCRIPT, UI_HTML,
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
   kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, windowTitle, cleanTitle, KUBE_BASHRC, wslBrowser, WSL_BROWSER_SH, windowFor, wslProfileName, stripJsonComments, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
@@ -5251,6 +5461,7 @@ if (require.main === module) {
     out: (s) => process.stdout.write(s),
     err: (s) => process.stderr.write(s),
     interactive: !!process.stdin.isTTY,
+    ownProcess: true, // this io is the real process: signals may end it
     getenv: (k) => process.env[k],
     homedir: os.homedir,
     runner: systemRunner,

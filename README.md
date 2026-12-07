@@ -64,6 +64,7 @@ Wayfinder works out the right account, role and path, then checks each step.
 | Client pages | Client picker in the top bar; **Sign in** next to every client with its sign-in status; click a client's name for a page with its sign-in method, accounts and resources | 0.12 |
 | Environments | Edit the environment list (Settings > Environments) and mark which ones are production | 0.13 |
 | Accounts and resources pages | Settings > **Cloud accounts** (pick a client) and **Resources** (pick a client and account) edit just those parts of a client; resources grouped by type (0.20) | 0.19 |
+| Overview and active sessions | **Overview** page (counts, sign-in by client, active sessions, recent audit log) and **Active sessions** on Favorites, with Disconnect | 0.21 |
 
 Windows is the main target today; macOS and Linux work for the CLI and UI
 and will get more polish later.
@@ -247,7 +248,24 @@ node wayfinder.cjs ui --no-browser     # print the link only
 
 ![Connecting to a production resource](docs/ui-connect.png)
 
-The sidebar shows **Favorites**, then **Servers**, **Databases** and
+**Overview** shows counts of clients, accounts and resources, how many
+accounts are signed in, sign-in by client with a **Sign in** button,
+active sessions and the latest audit log entries.
+
+**Active sessions** lists every shell, database tunnel, Remote Desktop and
+Kubernetes connection Wayfinder has open, on Overview and at the top of
+Favorites. Each `ssh`, `db` and `kube` command records itself in
+`<home>/state/sessions/` while it runs (its process ID, client, account,
+resource and start time) and removes the record when it ends, so this works
+the same in a console window, a Windows Terminal tab or WSL. Records whose
+process has gone are cleaned up. **Disconnect** ends the session and the
+tools it started (taskkill on Windows, SIGTERM elsewhere), which closes its
+window. A session started on the other side (Windows vs WSL, which keep
+separate process lists) is shown but has to be closed in its window.
+
+![Overview](docs/ui-overview.png)
+
+The sidebar shows **Overview**, **Favorites**, then **Servers**, **Databases** and
 **Kubernetes** across all clouds, **All**, and **Clients**. The top bar has
 a client picker (**All clients** or one client, which limits the account
 list and every resource view to that client), an account switcher, search, sign-in status with a **Sign in** button, and
