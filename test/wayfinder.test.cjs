@@ -512,15 +512,41 @@ test("not signed in with SSO starts sign-in first", async () => {
   assert.deepEqual(runner.interactiveCalls.map((c) => c.line.split(" ").slice(0, 3).join(" ")), ["aws sso login", "aws ssm start-session"]);
 });
 
+// Connect from the UI opens a terminal window; with pasted STS credentials it
+// must ask for them there rather than stop with "Run: login".
+test("not signed in with STS asks for credentials in an interactive window", async () => {
+  let n = 0;
+  const runner = fakeRunner([]);
+  runner.run = async () => {
+    n++;
+    return n === 1 ? { code: 255, stdout: "", stderr: "Unable to locate credentials" } : { code: 0, stdout: CALLER_PROD, stderr: "" };
+  };
+  const pasted = `$Env:AWS_ACCESS_KEY_ID="${KEY}"\n$Env:AWS_SECRET_ACCESS_KEY="${SECRET}"\n$Env:AWS_SESSION_TOKEN="${TOKEN_STS}"`;
+  const home = stsHome();
+  const r = await cli(["ssh", "acme-prod", "web-01", "--reason", "x"], home, { runner, interactive: true, readBlock: async () => pasted });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Paste the temporary credentials/);
+  assert.match(fs.readFileSync(path.join(home, "state", "acme", "aws", "credentials"), "utf8"), /\[acme-prod\]/);
+  assert.equal(runner.interactiveCalls[0].line, "aws ssm start-session --target i-0abc1234def567890");
+});
+
+test("not signed in with STS and no terminal says how to sign in", async () => {
+  const runner = fakeRunner([["aws sts", { code: 255, stderr: "Unable to locate credentials" }]]);
+  const r = await cli(["ssh", "acme-prod", "web-01", "--reason", "x"], stsHome(), { runner });
+  assert.equal(r.code, 1);
+  assert.match(r.err, /Run: node wayfinder.cjs login acme-prod/);
+  assert.equal(runner.interactiveCalls.length, 0);
+});
+
 test("launchTerminal refuses unsafe arguments", () => {
   assert.throws(() => w.launchTerminal(["ssh", "acme&calc"], {}), /refusing/);
   assert.throws(() => w.launchTerminal(["ssh", "\"x\""], {}), /refusing/);
 });
 
-async function withUI2(home, fn) {
+async function withUI2(home, fn, runner = healthy()) {
   const launched = [];
   const handler = w.createUIHandler({ port: 9000, token: TOKEN, home, version: "test",
-    deps: { home, runner: healthy(), net: fakeNet(), getenv: () => undefined, launchTerminal: (args, env, choice) => launched.push({ args, env, choice }) } });
+    deps: { home, runner, net: fakeNet(), getenv: () => undefined, launchTerminal: (args, env, choice) => launched.push({ args, env, choice }) } });
   const server = http.createServer(handler);
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const port = server.address().port;
@@ -567,6 +593,25 @@ test("ui: SSO sign-in opens a terminal; whoami reports the identity", async () =
     const who = await post("/api/whoami", { account: "acme-prod" });
     assert.equal(who.body.ok, true);
     assert.match(who.body.arn, /ReadOnlyEngineer/);
+  });
+});
+
+test("ui: SSO sign-in without the AWS CLI says so instead of opening a window", async () => {
+  const runner = fakeRunner([], ["kubectl"]);
+  await withUI2(cliHome(), async (post, launched) => {
+    const r = await post("/api/login", { account: "acme-prod" });
+    assert.equal(r.status, 400);
+    assert.match(r.body.error, /AWS CLI was not found/);
+    assert.equal(launched.length, 0);
+  }, runner);
+});
+
+test("ui: STS sign-in asks the page for pasted credentials", async () => {
+  await withUI2(stsHome(), async (post, launched) => {
+    const r = await post("/api/login", { account: "acme-prod" });
+    assert.equal(r.status, 400);
+    assert.equal(r.body.paste, true);
+    assert.equal(launched.length, 0);
   });
 });
 

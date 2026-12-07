@@ -249,8 +249,12 @@ Windows VMs, **Open tunnel** for RDS, or **Get details** for Azure and
 Google Cloud databases. Connect opens a new terminal window running the same
 command as the CLI, after asking for a reason on production.
 
-Sign in from the top bar: AWS SSO, Azure and Google Cloud open a terminal
-window for the browser sign-in; pasted STS credentials go in a paste box.
+Sign in from the top bar (pick the account first), or with the **Sign in**
+button under each account on the Clients page. AWS SSO, Azure and Google
+Cloud open a terminal window for the browser sign-in; pasted STS credentials
+go in a paste box. The top bar shows "Signed in" once the sign-in finishes.
+If you press Connect before signing in, the terminal window signs you in
+first (for STS clients it asks you to paste the credentials there).
 
 The UI is local and locked down:
 

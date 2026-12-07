@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.10.0";
+const VERSION = "0.10.1";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -1287,7 +1287,9 @@ async function confirmAndAudit(deps, io, opts, client, account, res, action) {
 async function ensureSignedIn(deps, io, client, account) {
   const who = await whoAmI(deps, client, account);
   if (who.ok) return true;
-  if (cloudOf(account) !== "aws" || client.auth.method === AUTH_SSO) {
+  // Pasted credentials need someone at the keyboard: a terminal window, such
+  // as the one the UI's Connect button opens, asks for them right there.
+  if (cloudOf(account) !== "aws" || client.auth.method === AUTH_SSO || io.interactive) {
     io.out(`Not signed in to ${account.name} (${who.reason}). Starting sign-in...\n`);
     return (await login(deps, io, client, account)) === 0;
   }
@@ -2480,6 +2482,11 @@ function createUIHandler(opts) {
           }
 
           if (route === "POST /api/login") {
+            // Without the AWS CLI the sign-in window could only print an
+            // error and close, so say so here instead.
+            if (cloudOf(account) === "aws" && client.auth.method === AUTH_SSO && deps.runner.lookPath && !deps.runner.lookPath("aws")) {
+              return json(res, 400, { error: "The AWS CLI was not found on this laptop. Install it (Run doctor lists what is missing), then Sign in again" });
+            }
             if (cloudOf(account) !== "aws") {
               try { launch(["login", account.name, "--pause"], termEnv); } catch (e) { return json(res, 500, { error: e.message }); }
               return json(res, 200, { ok: true, message: `A terminal window opened to sign in to ${CLOUD_NAME[cloudOf(account)]}. Finish in your browser, then check again.` });
@@ -2721,6 +2728,7 @@ body.demo .topbar { border-bottom: 3px solid #8b6cf0; }
 .client-card { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; padding: 14px 16px; border-top: 1px solid var(--line); }
 .client-card:first-child { border-top: 0; }
 .client-card .meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.client-card .signin-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .form { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; margin-bottom: 16px; max-width: 1100px; }
 .form h2 { font-size: 15px; margin: 0 0 4px; }
 .form .help { color: var(--muted); margin: 0 0 12px; font-size: 13px; }
@@ -2970,7 +2978,10 @@ function uiBrowserApp() {
     status.textContent = "";
     status.className = "signin-status";
     btn.hidden = !state.account;
-    if (!state.account) return;
+    if (!state.account) {
+      if (!state.demo && state.accounts.length) status.textContent = "Pick an account to sign in";
+      return;
+    }
     if (state.demo) {
       const a = accountOf({ account: state.account });
       status.textContent = "Signed in: " + (cloudOf(a) === "aws" ? a.role + "/" : "") + "you@company.com";
@@ -2996,19 +3007,43 @@ function uiBrowserApp() {
     }
   }
 
-  async function signIn() {
+  // After a terminal window opens for sign-in, checks every few seconds so
+  // the top bar shows "Signed in" without the person doing anything.
+  let signInWatch = 0;
+  function watchSignIn(name) {
+    const id = ++signInWatch;
+    let tries = 0;
+    const tick = async () => {
+      if (id !== signInWatch || ++tries > 60) return;
+      try {
+        const who = await api("/api/whoami", { method: "POST", body: { account: name } });
+        if (who.ok) {
+          if (name === state.account) refreshSignIn();
+          return toast("Signed in to " + name + ".");
+        }
+      } catch { /* try again */ }
+      setTimeout(tick, 5000);
+    };
+    setTimeout(tick, 5000);
+  }
+
+  // Signs in to one account: a paste box for STS clients, otherwise a
+  // terminal window running `login`. name defaults to the top bar's account.
+  async function signIn(name) {
     if (state.demo) return toast("Sample: in real use this opens SSO, Azure or Google sign-in, or a box to paste STS credentials.");
-    const entry = state.accounts.find((a) => a.account.name === state.account);
-    if (!entry) return;
+    if (typeof name !== "string") name = state.account;
+    if (!name) return toast("Pick an account at the top first, or use Sign in on the Clients page.", true);
+    const entry = state.accounts.find((a) => a.account.name === name);
+    if (!entry) return toast("No account named " + name + ". Save the client first.", true);
     const client = state.clients.find((c) => c.client === entry.client);
     if (client && client.auth === "sts" && cloudOf(entry.account) === "aws") {
       modal({
-        title: "Sign in to " + state.account,
+        title: "Sign in to " + name,
         text: "Paste the temporary credentials for this account from the client's SSO portal. Any format works: PowerShell, Command Prompt, macOS/Linux or the credentials-file block. They are saved only in Wayfinder's folder for this client and expire on their own.",
         area: true, placeholder: "$Env:AWS_ACCESS_KEY_ID=\"ASIA...\"\n$Env:AWS_SECRET_ACCESS_KEY=\"...\"\n$Env:AWS_SESSION_TOKEN=\"...\"",
         okLabel: "Sign in",
         onOk: async (text) => {
-          const who = await api("/api/credentials", { method: "POST", body: { account: state.account, text } });
+          const who = await api("/api/credentials", { method: "POST", body: { account: name, text } });
           toast("Signed in as " + who.arn);
           refreshSignIn();
         },
@@ -3016,8 +3051,9 @@ function uiBrowserApp() {
       return;
     }
     try {
-      const out = await api("/api/login", { method: "POST", body: { account: state.account } });
+      const out = await api("/api/login", { method: "POST", body: { account: name } });
       toast(out.message);
+      watchSignIn(name);
     } catch (e) {
       toast(e.message, true);
     }
@@ -3177,7 +3213,9 @@ function uiBrowserApp() {
             c.accounts.length + " account" + (c.accounts.length === 1 ? "" : "s"),
             c.resources.length + " resource" + (c.resources.length === 1 ? "" : "s"),
             c.file,
-          ].join(" · "))),
+          ].join(" · ")),
+          c.accounts.length ? el("div", { class: "signin-row" }, ...c.accounts.map((a) =>
+            el("button", { class: "btn small", title: "Sign in to " + a.name, onclick: () => signIn(a.name) }, "Sign in: " + a.name))) : null),
         el("div", { class: "actions" },
           el("button", { class: "btn", onclick: () => editClient(c.client) }, "Edit"),
           el("button", { class: "btn danger", onclick: () => deleteClient(c.client) }, "Delete"))));
@@ -3440,10 +3478,18 @@ function uiBrowserApp() {
   async function saveDraft() {
     try {
       const out = await api("/api/client", { method: "PUT", body: { client: draftForSave(), original: state.draftOriginal || undefined } });
-      toast("Saved client " + out.client + ".");
       await load();
+      // Point the top bar at the saved client's first account, so its
+      // sign-in status and Sign in button show straight away.
+      const first = state.accounts.find((a) => a.client === out.client);
+      if (first && !state.accounts.some((a) => a.client === out.client && a.account.name === state.account)) {
+        state.account = first.account.name;
+        $("account").value = state.account;
+      }
+      toast("Saved client " + out.client + ". Use Sign in to connect to its accounts.");
       state.view = "clients";
       render();
+      refreshSignIn();
     } catch (e) {
       state.draftError = e.message;
       render();
@@ -3846,6 +3892,7 @@ function uiBrowserApp() {
       }
       sel.value = state.account;
       render();
+      refreshSignIn();
     } catch (e) {
       showError("Could not load: " + e.message);
     }
@@ -4194,6 +4241,7 @@ if (require.main === module) {
   const io = {
     out: (s) => process.stdout.write(s),
     err: (s) => process.stderr.write(s),
+    interactive: !!process.stdin.isTTY,
     getenv: (k) => process.env[k],
     homedir: os.homedir,
     runner: systemRunner,
