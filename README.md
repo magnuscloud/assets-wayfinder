@@ -194,6 +194,9 @@ Files go in `<home>/clients/` and may be `.yaml` or `.json`.
 - `accounts`: name, 12-digit ID (in quotes), region, role (the SSO
   permission set) and env. Accounts with `env: prod` get a red banner and
   will ask for confirmation before connecting.
+  `bastion` (optional) is an SSM-managed instance in the account's VPC: any
+  `ssm-forward` resource without its own `via` tunnels through it, and the
+  UI prefills it when you pick SSM forward.
 - `resources`: `ec2` (instance ID), `rds` (endpoint and port) and `eks`
   (cluster name). RDS and EKS use `mode: direct` (default) when the laptop
   routes to the VPC, or `mode: ssm-forward` with `via: <instance-id>` to

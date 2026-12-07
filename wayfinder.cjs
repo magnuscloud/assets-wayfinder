@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.7.1";
+const VERSION = "0.8.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -183,7 +183,7 @@ const KEYS = {
   client: ["version", "client", "auth", "accounts", "resources"],
   auth: ["method", "sso"],
   sso: ["start_url", "region"],
-  account: ["name", "id", "region", "role", "env"],
+  account: ["name", "id", "region", "role", "env", "bastion"],
   resource: ["name", "type", "account", "group", "instance_id", "endpoint", "port", "engine", "db_user",
     "db_auth", "secret_id", "cluster", "mode", "via", "local_port"],
 };
@@ -249,6 +249,7 @@ function validateClient(c) {
   const accounts = Array.isArray(c.accounts) ? c.accounts : [];
   if (!accounts.length) add("at least one account is required");
   const accountNames = new Set();
+  const bastions = new Map();
   accounts.forEach((a, i) => {
     if (!isObj(a)) return add(`accounts[${i}]: must be a map`);
     const where = `accounts[${i}] (${str(a.name)})`;
@@ -261,6 +262,10 @@ function validateClient(c) {
     if (auth.method === AUTH_SSO && !a.role) add(`${where}: role (the SSO permission set) is required with sso sign-in`);
     if (a.role && !RE.role.test(str(a.role))) add(`${where}: role "${str(a.role)}" has characters AWS does not allow`);
     if (a.env !== undefined && typeof a.env !== "string") add(`${where}: env must be text such as dev or prod`);
+    if (a.bastion !== undefined) {
+      if (!RE.instance.test(str(a.bastion))) add(`${where}: bastion "${str(a.bastion)}" is not an EC2 or managed instance ID`);
+      else bastions.set(a.name, a.bastion);
+    }
   });
 
   const resources = c.resources === undefined || c.resources === null ? [] : c.resources;
@@ -286,7 +291,9 @@ function validateClient(c) {
       if (mode === MODE_DIRECT) {
         if (r.via !== undefined) add(`${where}: via is only used with mode ssm-forward`);
       } else if (mode === MODE_SSM_FORWARD) {
-        if (r.via === undefined) add(`${where}: via (an SSM-managed instance in the VPC) is required for mode ssm-forward`);
+        // The account's bastion host is the default tunnel instance.
+        if (r.via === undefined && bastions.has(r.account)) r.via = bastions.get(r.account);
+        if (r.via === undefined) add(`${where}: via (an SSM-managed instance in the VPC) is required for mode ssm-forward, or set a bastion on the account`);
       } else {
         add(`${where}: mode must be "direct" or "ssm-forward"`);
       }
@@ -2426,6 +2433,9 @@ function uiBrowserApp() {
         field("Region", a.region, (v) => { a.region = v; }, { placeholder: "ap-south-1", width: "120px" }),
         field(sso ? "Role (permission set)" : "Role (optional)", a.role, (v) => { a.role = v; }, { placeholder: "ReadOnlyEngineer", width: "170px" }),
         field("Environment", a.env, (v) => { a.env = v; }, { options: ENVS }),
+        field("Bastion host (optional)", a.bastion, (v) => { a.bastion = v; }, { placeholder: "i-0abc...", width: "190px",
+          onChange: () => { for (const r of d.resources) if (r.account === a.name && r.mode === "ssm-forward") prefillVia(r); render(); },
+          hint: "SSM-managed instance used for SSM forward connections in this account" }),
         el("button", { class: "btn small", title: "Find this account's EC2, RDS and EKS resources in AWS", onclick: () => discoverInto(a) }, "Discover"),
         el("button", { class: "btn small danger", onclick: () => { d.accounts.splice(i, 1); render(); } }, "Remove"))));
     });
@@ -2443,13 +2453,14 @@ function uiBrowserApp() {
       const common = el("div", { class: "fields" },
         field("Type", r.type, (v) => { r.type = v; render(); }, { options: [["ec2", "EC2 instance"], ["rds", "RDS database"], ["eks", "EKS cluster"]] }),
         field("Name", r.name, (v) => { r.name = v.toLowerCase(); }, { placeholder: "web-01", width: "150px" }),
-        field("Account", r.account, (v) => { r.account = v; }, { options: accountOptions }),
+        field("Account", r.account, (v) => { r.account = v; if (r.mode === "ssm-forward") { prefillVia(r); render(); } }, { options: accountOptions }),
         field("Group (optional)", r.group, (v) => { r.group = v; }, { placeholder: "Web tier", width: "140px" }),
         el("button", { class: "btn small danger", onclick: () => { d.resources.splice(i, 1); render(); } }, "Remove"));
       const specific = el("div", { class: "fields" });
       const modeFields = () => {
-        specific.append(field("Connection", r.mode || "direct", (v) => { r.mode = v; render(); }, { options: [["direct", "Direct (private network)"], ["ssm-forward", "SSM forward"]] }));
-        if (r.mode === "ssm-forward") specific.append(field("Via instance", r.via, (v) => { r.via = v; }, { placeholder: "i-0abc...", width: "190px" }));
+        specific.append(field("Connection", r.mode || "direct", (v) => { r.mode = v; if (v === "ssm-forward") prefillVia(r); render(); }, { options: [["direct", "Direct (private network)"], ["ssm-forward", "SSM forward"]] }));
+        if (r.mode === "ssm-forward") specific.append(field("Via instance", r.via, (v) => { r.via = v; r.viaFromBastion = false; }, { placeholder: bastionOf(r.account) || "i-0abc...", width: "190px",
+          hint: bastionOf(r.account) ? "Defaults to the account's bastion host" : "" }));
       };
       if (r.type === "ec2") {
         specific.append(field("Instance ID", r.instance_id, (v) => { r.instance_id = v; }, { placeholder: "i-0abc1234def567890", width: "210px" }));
@@ -2529,6 +2540,16 @@ function uiBrowserApp() {
         render();
       },
     });
+  }
+
+  // The account's bastion host, used to prefill SSM forward connections.
+  function bastionOf(name) {
+    const a = state.draft && state.draft.accounts.find((x) => x.name === name);
+    return a && a.bastion ? String(a.bastion).trim() : "";
+  }
+  function prefillVia(r) {
+    const b = bastionOf(r.account);
+    if (!r.via || r.viaFromBastion) { r.via = b; r.viaFromBastion = !!b; }
   }
 
   function draftForSave() {

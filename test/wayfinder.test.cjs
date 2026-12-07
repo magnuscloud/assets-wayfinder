@@ -846,3 +846,44 @@ test("ui: POST /api/discover returns what the account has", async () => {
   const bad = await api2(home, "POST", "/api/discover", { account: "nope" }, discoveryRunner());
   assert.equal(bad.status, 404);
 });
+
+// ---------- bastion host ----------
+
+test("bastion: ssm-forward resources default to the account's bastion host", () => {
+  const base = MINIMAL.replace('region: eu-west-1', 'region: eu-west-1\n    bastion: i-0fed9876cba543210');
+  const c = w.parseClient(base + `resources:
+  - name: db
+    type: rds
+    account: acme-dev
+    endpoint: db.example.internal
+    port: 5432
+    mode: ssm-forward
+  - name: db2
+    type: rds
+    account: acme-dev
+    endpoint: db2.example.internal
+    port: 5432
+    mode: ssm-forward
+    via: i-0aaa1111bbb222333
+`);
+  assert.equal(c.resources[0].via, "i-0fed9876cba543210");
+  assert.equal(c.resources[1].via, "i-0aaa1111bbb222333");
+  assert.throws(() => w.parseClient(MINIMAL + `resources:
+  - name: db
+    type: rds
+    account: acme-dev
+    endpoint: db.example.internal
+    port: 5432
+    mode: ssm-forward
+`), /or set a bastion on the account/);
+  assert.throws(() => w.parseClient(MINIMAL.replace('region: eu-west-1', 'region: eu-west-1\n    bastion: not-an-id')), /bastion "not-an-id" is not an EC2/);
+});
+
+test("bastion: saved from the UI and written to the client file", async () => {
+  const home = tmp();
+  const body = JSON.parse(JSON.stringify(NEW_CLIENT));
+  body.accounts[0].bastion = "i-0fed9876cba543210";
+  const r = await api2(home, "PUT", "/api/client", { client: body });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.match(fs.readFileSync(path.join(home, "clients", "globex.yaml"), "utf8"), /bastion: "i-0fed9876cba543210"/);
+});

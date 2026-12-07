@@ -20,6 +20,7 @@ accounts:
     region: ap-south-1
     role: DeveloperAccess     # SSO permission set
     env: dev
+    bastion: i-0fed9876cba543210  # optional: default tunnel instance for ssm-forward
   - name: acme-prod
     id: "222222222222"
     region: ap-south-1
@@ -63,10 +64,10 @@ resources:
     account: acme-prod
     cluster: acme-prod-main
 
-  # EKS with no direct route: tunnel to the API through an SSM-managed instance.
+  # EKS with no direct route: tunnel to the API through the account's bastion host
+  # (set via: <instance-id> to use a different SSM-managed instance).
   - name: eks-dev
     type: eks
     account: acme-dev
     cluster: acme-dev-main
     mode: ssm-forward
-    via: i-0fed9876cba543210
