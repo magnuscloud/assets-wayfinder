@@ -400,7 +400,7 @@ test("clients page has a sign in per client and a client page", () => {
 test("settings has Cloud accounts and Resources pages that reuse the client editor", () => {
   assert.match(w.UI_HTML, /data-view="accounts">Cloud accounts/);
   assert.match(w.UI_HTML, /data-view="resources">Resources/);
-  assert.match(w.UI_SCRIPT, /renderEditor\(\{ only: kind, account: kind === "resources" \? state\.manageAccount : "", into: box \}\)/);
+  assert.match(w.UI_SCRIPT, /renderEditor\(\{ only: kind, account: kind === "resources" \? state\.manageAccount : "", into: box,/);
   // Saves go through the same API as the client editor, keyed by the client.
   assert.match(w.UI_SCRIPT, /api\("\/api\/client", \{ method: "PUT", body: \{ client: draftForSave\(\), original: state\.manageKey \} \}\)/);
   assert.match(w.UI_SCRIPT, /if \(opts\.account && r\.account !== opts\.account\) return;/);
@@ -1360,8 +1360,8 @@ test("planTerminal: default console, Windows Terminal, iTerm2 and Linux terminal
 test("settings: saved per laptop, only known choices accepted", async () => {
   const home = cliHome();
   const ENVS = [{ name: "dev" }, { name: "test" }, { name: "uat" }, { name: "staging" }, { name: "prod", prod: true }];
-  assert.deepEqual(w.loadSettings(home), { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", environments: ENVS });
-  assert.deepEqual(w.saveSettings(home, { shell: "git-bash", terminal: "windows-terminal" }, "win32"), { terminal: "windows-terminal", shell: "git-bash", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", environments: ENVS });
+  assert.deepEqual(w.loadSettings(home), { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", environments: ENVS, doctor_on_start: true });
+  assert.deepEqual(w.saveSettings(home, { shell: "git-bash", terminal: "windows-terminal" }, "win32"), { terminal: "windows-terminal", shell: "git-bash", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", environments: ENVS, doctor_on_start: true });
   assert.equal(w.saveSettings(home, { kube_prompt: "full" }).kube_prompt, "full");
   assert.throws(() => w.saveSettings(home, { kube_prompt: "fancy" }), /kube_prompt must be one of: short, full, off/);
   w.saveSettings(home, { kube_prompt: "short" });
@@ -1786,4 +1786,35 @@ test("reachability: EC2 state and SSM ping for the account's instances, read-onl
   assert.equal(off.calls.length, 1);
   // The UI shows a flag per server.
   assert.match(w.UI_SCRIPT, /el\("div", \{ class: "name" \}, r\.res\.name, ssmFlag\(r\)/);
+});
+
+// ---------- background doctor ----------
+
+test("background doctor: status per resource, not-signed-in accounts marked, no changes made", async () => {
+  const home = cliHome();
+  const runner = healthy();
+  const h = w.makeHealthRunner({ home, deps: { home, runner, net: fakeNet(), getenv: () => undefined } });
+  assert.equal(await h.run(), true);
+  const r = h.state.results;
+  assert.equal(h.state.running, false);
+  assert.equal(h.state.done, h.state.total);
+  assert.equal(r["acme-prod/web-01"].status, "pass", JSON.stringify(r["acme-prod/web-01"]));
+  // The fake sign-in is for the prod account, so dev is "not signed in".
+  assert.equal(r["acme-dev/billing-db"].status, "skip");
+  assert.match(r["acme-dev/billing-db"].summary, /^Not signed in/);
+  for (const call of runner.calls) assert.doesNotMatch(call.line, / (start-session|create|delete|put|update|modify|terminate|stop|reboot)/);
+  // The setting turns the startup run off.
+  assert.equal(w.saveSettings(home, { doctor_on_start: false }).doctor_on_start, false);
+  assert.throws(() => w.saveSettings(home, { doctor_on_start: "no" }), /true or false/);
+});
+
+test("background doctor: a failing check is the resource's summary", () => {
+  const c = w.loadClientFile(EXAMPLE);
+  const a = c.accounts.find((x) => x.name === "acme-prod");
+  const out = w.summarizeDoctor({ results: [
+    { section: "Sign-in", name: "Credentials", status: "pass" },
+    { section: "EC2 web-01", name: "SSM agent", status: "fail", detail: "ConnectionLost", hint: "Start the SSM agent" },
+  ] }, c, a);
+  assert.deepEqual(out["web-01"], { status: "fail", summary: "SSM agent: ConnectionLost", hint: "Start the SSM agent" });
+  assert.equal(Object.values(out).filter((x) => x.status === "pass").length, Object.keys(out).length - 1);
 });

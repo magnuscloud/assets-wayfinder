@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.24.0";
+const VERSION = "0.25.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -2365,7 +2365,7 @@ const KUBE_PROMPTS = ["short", "full", "off"];
 // wt_window: tabs = every Connect is a tab in one Windows Terminal window;
 // new = a new Windows Terminal window each time.
 const WT_WINDOWS = ["tabs", "new"];
-const DEFAULT_SETTINGS = { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", environments: DEFAULT_ENVIRONMENTS };
+const DEFAULT_SETTINGS = { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", environments: DEFAULT_ENVIRONMENTS, doctor_on_start: true };
 // A WSL distribution name as `wsl.exe -l` shows it; "" is the default one.
 const WSL_DISTRO = /^$|^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -2407,6 +2407,10 @@ function saveSettings(home, input, platform = process.platform) {
     const d = input.wsl_distro === "default" ? "" : String(input.wsl_distro).trim();
     if (!WSL_DISTRO.test(d)) throw new Error("wsl_distro must be a WSL distribution name (letters, digits, dot, dash, underscore) or empty for the default");
     next.wsl_distro = d;
+  }
+  if (input.doctor_on_start !== undefined) {
+    if (typeof input.doctor_on_start !== "boolean") throw new Error("doctor_on_start must be true or false");
+    next.doctor_on_start = input.doctor_on_start;
   }
   if (input.wt_window !== undefined) {
     if (!WT_WINDOWS.includes(input.wt_window)) throw new Error(`wt_window must be one of: ${WT_WINDOWS.join(", ")}`);
@@ -2944,6 +2948,8 @@ function createUIHandler(opts) {
   // restarts (see loadUiSessionKey) so an open tab keeps working. Without
   // one (tests), the cookie is the launch token itself.
   const cookieValue = opts.session || opts.token;
+  const health = makeHealthRunner(opts);
+  if (opts.doctorOnStart) setTimeout(() => { health.run().catch(() => {}); }, opts.doctorDelayMs === undefined ? 1500 : opts.doctorDelayMs);
   const cookieOK = (v) => !!cookieValue && safeEqual(v || "", cookieValue);
 
   function send(res, code, body, type) {
@@ -3062,7 +3068,25 @@ function createUIHandler(opts) {
             resource = findResource(found.client, found.account.name, body.resource);
             if (!resource) return json(res, 404, { error: `no resource named "${body.resource}" in account ${found.account.name}` });
           }
-          return json(res, 200, await doctor(opts.deps, found.client, found.account, resource));
+          const report = await doctor(opts.deps, found.client, found.account, resource);
+          // Keep the background status in step with a doctor run by hand.
+          if (!resource) health.record(found.client, found.account, report);
+          else {
+            const one = summarizeDoctor(report, { ...found.client, resources: [resource] }, found.account)[resource.name];
+            if (one) health.state.results[`${found.account.name}/${resource.name}`] = { ...one, checked: new Date().toISOString() };
+          }
+          return json(res, 200, report);
+        }
+        case "GET /api/health":
+          return json(res, 200, health.state);
+        case "POST /api/health/run": {
+          let body;
+          try { body = await readJSON(req); } catch (e) { return json(res, 400, { error: e.message }); }
+          if (!isObj(body)) return json(res, 400, { error: "invalid request" });
+          const want = typeof body.client === "string" && body.client ? body.client : "";
+          if (health.state.running) return json(res, 200, { started: false, message: "Doctor is already running" });
+          health.run(want ? (c) => c.client === want : null).catch(() => {});
+          return json(res, 200, { started: true, message: "Running doctor for " + (want || "all clients") + " in the background" });
         }
         case "PUT /api/client":
         case "POST /api/client/import":
@@ -3190,6 +3214,63 @@ function loadUiSessionKey(home, fresh = false) {
   const k = crypto.randomBytes(32).toString("hex");
   fs.writeFileSync(file, k + "\n", { mode: 0o600 });
   return k;
+}
+
+// Background doctor for the UI: runs doctor for every account (all its
+// resources at once) and keeps a status per resource, so lists can show
+// what is broken. Doctor only reads (describe calls, DNS and TCP checks).
+// Accounts that are not signed in are marked as such, not as failing.
+function summarizeDoctor(report, client, account) {
+  const results = report.results || [];
+  const sectionOf = (r) => `${r.type.toUpperCase()} ${r.name}`;
+  const own = new Set(resourcesIn(client, account.name).map(sectionOf));
+  const shared = results.filter((x) => !own.has(x.section));
+  const notSignedIn = results.some((x) => x.status === SKIP && /needs a working sign-in/.test(x.detail || ""));
+  const signin = results.find((x) => x.section === SEC_SIGNIN && x.status === FAIL) || results.find((x) => /sign-?in/i.test(x.section) && x.status === FAIL);
+  const out = {};
+  for (const r of resourcesIn(client, account.name)) {
+    // The resource's own problems first, then shared ones (tools, network).
+    const mine = results.filter((x) => x.section === sectionOf(r)).concat(shared);
+    if (notSignedIn) {
+      out[r.name] = { status: "skip", summary: "Not signed in" + (signin && signin.detail ? ": " + signin.detail : "") };
+      continue;
+    }
+    const bad = mine.find((x) => x.status === FAIL) || mine.find((x) => x.status === WARN);
+    out[r.name] = bad ? { status: bad.status, summary: `${bad.name}: ${bad.detail || bad.status}`, hint: bad.hint || "" }
+      : { status: "pass", summary: "All checks passed" };
+  }
+  return out;
+}
+
+function makeHealthRunner(opts) {
+  const st = { running: false, started: "", finished: "", total: 0, done: 0, results: {} };
+  const record = (client, account, report) => {
+    const checked = new Date().toISOString();
+    for (const [name, v] of Object.entries(summarizeDoctor(report, client, account))) st.results[`${account.name}/${name}`] = { ...v, checked };
+  };
+  async function run(filter) {
+    if (st.running) return false;
+    let clients;
+    try { clients = loadClientDirLenient(path.join(opts.home, "clients")).clients; } catch { clients = []; }
+    const jobs = [];
+    for (const c of clients) for (const a of c.accounts) if (!filter || filter(c, a)) if (resourcesIn(c, a.name).length) jobs.push([c, a]);
+    Object.assign(st, { running: true, started: new Date().toISOString(), finished: "", total: jobs.length, done: 0 });
+    const worker = async () => {
+      for (let job = jobs.shift(); job; job = jobs.shift()) {
+        const [c, a] = job;
+        try { record(c, a, await doctor(opts.deps, c, a)); } catch (e) {
+          for (const r of resourcesIn(c, a.name)) st.results[`${a.name}/${r.name}`] = { status: "skip", summary: "Could not check: " + e.message, checked: new Date().toISOString() };
+        }
+        st.done++;
+      }
+    };
+    // Two accounts at a time, so a laptop and the cloud APIs are not flooded.
+    await Promise.all([worker(), worker()]);
+    st.running = false;
+    st.finished = new Date().toISOString();
+    return true;
+  }
+  return { state: st, run, record };
 }
 
 function startUI(opts) {
@@ -3431,6 +3512,14 @@ body.demo .topbar { border-bottom: 3px solid #8b6cf0; }
 .ssm-flag.fail { background: #fdecec; color: var(--fail); } .ssm-flag.fail .ssm-dot { background: var(--fail); }
 .list-tools { gap: 8px; align-items: center; }
 .head-tools { display: flex; gap: 8px; align-items: center; }
+.doctor-bar { display: flex; align-items: center; gap: 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 8px 16px; margin-bottom: 16px; max-width: 1100px; }
+.doctor-bar .spacer { flex: 1; }
+.item-status { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); margin: -4px 0 10px; }
+.item-status .dot { flex: none; }
+.item-status-text { flex: 0 1 auto; max-width: 60%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item-status.fail .item-status-text { color: var(--fail); font-weight: 600; } .item-status.warn .item-status-text { color: var(--warn); font-weight: 600; }
+.item-status-hint { flex: 1 1 0; min-width: 0; color: var(--text); background: #fff6e0; border-radius: 4px; padding: 2px 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item.item-fail { border-color: #f3b9ba; background: #fffafa; } .item.item-warn { border-color: #f1d79c; background: #fffdf6; }
 .via-note { align-self: center; margin-top: 18px; }
 .manage-bar { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; max-width: 1100px; align-items: flex-end; }
 .manage-bar .spacer { flex: 1; }
@@ -3653,7 +3742,7 @@ function uiBrowserApp() {
     const fav = state.favorites.has(k);
     const health = state.health[k] || "";
     return el("div", { class: "row" },
-      el("span", { class: "dot " + health, title: health ? "Last doctor result: " + health : "Not checked yet" }),
+      el("span", { class: "dot " + health, title: healthText(k) }),
       el("div", { class: "name" }, r.res.name, ssmFlag(r), el("small", null, [r.account, state.groupBy === "group" ? TYPE_SHORT[r.res.type] : r.res.group].filter(Boolean).join(" \u00b7 "))),
       el("span", { class: "badge" + (isProd(acct) ? " prod" : "") }, acct.env || "-"),
       el("span", { class: "detail", title: describe(r.res) }, describe(r.res)),
@@ -4059,6 +4148,61 @@ function uiBrowserApp() {
       el("button", { class: "seg-btn" + (state.groupBy === "type" ? " on" : ""), "aria-pressed": state.groupBy === "type" ? "true" : "false", onclick: pick("type") }, "Type"));
   }
 
+  // ---- Doctor status (run in the background when the UI starts) ----
+  state.healthInfo = {};
+  state.healthRun = { running: false, done: 0, total: 0 };
+  state.problemsOnly = false;
+  function healthText(k) {
+    const i = state.healthInfo[k];
+    const s = state.health[k];
+    if (i && i.summary) return { pass: "OK: ", warn: "Warning: ", fail: "Failing: ", skip: "" }[i.status] + i.summary + (i.checked ? " (checked " + minutesAgo(Date.parse(i.checked)) + " ago)" : "");
+    return s ? "Last doctor result: " + s : "Not checked yet";
+  }
+  let healthSeen = "";
+  async function pollHealth() {
+    if (state.demo) return;
+    let h;
+    try { h = await api("/api/health"); } catch { return; }
+    const sig = JSON.stringify([h.running, h.done, h.finished, h.results]);
+    if (sig === healthSeen) return;
+    healthSeen = sig;
+    state.healthRun = { running: h.running, done: h.done, total: h.total, finished: h.finished };
+    for (const [k, v] of Object.entries(h.results || {})) {
+      state.healthInfo[k] = v;
+      if (v.status === "skip") delete state.health[k]; else state.health[k] = v.status;
+    }
+    if (["favorites", "servers", "databases", "kubernetes", "all", "client", "resources", "overview"].includes(state.view) && !document.querySelector("input:focus, select:focus")) render();
+  }
+  function doctorBar(d) {
+    const keys = d.resources.filter((r) => !state.manageAccount || r.account === state.manageAccount).map((r) => r.account + "/" + r.name);
+    const problems = keys.filter((k) => ["warn", "fail"].includes(state.health[k])).length;
+    const run = state.healthRun;
+    const box = el("label", { class: "check-label" });
+    const cb = el("input", { type: "checkbox" });
+    cb.checked = state.problemsOnly;
+    cb.addEventListener("change", () => { state.problemsOnly = cb.checked; render(); });
+    box.append(cb, " Problems only (" + problems + ")");
+    const startCb = el("input", { type: "checkbox" });
+    startCb.checked = state.doctorOnStart !== false;
+    startCb.addEventListener("change", async () => {
+      if (state.demo) return toast("Sample demo: settings are not changed.");
+      try { await api("/api/settings", { method: "PUT", body: { doctor_on_start: startCb.checked } }); state.doctorOnStart = startCb.checked; toast(startCb.checked ? "Doctor runs when Wayfinder starts." : "Doctor no longer runs when Wayfinder starts."); }
+      catch (e) { toast(e.message, true); }
+    });
+    return el("div", { class: "doctor-bar" },
+      box,
+      el("span", { class: "note-muted" }, run.running ? "Doctor is checking " + run.done + " of " + run.total + " accounts\u2026"
+        : run.finished ? "Doctor last ran " + minutesAgo(Date.parse(run.finished)) + " ago" : state.demo ? "" : "Doctor has not run yet"),
+      el("span", { class: "spacer" }),
+      el("label", { class: "check-label", title: "Read-only checks of every resource when the UI starts" }, startCb, " Run doctor when Wayfinder starts"),
+      el("button", { class: "btn small", disabled: !!run.running, onclick: async () => {
+        if (state.demo) return toast("Sample: in real use this checks every resource of " + state.manageKey + " in the background.");
+        try { toast((await api("/api/health/run", { method: "POST", body: { client: state.manageKey } })).message); } catch (e) { toast(e.message, true); }
+        healthSeen = "";
+        setTimeout(pollHealth, 500);
+      } }, run.running ? "Doctor running\u2026" : "Re-run doctor"));
+  }
+
   // ---- SSM status flags ----
   // A small flag on each server, and on each database or cluster reached
   // through an SSM forward, saying whether its instance (or the via/bastion
@@ -4352,7 +4496,7 @@ function uiBrowserApp() {
       const k = key(row);
       const fav = state.favorites.has(k);
       rtb.append(el("tr", null,
-        el("td", null, el("span", { class: "dot " + (state.health[k] || ""), title: state.health[k] ? "Last doctor result: " + state.health[k] : "Not checked yet" })),
+        el("td", null, el("span", { class: "dot " + (state.health[k] || ""), title: healthText(k) })),
         el("td", { class: "strong nowrap" }, r.name, ssmFlag(row), r.group ? el("small", null, r.group) : null),
         el("td", { class: "nowrap" }, TYPE_SHORT[r.type] || r.type),
         el("td", { class: "nowrap" }, r.account, " ", el("span", { class: "badge" + (a && isProd(a) ? " prod" : "") }, (a && a.env) || "-")),
@@ -4470,7 +4614,9 @@ function uiBrowserApp() {
     if (state.draftError) groups.append(el("div", { class: "error" }, state.draftError));
     const box = el("div");
     groups.append(box);
-    renderEditor({ only: kind, account: kind === "resources" ? state.manageAccount : "", into: box });
+    if (kind === "resources") box.append(doctorBar(d));
+    renderEditor({ only: kind, account: kind === "resources" ? state.manageAccount : "", into: box, problemsOnly: kind === "resources" && state.problemsOnly });
+    if (kind === "resources" && state.problemsOnly && !box.querySelector(".item")) box.append(el("p", { class: "empty" }, "No problems found in the last doctor run" + (state.manageAccount ? " for " + state.manageAccount : "") + "."));
     // Edits mark the page as changed without re-rendering every keystroke.
     box.addEventListener("input", refreshDirty);
     box.addEventListener("change", refreshDirty);
@@ -4611,6 +4757,7 @@ function uiBrowserApp() {
     const byType = {};
     d.resources.forEach((r, i) => {
       if (opts.account && r.account !== opts.account) return;
+      if (opts.problemsOnly && !["warn", "fail"].includes(state.health[r.account + "/" + r.name])) return;
       if (!r.account && named.length === 1) r.account = named[0].name;
       fitType(r);
       const types = TYPES_BY_CLOUD[cloudOf(draftAccount(r.account))];
@@ -4678,7 +4825,14 @@ function uiBrowserApp() {
           field("Location (region or zone)", r.location, (v) => { r.location = v; }, { placeholder: "europe-west2", width: "160px" }));
       }
       const g = groupKeyOf(r);
-      (byType[g] = byType[g] || []).push(el("div", { class: "item" }, common, specific));
+      const hk = r.account + "/" + r.name;
+      const hs = state.health[hk] || "";
+      const statusLine = opts.only === "resources" && r.name && r.account ? el("div", { class: "item-status " + (hs || "none") },
+        el("span", { class: "dot " + hs }),
+        el("span", { class: "item-status-text" }, healthText(hk)),
+        (state.healthInfo[hk] || {}).hint && hs !== "pass" ? el("span", { class: "item-status-hint", title: state.healthInfo[hk].hint }, state.healthInfo[hk].hint) : null,
+        el("button", { class: "btn small", title: "Run doctor for this resource and show every check", onclick: () => runDoctor(r.account, r.name) }, "Diagnose")) : null;
+      (byType[g] = byType[g] || []).push(el("div", { class: "item" + (hs === "fail" ? " item-fail" : hs === "warn" ? " item-warn" : "") }, statusLine, common, specific));
     });
     for (const g of groupKeys(Object.keys(byType))) {
       resources.append(el("h4", { class: "type-head" }, groupTitle(g) + " ", el("span", { class: "count" }, "(" + byType[g].length + ")")), ...byType[g]);
@@ -5334,6 +5488,9 @@ function uiBrowserApp() {
     try {
       const [data, favs, settings] = await Promise.all([api("/api/clients"), api("/api/favorites"), api("/api/settings").catch(() => null)]);
       if (settings && settings.settings.environments) state.envs = settings.settings.environments;
+      if (settings) state.doctorOnStart = settings.settings.doctor_on_start !== false;
+      healthSeen = "";
+      pollHealth();
       $("version").textContent = data.version || "";
       showError("");
       if (state.health === state.lastDemoHealth) state.health = {};
@@ -5381,7 +5538,7 @@ function uiBrowserApp() {
   });
   $("signin").addEventListener("click", signIn);
   $("demo-toggle").addEventListener("click", () => setDemo(!state.demo));
-  setInterval(() => { if (!document.hidden) refreshSessions(); }, 5000);
+  setInterval(() => { if (!document.hidden) { refreshSessions(); pollHealth(); } }, 5000);
   // Keeps in touch with the server: shows a banner while it is stopped and
   // reloads the page when it is started again (it then answers with a new
   // instance id). Checks even in a background tab, so a restarted server
@@ -5611,6 +5768,7 @@ async function main(argv, io) {
       try {
         const session = loadUiSessionKey(home(), fresh);
         server = await startUI({ port, token, session, instance: crypto.randomBytes(8).toString("hex"), onTab: () => { tabSeen = true; },
+          doctorOnStart: loadSettings(home()).doctor_on_start !== false,
           home: home(), deps: deps(), version: VERSION });
       } catch (e) {
         io.err(e.message + "\n");
@@ -5763,7 +5921,7 @@ async function main(argv, io) {
 module.exports = {
   VERSION, parseYaml, YamlError, parseClient, validateClient, ValidationError, loadClientFile, loadClientDir,
   findAccount, findResource, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, isPrivateIP,
-  startSession, listSessions, endSession, readAudit, loadUiSessionKey, reachability, ssmTargets,
+  startSession, listSessions, endSession, readAudit, loadUiSessionKey, reachability, ssmTargets, summarizeDoctor, makeHealthRunner,
   doctor, formatReport, createUIHandler, startUI, saveFavorites, loadFavorites, main, UI_SCRIPT, UI_HTML,
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
   kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, windowTitle, cleanTitle, KUBE_BASHRC, wslBrowser, WSL_BROWSER_SH, windowFor, wslProfileName, stripJsonComments, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,

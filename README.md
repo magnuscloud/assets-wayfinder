@@ -67,6 +67,7 @@ Wayfinder works out the right account, role and path, then checks each step.
 | Overview and active sessions | **Overview** page (counts, sign-in by client, active sessions, recent audit log) and **Active sessions** on Favorites, with Disconnect | 0.21 |
 | Resource groups | Resource lists (Servers, Databases, Kubernetes, All, client page, Settings > Resources) are grouped by each resource's **Group**, with Ungrouped last; **Group by: Type** switches to type headings | 0.22 |
 | SSM status flags | Each server (and SSM forward database or cluster, via its bastion) shows whether its instance is running with the SSM agent online; **Check SSM** refreshes | 0.24 |
+| Doctor on start | The UI runs doctor for every resource in the background when it starts; status on every list and on Settings > Resources with Problems only, Diagnose, Re-run doctor | 0.25 |
 
 Windows is the main target today; macOS and Linux work for the CLI and UI
 and will get more polish later.
@@ -279,6 +280,18 @@ a count. **Group by: Type** at the top right switches to EC2 instances, RDS
 databases, EKS clusters and so on; the choice is kept in your browser.
 
 ![Resources grouped by Group](docs/ui-groups.png)
+
+When the UI starts it runs doctor for every resource in the background
+(two accounts at a time; doctor only reads). Each resource's dot then shows
+OK, warning or failing, and hovering shows the reason. Accounts that are
+not signed in are shown as not signed in, not as failing. On **Settings >
+Resources** each resource shows its status, the failing check and its fix
+hint, with **Diagnose** for every check; tick **Problems only** to see just
+the ones to fix or remove, and use **Re-run doctor** after a fix. Untick
+**Run doctor when Wayfinder starts** there (or set `doctor_on_start` to
+false in `<home>/settings.json`) to turn the startup run off.
+
+![Doctor status on Settings > Resources](docs/ui-doctor-resources.png)
 
 Each EC2 server shows a small **SSM** flag, and each database or cluster
 that connects through an SSM forward shows a **via** flag for its via
