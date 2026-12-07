@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.18.0";
+const VERSION = "0.19.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -3053,6 +3053,8 @@ const UI_HTML = `<!DOCTYPE html>
     <button class="nav" data-view="all">All <span class="count" data-count="all"></span></button>
     <div class="nav-head">Settings</div>
     <button class="nav" data-view="clients">Clients <span class="count" data-count="clients"></span></button>
+    <button class="nav" data-view="accounts">Cloud accounts <span class="count" data-count="accounts"></span></button>
+    <button class="nav" data-view="resources">Resources <span class="count" data-count="resources"></span></button>
     <button class="nav" data-view="environments">Environments</button>
     <button class="nav" data-view="terminal">Terminal</button>
     <div class="nav-head">Demo</div>
@@ -3194,6 +3196,10 @@ body.demo .topbar { border-bottom: 3px solid #8b6cf0; }
 .check-label { display: flex; align-items: center; gap: 6px; height: 32px; font-size: 13px; }
 .note-muted { color: var(--muted); font-size: 12px; margin-bottom: 8px; }
 .env-actions { margin-top: 14px; }
+.manage-bar { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; max-width: 1100px; align-items: flex-end; }
+.manage-bar .spacer { flex: 1; }
+.manage-bar .chip { margin-bottom: 6px; }
+.page-help { color: var(--muted); margin: 0 0 12px; max-width: 1100px; }
 .crumb-sep { color: var(--muted); margin: 0 8px; font-weight: 400; }
 .table td.nowrap { white-space: nowrap; }
 .detail-bar { align-items: center; max-width: 1100px; }
@@ -3243,7 +3249,7 @@ function uiBrowserApp() {
     eks: "EKS clusters", aks: "AKS clusters", gke: "GKE clusters" };
   const KINDS = { servers: ["ec2", "azure-vm", "gcp-vm"], databases: ["rds", "azure-db", "gcp-db"], kubernetes: ["eks", "aks", "gke"] };
   const VIEW_TITLE = { favorites: "Favorites", servers: "Servers", databases: "Databases", kubernetes: "Kubernetes clusters", all: "All resources",
-    clients: "Clients", client: "Client", environments: "Environments", edit: "Client profile", overview: "Overview", terminal: "Terminal" };
+    clients: "Clients", client: "Client", accounts: "Cloud accounts", resources: "Resources", environments: "Environments", edit: "Client profile", overview: "Overview", terminal: "Terminal" };
   // Environments come from Settings; this is the list until they load.
   state.envs = [{ name: "dev" }, { name: "test" }, { name: "uat" }, { name: "staging" }, { name: "prod", prod: true }];
   // An account's environment choices: the list, plus its current value if
@@ -3325,6 +3331,8 @@ function uiBrowserApp() {
     const counts = { favorites: inAccount.filter((r) => state.favorites.has(key(r))).length, all: inAccount.length };
     for (const k of Object.keys(KINDS)) counts[k] = inAccount.filter((r) => KINDS[k].includes(r.res.type)).length;
     counts.clients = state.clients.length;
+    counts.accounts = state.accounts.length;
+    counts.resources = state.resources.length;
     for (const c of document.querySelectorAll("[data-count]")) c.textContent = counts[c.dataset.count] || "";
   }
 
@@ -3343,11 +3351,16 @@ function uiBrowserApp() {
     }
     const navView = state.view === "edit" || state.view === "client" ? "clients" : state.view;
     for (const b of document.querySelectorAll(".nav")) b.classList.toggle("active", b.dataset.view === navView);
-    $("search").disabled = ["clients", "client", "edit", "terminal", "environments"].includes(state.view);
+    $("search").disabled = ["clients", "client", "edit", "terminal", "environments", "accounts", "resources"].includes(state.view);
     if (state.view === "terminal" || state.view === "environments") {
       $("empty").hidden = true;
       $("prod-banner").hidden = true;
       return state.view === "terminal" ? renderTerminal() : renderEnvironments();
+    }
+    if (state.view === "accounts" || state.view === "resources") {
+      $("empty").hidden = true;
+      $("prod-banner").hidden = true;
+      return renderManage(state.view);
     }
     if (state.view === "clients" || state.view === "client" || state.view === "edit") {
       $("empty").hidden = true;
@@ -4026,14 +4039,110 @@ function uiBrowserApp() {
     if (state.demo) return toast("Sample data can't be edited. Exit the sample demo to manage your own clients.");
     const c = state.clients.find((x) => x.client === name);
     state.draftOriginal = c ? c.client : null;
-    state.draft = c
+    state.manageKey = null;
+    state.draft = draftOf(c);
+    state.draftError = "";
+    state.view = "edit";
+    render();
+  }
+
+  // An editable copy of a saved client, or a new empty one.
+  function draftOf(c) {
+    return c
       ? JSON.parse(JSON.stringify({ client: c.client, auth: { method: c.auth || "sso", sso: c.sso || { start_url: "", region: "" } },
         accounts: c.accounts.map((a) => cloudOf(a) === "aws" ? { ...a, signin: signinOf({ auth: c.auth || "sso" }, a) } : a), resources: c.resources }))
       : { client: "", auth: { method: "sso", sso: { start_url: "", region: "" } },
         accounts: [{ name: "", cloud: "aws", id: "", region: "", role: "", signin: "sso", env: "dev" }], resources: [] };
+  }
+
+  // ---- Settings > Cloud accounts and Settings > Resources ----
+  // Both edit one client at a time through the same draft and the same save
+  // as the client editor, so they read and write the same client file.
+
+  function startManage(name) {
+    const c = state.clients.find((x) => x.client === name);
+    state.manageKey = c ? c.client : null;
+    state.draftOriginal = state.manageKey;
+    state.draft = c ? draftOf(c) : null;
+    state.draftBase = state.draft ? JSON.stringify(draftForSave()) : "";
     state.draftError = "";
-    state.view = "edit";
-    render();
+    if (state.manageAccount && !(state.draft && state.draft.accounts.some((a) => a.name === state.manageAccount))) state.manageAccount = "";
+  }
+  const manageDirty = () => !!(state.manageKey && state.draft && JSON.stringify(draftForSave()) !== state.draftBase);
+
+  function switchManageClient(name, onCancel) {
+    const go = () => { state.manageAccount = ""; startManage(name); pickClient(name); render(); };
+    if (name === state.manageKey) return render();
+    if (!manageDirty()) return go();
+    modal({ title: "Discard unsaved changes?", text: "You have unsaved changes to " + state.manageKey + ". Switching to " + name + " discards them.",
+      okLabel: "Discard and switch", onOk: async () => go() });
+    $("modal-cancel").onclick = () => { $("modal").hidden = true; if (onCancel) onCancel(); };
+  }
+
+  function renderManage(kind) {
+    const groups = $("groups");
+    groups.replaceChildren();
+    if (!state.clients.length) {
+      groups.append(el("p", { class: "empty" }, "No clients yet. Add a client first."),
+        el("button", { class: "btn primary", onclick: () => editClient(null) }, "Add client"));
+      return;
+    }
+    // Follow the top bar's client unless there are unsaved changes here.
+    const wanted = state.clientPick && !manageDirty() ? state.clientPick : state.manageKey || state.clientPick || state.clients[0].client;
+    if (state.manageKey !== wanted || !state.draft) startManage(wanted);
+    if (!state.draft) startManage(state.clients[0].client);
+    const d = state.draft;
+    const clientSel = field("Client", state.manageKey, (v) => switchManageClient(v, () => render()),
+      { options: state.clients.map((c) => [c.client, c.client]), width: "220px" });
+    const bar = el("div", { class: "fields manage-bar" }, clientSel);
+    if (kind === "resources") {
+      const named = d.accounts.filter((a) => a.name);
+      bar.append(field("Account", state.manageAccount, (v) => { state.manageAccount = v; render(); },
+        { options: [["", "All accounts (" + d.resources.length + " resources)"]].concat(named.map((a) =>
+          [a.name, a.name + " (" + CLOUD_LABEL[cloudOf(a)] + ", " + d.resources.filter((r) => r.account === a.name).length + ")"])), width: "300px" }));
+    }
+    const dirty = manageDirty();
+    bar.append(...[el("span", { class: "spacer" }),
+      dirty ? el("span", { class: "chip part" }, "Unsaved changes") : null,
+      el("button", { class: "btn primary", disabled: !dirty, onclick: saveManage }, "Save changes"),
+      el("button", { class: "btn", disabled: !dirty, onclick: () => { startManage(state.manageKey); render(); } }, "Undo changes"),
+      el("button", { class: "btn", onclick: () => openClient(state.manageKey) }, "Client page")].filter(Boolean));
+    groups.append(el("p", { class: "help page-help" }, kind === "accounts"
+      ? "Pick a client to see and edit only its AWS accounts, Azure subscriptions and Google Cloud projects. Changes are saved to the client's profile file."
+      : "Pick a client, then an account, to see and edit only that account's servers, databases and clusters. Changes are saved to the client's profile file."), bar);
+    if (state.draftError) groups.append(el("div", { class: "error" }, state.draftError));
+    const box = el("div");
+    groups.append(box);
+    renderEditor({ only: kind, account: kind === "resources" ? state.manageAccount : "", into: box });
+    // Edits mark the page as changed without re-rendering every keystroke.
+    box.addEventListener("input", refreshDirty);
+    box.addEventListener("change", refreshDirty);
+  }
+
+  function refreshDirty() {
+    const dirty = manageDirty();
+    const btns = document.querySelectorAll(".manage-bar .btn");
+    if (btns[0]) btns[0].disabled = !dirty;
+    if (btns[1]) btns[1].disabled = !dirty;
+    const chip = document.querySelector(".manage-bar .chip");
+    if (dirty && !chip) btns[0].before(el("span", { class: "chip part" }, "Unsaved changes"));
+    if (!dirty && chip) chip.remove();
+  }
+
+  async function saveManage() {
+    if (state.demo) return toast("Sample data can't be saved. Exit the sample demo to manage your own clients.");
+    try {
+      const out = await api("/api/client", { method: "PUT", body: { client: draftForSave(), original: state.manageKey } });
+      await load();
+      forgetSignIn(state.accounts.filter((a) => a.client === out.client).map((a) => a.account.name));
+      startManage(out.client);
+      toast("Saved " + out.client + ".");
+      render();
+    } catch (e) {
+      state.draftError = e.message;
+      render();
+      window.scrollTo(0, 0);
+    }
   }
 
   const draftAccount = (name) => state.draft && state.draft.accounts.find((x) => x.name === name);
@@ -4047,23 +4156,25 @@ function uiBrowserApp() {
     }
   }
 
-  function renderEditor() {
+  // The client editor. opts.only shows just "accounts" or "resources" (the
+  // Settings pages); opts.account limits resources to one account.
+  function renderEditor(opts = {}) {
     const d = state.draft;
-    const groups = $("groups");
-    groups.replaceChildren();
+    const groups = opts.into || $("groups");
+    if (!opts.into) groups.replaceChildren();
     if (state.draftError) groups.append(el("div", { class: "error" }, state.draftError));
     const hasAws = d.accounts.some((a) => cloudOf(a) === "aws");
 
     // Client and sign-in
     const SIGNIN_OPTIONS = [["sso", "Org SSO (IAM Identity Center)"], ["sts", "Pasted STS credentials"]];
     const usesSso = d.accounts.some((a) => cloudOf(a) === "aws" && (a.signin || d.auth.method) === "sso");
-    groups.append(el("div", { class: "form" },
-      el("h2", null, "Client and sign-in"),
+    if (opts.only !== "resources") groups.append(el("div", { class: "form" },
+      el("h2", null, opts.only ? "Sign-in" : "Client and sign-in"),
       el("p", { class: "help" }, (hasAws ? "A client has one org SSO (its AWS IAM Identity Center). Every AWS account set to Org SSO uses it, so one Sign in covers them all. " +
         "Pasted STS credentials are the temporary keys you copy from the client's SSO portal, one account at a time. " : "") +
         "Azure and Google Cloud accounts sign in with your client identity through az and gcloud; nothing to set here."),
       el("div", { class: "fields" },
-        field("Client name", d.client, (v) => { d.client = v.toLowerCase(); }, { placeholder: "acme", width: "160px", hint: "Lowercase letters, digits and dashes" }),
+        opts.only ? null : field("Client name", d.client, (v) => { d.client = v.toLowerCase(); }, { placeholder: "acme", width: "160px", hint: "Lowercase letters, digits and dashes" }),
         hasAws ? field("Default AWS sign-in", d.auth.method, (v) => {
           // Accounts that followed the old default follow the new one.
           for (const a of d.accounts) if (cloudOf(a) === "aws" && (a.signin || d.auth.method) === d.auth.method) a.signin = v;
@@ -4112,8 +4223,18 @@ function uiBrowserApp() {
           field("Environment", a.env, (v) => { a.env = v; }, { options: envOptions(a.env) }));
       }
       fields.push(
-        el("button", { class: "btn small", title: "Find this account's servers, databases and clusters in " + CLOUD_LABEL[cloud], onclick: () => discoverInto(a) }, "Discover"),
-        el("button", { class: "btn small danger", onclick: () => { d.accounts.splice(i, 1); render(); } }, "Remove"));
+        el("button", { class: "btn small", title: "Find this account's servers, databases and clusters in " + CLOUD_LABEL[cloud], onclick: () => {
+          // On the Cloud accounts page, show the finds on the Resources page.
+          if (opts.only === "accounts") { state.manageAccount = a.name; state.view = "resources"; render(); }
+          discoverInto(a);
+        } }, "Discover"),
+        el("button", { class: "btn small danger", onclick: () => {
+          const owned = d.resources.filter((r) => a.name && r.account === a.name).length;
+          const remove = () => { d.accounts.splice(i, 1); d.resources = d.resources.filter((r) => !a.name || r.account !== a.name); render(); };
+          if (!owned) return remove();
+          modal({ title: "Remove " + a.name + "?", text: "Its " + owned + " resource" + (owned === 1 ? "" : "s") + " will be removed too. Nothing changes until you save.",
+            okLabel: "Remove", onOk: async () => remove() });
+        } }, "Remove"));
       accounts.append(el("div", { class: "item" }, el("div", { class: "fields" }, ...fields)));
     });
     accounts.append(el("button", { class: "btn small", onclick: () => {
@@ -4122,7 +4243,8 @@ function uiBrowserApp() {
         : { name: "", cloud: "aws", id: "", region: last ? last.region : "", role: "", signin: d.auth.method, env: "dev" });
       render();
     } }, "Add account"));
-    groups.append(accounts);
+    if (opts.only !== "resources") groups.append(accounts);
+    if (opts.only === "accounts") return;
 
     // Resources
     const accountOptions = [["", "Choose…"]].concat(d.accounts.filter((a) => a.name).map((a) => [a.name, a.name + " (" + CLOUD_LABEL[cloudOf(a)] + ")"]));
@@ -4132,6 +4254,7 @@ function uiBrowserApp() {
         "SSM forward tunnels through an SSM-managed instance (the via instance). Azure VMs connect through the account's Azure Bastion, Google Cloud VMs through IAP."));
     const named = d.accounts.filter((a) => a.name);
     d.resources.forEach((r, i) => {
+      if (opts.account && r.account !== opts.account) return;
       if (!r.account && named.length === 1) r.account = named[0].name;
       fitType(r);
       const types = TYPES_BY_CLOUD[cloudOf(draftAccount(r.account))];
@@ -4193,10 +4316,12 @@ function uiBrowserApp() {
     });
     resources.append(el("button", { class: "btn small", onclick: () => {
       const acct = named.length === 1 ? named[0] : null;
-      d.resources.push({ type: TYPES_BY_CLOUD[cloudOf(acct)][0], name: "", account: acct ? acct.name : "" });
+      const pick = opts.account ? draftAccount(opts.account) : acct;
+      d.resources.push({ type: TYPES_BY_CLOUD[cloudOf(pick)][0], name: "", account: pick ? pick.name : "" });
       render();
     } }, "Add resource"));
     groups.append(resources);
+    if (opts.only) return;
 
     groups.append(el("div", { class: "form-actions" },
       el("button", { class: "btn primary", onclick: saveDraft }, "Save client"),
@@ -4637,6 +4762,8 @@ function uiBrowserApp() {
 
   function setDemo(on) {
     for (const n of Object.keys(signinState)) delete signinState[n];
+    state.manageKey = null;
+    state.manageAccount = "";
     state.clientPick = "";
     if (on) {
       state.demo = demoData();
@@ -4744,6 +4871,10 @@ function uiBrowserApp() {
     refreshSignIn();
   });
   $("client").addEventListener("change", (e) => {
+    // On the Cloud accounts and Resources pages, the page follows the client.
+    if ((state.view === "accounts" || state.view === "resources") && e.target.value) {
+      return switchManageClient(e.target.value, () => { e.target.value = state.clientPick; });
+    }
     pickClient(e.target.value);
     // On a client's page, picking another client opens that one.
     if (state.view === "client" && state.clientPick) state.detail = state.clientPick;

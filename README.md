@@ -63,6 +63,7 @@ Wayfinder works out the right account, role and path, then checks each step.
 | One SSO per client | A client's one org SSO serves every account set to SSO, with one Sign in; each AWS account picks SSO or pasted STS | 0.11 |
 | Client pages | Client picker in the top bar; **Sign in** next to every client with its sign-in status; click a client's name for a page with its sign-in method, accounts and resources | 0.12 |
 | Environments | Edit the environment list (Settings > Environments) and mark which ones are production | 0.13 |
+| Accounts and resources pages | Settings > **Cloud accounts** (pick a client) and **Resources** (pick a client and account) edit just those parts of a client | 0.19 |
 
 Windows is the main target today; macOS and Linux work for the CLI and UI
 and will get more polish later.
@@ -422,6 +423,27 @@ returns to it.
 ![Client page](docs/ui-client-detail.png)
 
 ![Client picker in the top bar](docs/ui-client-picker.png)
+
+### Cloud accounts and Resources pages
+
+Under **Settings** there are two more pages that edit one part of a client
+at a time, saved to the same client file as the client editor:
+
+- **Cloud accounts**: pick a client to see only its accounts. Add, edit or
+  remove accounts (and the client's SSO settings when accounts use SSO).
+  Removing an account that has resources asks first and removes them too.
+  **Discover** jumps to the Resources page with what it found.
+- **Resources**: pick a client, then an account (or all of the client's
+  accounts), to see only those resources. Add, edit or remove them; a new
+  resource starts in the picked account.
+
+Both follow the client picked in the top bar, show **Unsaved changes**
+until you **Save changes** (or **Undo changes**), and ask before switching
+client with unsaved changes.
+
+![Cloud accounts page](docs/ui-settings-accounts.png)
+
+![Resources page](docs/ui-settings-resources.png)
 
 ### Environments
 

@@ -397,6 +397,15 @@ test("clients page has a sign in per client and a client page", () => {
   for (const section of ['"Sign-in"', '"Accounts"', '"Resources"']) assert.ok(w.UI_SCRIPT.includes('el("h2", null, ' + section + ')'), section);
 });
 
+test("settings has Cloud accounts and Resources pages that reuse the client editor", () => {
+  assert.match(w.UI_HTML, /data-view="accounts">Cloud accounts/);
+  assert.match(w.UI_HTML, /data-view="resources">Resources/);
+  assert.match(w.UI_SCRIPT, /renderEditor\(\{ only: kind, account: kind === "resources" \? state\.manageAccount : "", into: box \}\)/);
+  // Saves go through the same API as the client editor, keyed by the client.
+  assert.match(w.UI_SCRIPT, /api\("\/api\/client", \{ method: "PUT", body: \{ client: draftForSave\(\), original: state\.manageKey \} \}\)/);
+  assert.match(w.UI_SCRIPT, /if \(opts\.account && r\.account !== opts\.account\) return;/);
+});
+
 test("top bar has a client picker before the account picker", () => {
   assert.match(w.UI_HTML, /<select id="client"><\/select><\/label>\s*<label class="account">/);
   assert.match(w.UI_SCRIPT, /"All clients"/);
