@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.15.1";
+const VERSION = "0.16.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -743,6 +743,13 @@ const systemRunner = {
   },
 };
 
+// The title of a connection's window or tab: what it is connected to, so
+// several open windows can be told apart.
+function windowTitle(action, res, account, prod) {
+  const what = { kube: "K8s", ssh: res.os === "windows" ? "RDP" : "Shell", db: "DB" }[action] || action;
+  return cleanTitle(`${prod ? "PROD " : ""}${what} ${res.cluster && res.cluster !== res.name ? res.cluster : res.name} - ${account.name}${account.env ? ` (${account.env})` : ""}`);
+}
+
 // Inside WSL there is usually no Linux browser, so the sign-ins of the AWS
 // CLI, az and gcloud (which honour BROWSER) could not open one. This script
 // opens the URL in the Windows default browser. The URL goes through an
@@ -807,7 +814,9 @@ systemRunner.background = function background(envOverrides, name, args) {
 // Opens the chosen shell (see planShell) attached to this terminal, with
 // extra environment. label is a context name shown in the prompt.
 systemRunner.shell = function shell(envOverrides, label, choice = "auto", wslDistro = "") {
-  const plan = planShell(process.platform, choice, label, findProgram, undefined, { wslDistro });
+  const plan = planShell(process.platform, choice, label, findProgram, undefined,
+    { wslDistro, prod: (envOverrides || {}).WAYFINDER_PROD === "1", title: (envOverrides || {}).WAYFINDER_TITLE });
+  for (const d of plan.dirs || []) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
   for (const [f, text] of Object.entries(plan.files || {})) fs.writeFileSync(f, text, { mode: 0o600 });
   const extra = { ...plan.env, ...envOverrides };
   // WSL only receives the variables WSLENV names.
@@ -1562,7 +1571,9 @@ async function kubeCommand(deps, io, opts, client, account, res) {
   let code;
   try {
     const settings = loadSettings(deps.home);
-    code = await deps.runner.shell({ KUBECONFIG: file, WAYFINDER_CONTEXT: context }, context, opts.shell || settings.shell, settings.wsl_distro);
+    const prod = isProd(account, prodEnvs(deps.home));
+    code = await deps.runner.shell({ KUBECONFIG: file, WAYFINDER_CONTEXT: context, WAYFINDER_PROD: prod ? "1" : "", WAYFINDER_TITLE: windowTitle("kube", res, account, prod) },
+      context, opts.shell || settings.shell, settings.wsl_distro);
   } finally {
     if (tunnel) tunnel.stop();
   }
@@ -1801,7 +1812,8 @@ async function kubeCloud(deps, io, opts, client, account, res) {
   const context = `${account.name}-${res.name}`;
   io.out(`\nConnected to ${res.cluster} in ${account.name}${isProd(account, prodEnvs(deps.home)) ? " [PRODUCTION]" : ""}.\n` +
     `A new shell is starting with KUBECONFIG set for this cluster. Try: kubectl get nodes\nType exit to leave.\n\n`);
-  const shellEnv = { KUBECONFIG: file, WAYFINDER_CONTEXT: context };
+  const prod = isProd(account, prodEnvs(deps.home));
+  const shellEnv = { KUBECONFIG: file, WAYFINDER_CONTEXT: context, WAYFINDER_PROD: prod ? "1" : "", WAYFINDER_TITLE: windowTitle("kube", res, account, prod) };
   for (const k of ["AZURE_CONFIG_DIR", "AZURE_EXTENSION_DIR", "CLOUDSDK_CONFIG", "CLOUDSDK_CORE_PROJECT"]) if (env[k]) shellEnv[k] = env[k];
   if (res.type === "gke") shellEnv.USE_GKE_GCLOUD_AUTH_PLUGIN = "True";
   const settings = loadSettings(deps.home);
@@ -2227,6 +2239,25 @@ function findGitBash(find, getenv = (k) => process.env[k]) {
 // the tools Wayfinder signed in, and on Windows they reach Wayfinder's
 // tunnels on 127.0.0.1, which Linux tools in WSL 2 usually cannot.
 // `command kubectl` still runs a Linux kubectl if one is installed.
+// Bash prompt for a Wayfinder Kubernetes shell (WSL, Linux, macOS bash):
+// keeps the engineer's own prompt and puts the cluster in front of it,
+// white on red for production, cyan otherwise, and sets the window title
+// on every prompt (after the engineer's own title, so it stays).
+const BASH_PROMPT = String.raw`wf_ctx="${"$"}{WAYFINDER_CONTEXT//[^A-Za-z0-9._-]/}"
+wf_title="${"$"}{WAYFINDER_TITLE//[^A-Za-z0-9 ._():-]/}"
+[ -n "$wf_title" ] || wf_title="wayfinder: $wf_ctx"
+if [ "$WAYFINDER_PROD" = 1 ]; then wf_c='\[\e[1;37;41m\]'; else wf_c='\[\e[1;36m\]'; fi
+[ -n "$PS1" ] || PS1='\w\$ '
+PS1="$wf_c[$wf_ctx${"$"}{WAYFINDER_PROD:+ PROD}]\[\e[0m\] $PS1\[\e]0;$wf_title\a\]"
+printf '\033]0;%s\007' "$wf_title"
+unset wf_ctx wf_title wf_c`;
+
+// The Linux/macOS bash startup file: the engineer's ~/.bashrc, then the prompt.
+const KUBE_BASHRC = `# Written by Wayfinder for its Kubernetes shell. Rewritten on every use.
+[ -f ~/.bashrc ] && . ~/.bashrc
+${BASH_PROMPT}
+`;
+
 const WSL_BASHRC = String.raw`# Written by Wayfinder for its WSL shell. Rewritten on every use.
 [ -f ~/.bashrc ] && . ~/.bashrc
 wf_has() { command -v "$1" >/dev/null 2>&1; }
@@ -2240,10 +2271,7 @@ if wf_has cmd.exe; then
   gcloud() { ( cd "$WAYFINDER_WINDIR" 2>/dev/null; cmd.exe /d /c gcloud "$@" ); }
 fi
 unset -f wf_has
-wf_ctx="${"$"}{WAYFINDER_CONTEXT//[^A-Za-z0-9._-]/}"
-PS1="[$wf_ctx] \w\$ "
-printf '\033]0;wayfinder: %s\007' "$wf_ctx"
-unset wf_ctx
+${"$"}{BASH_PROMPT}
 echo "Wayfinder: kubectl, helm, k9s, kubelogin, aws, az and gcloud here run the Windows tools, so kubectl uses this connection's sign-in and tunnel."
 `;
 
@@ -2265,10 +2293,17 @@ function wslenvFor(names, existing = "") {
 // picks the WSL distribution ("" for the default one).
 function planShell(platform, choice, label, find, getenv = (k) => process.env[k], options = {}) {
   const safe = String(label).replace(/[^A-Za-z0-9._-]/g, "");
+  const title = cleanTitle(options.title) || `wayfinder: ${safe}`;
+  const prod = !!options.prod;
+  const tag = `[${safe}${prod ? " PROD" : ""}]`;
+  // PowerShell: the cluster in front of the prompt, white on red for
+  // production; the title is set again on every prompt so tools cannot
+  // leave their own.
   const ps = (file) => ({ file, args: ["-NoLogo", "-NoExit", "-Command",
-    `$host.UI.RawUI.WindowTitle = 'wayfinder: ${safe}'; function global:prompt { '[${safe}] ' + (Get-Location) + '> ' }`], env: {} });
+    `$host.UI.RawUI.WindowTitle = '${title}'; function global:prompt { $host.UI.RawUI.WindowTitle = '${title}'; ` +
+    `Write-Host '${tag}' -NoNewline -ForegroundColor ${prod ? "White -BackgroundColor DarkRed" : "Cyan"}; ' ' + (Get-Location) + '> ' }`], env: {} });
   if (platformKey(platform) === "win32") {
-    const cmd = () => ({ file: getenv("ComSpec") || "cmd.exe", args: ["/k", `title wayfinder: ${safe}& prompt [${safe}] $P$G`], env: {} });
+    const cmd = () => ({ file: getenv("ComSpec") || "cmd.exe", args: ["/k", `title ${title}& prompt $E[${prod ? "1;37;41" : "1;36"}m${tag}$E[0m $P$G`], env: {} });
     switch (choice) {
       case "pwsh": { const f = find("pwsh"); if (!f) throw new Error("PowerShell 7 (pwsh) is not installed"); return ps(f); }
       case "powershell": { const f = find("powershell"); if (!f) throw new Error("Windows PowerShell was not found"); return ps(f); }
@@ -2294,12 +2329,33 @@ function planShell(platform, choice, label, find, getenv = (k) => process.env[k]
       default: { const f = find("pwsh") || find("powershell"); return f ? ps(f) : cmd(); }
     }
   }
+  // bash gets Wayfinder's startup file (see KUBE_BASHRC); other shells only
+  // get the window title.
+  const rcDir = path.posix.join(getenv("TMPDIR") || "/tmp", `wayfinder-${typeof process.getuid === "function" ? process.getuid() : "u"}`);
+  const bash = (file) => {
+    const rc = path.posix.join(rcDir, "kube.bashrc");
+    return { file, args: ["--rcfile", rc, "-i"], env: {}, files: { [rc]: KUBE_BASHRC }, dirs: [rcDir] };
+  };
   if (choice === "bash" || choice === "zsh") {
     const f = find(choice);
     if (!f) throw new Error(`${choice} is not installed`);
-    return { file: f, args: ["-i"], env: {} };
+    return choice === "bash" ? bash(f) : { file: f, args: ["-i"], env: {} };
   }
-  return { file: getenv("SHELL") || "/bin/sh", args: [], env: {} };
+  const sh = getenv("SHELL") || "/bin/sh";
+  return /(^|\/)bash$/.test(sh) ? bash(sh) : { file: sh, args: [], env: {} };
+}
+
+// Window titles: letters, digits, spaces and . _ - ( ) [ ] : only, so they
+// are safe on every command line that carries them.
+function cleanTitle(t) {
+  return String(t || "").replace(/[^A-Za-z0-9 ._()[\]:-]/g, "").replace(/\s+/g, " ").trim().slice(0, 80);
+}
+
+// Windows Terminal tab look: a fixed title (programs in the tab cannot
+// change it) and a red tab for production.
+function wtLook(options) {
+  const title = cleanTitle(options.title) || "Wayfinder";
+  return ["--title", title, "--suppressApplicationTitle", ...(options.prod ? ["--tabColor", "#C42B1C"] : [])];
 }
 
 // Works out how to open a new terminal window running Wayfinder with args.
@@ -2316,10 +2372,10 @@ function planTerminal(platform, choice, node, script, args, home, find, options 
       // process's environment, so the Wayfinder folder goes on the command line.
       if (/[;"]/.test(home)) throw new Error("the Wayfinder folder path has characters Windows Terminal cannot pass on");
       const profile = options.profile && !/[;"]/.test(options.profile) ? ["--profile", options.profile] : [];
-      return { file: wt, args: ["-w", "new", "new-tab", ...profile, "--title", "Wayfinder", node, script, "--home", home, ...args], verbatim: false };
+      return { file: wt, args: ["-w", "new", "new-tab", ...profile, ...wtLook(options), node, script, "--home", home, ...args], verbatim: false };
     }
     const q = (s) => `"${s}"`;
-    return { file: "cmd.exe", args: ["/d", "/s", "/c", `"start "Wayfinder" ${q(node)} ${q(script)} ${args.map(q).join(" ")}"`], verbatim: true, comspec: true };
+    return { file: "cmd.exe", args: ["/d", "/s", "/c", `"start "${cleanTitle(options.title) || "Wayfinder"}" ${q(node)} ${q(script)} ${args.map(q).join(" ")}"`], verbatim: true, comspec: true };
   }
   const sh = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
   if (choice === "wsl-wt") {
@@ -2333,7 +2389,7 @@ function planTerminal(platform, choice, node, script, args, home, find, options 
     const body = ["#!/bin/sh", 'rm -f "$0"', `export PATH=${sh(options.path || "/usr/local/bin:/usr/bin:/bin")} WAYFINDER_HOME=${sh(home)}${keep}`,
       `cd ${sh(options.cwd || home)} 2>/dev/null`, `exec ${sh(node)} ${sh(script)} --home ${sh(home)} ${args.map(sh).join(" ")}`, ""].join("\n");
     const profile = options.profile && !/[;"]/.test(options.profile) ? ["--profile", options.profile] : [];
-    return { file: options.wt, args: ["-w", "new", "new-tab", ...profile, "--title", "Wayfinder", "wsl.exe", "--distribution", options.distro, "--exec", "/bin/sh", launcher],
+    return { file: options.wt, args: ["-w", "new", "new-tab", ...profile, ...wtLook(options), "wsl.exe", "--distribution", options.distro, "--exec", "/bin/sh", launcher],
       verbatim: false, files: { [launcher]: body } };
   }
   const line = `WAYFINDER_HOME=${sh(home)} ${sh(node)} ${sh(script)} ${args.join(" ")}`;
@@ -2346,7 +2402,8 @@ function planTerminal(platform, choice, node, script, args, home, find, options 
     return { file: "osascript", args: ["-e", `tell application "Terminal" to do script ${JSON.stringify(line)}`, "-e", 'tell application "Terminal" to activate'], verbatim: false };
   }
   if (choice === "windows-terminal") choice = "auto"; // outside WSL: no Windows Terminal
-  const named = { "gnome-terminal": ["--", node, script, ...args], konsole: ["-e", node, script, ...args], xterm: ["-e", node, script, ...args] };
+  const t = cleanTitle(options.title) || "Wayfinder";
+  const named = { "gnome-terminal": ["--title", t, "--", node, script, ...args], konsole: ["-p", `tabtitle=${t}`, "-e", node, script, ...args], xterm: ["-T", t, "-e", node, script, ...args] };
   if (named[choice]) {
     const f = find(choice);
     if (!f) throw new Error(`${choice} is not installed; pick another terminal in Settings`);
@@ -2814,10 +2871,10 @@ function createUIHandler(opts) {
           const deps = opts.deps;
           const launchFn = deps.launchTerminal || launchTerminal;
           let windowNote = "";
-          const launch = (args, env) => {
+          const launch = (args, env, look = {}) => {
             const win = (deps.windowFor || windowFor)(loadSettings(opts.home), args[0]);
             windowNote = win.note || "";
-            return launchFn(args, env, win.choice, win.options);
+            return launchFn(args, env, win.choice, { ...win.options, ...look });
           };
           const termEnv = { ...process.env, WAYFINDER_HOME: opts.home };
 
@@ -2862,7 +2919,9 @@ function createUIHandler(opts) {
           const reason = cleanReason(body.reason);
           if (isProd(account, prodEnvs(opts.home)) && !reason) return json(res, 400, { error: "a reason is required for production", needsReason: true });
           auditLog(opts.home, { client: client.client, account: account.name, resource: target.name, action, reason: reason || undefined, via: "ui" });
-          try { launch([action, account.name, target.name, "--audited", "--pause"], termEnv); } catch (e) { return json(res, 500, { error: e.message }); }
+          const prod = isProd(account, prodEnvs(opts.home));
+          const look = { prod, title: windowTitle(action, target, account, prod) };
+          try { launch([action, account.name, target.name, "--audited", "--pause"], termEnv, look); } catch (e) { return json(res, 500, { error: e.message }); }
           const shown = windowNote && action !== "kube" ? ` (${windowNote.replace(/\.$/, "")})` : "";
           return json(res, 200, { ok: true, action, window: windowNote,
             message: shown ? (action === "ssh" ? `Opened a terminal window for ${target.name}${shown}.` : `Opened a terminal window for ${target.name}${shown}. It shows the host, port and password${target.type === "rds" ? ", and keeps any tunnel open" : ""}.`) : action === "ssh" ? (target.os === "windows" ? `Opened a terminal window that starts Remote Desktop to ${target.name}.` : `Opened a terminal window with a shell on ${target.name}.`)
@@ -4992,7 +5051,7 @@ module.exports = {
   findAccount, findResource, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, isPrivateIP,
   doctor, formatReport, createUIHandler, startUI, saveFavorites, loadFavorites, main, UI_SCRIPT, UI_HTML,
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
-  kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, wslBrowser, WSL_BROWSER_SH, windowFor, wslProfileName, stripJsonComments, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
+  kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, windowTitle, cleanTitle, KUBE_BASHRC, wslBrowser, WSL_BROWSER_SH, windowFor, wslProfileName, stripJsonComments, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
   parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,
 };
 

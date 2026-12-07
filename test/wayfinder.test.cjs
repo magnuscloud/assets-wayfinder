@@ -1271,7 +1271,7 @@ test("planShell windows: auto prefers PowerShell 7, cmd and Git Bash work, missi
   assert.equal(w.planShell("win32", "auto", "acme-prod-eks", all, winEnv).file, "C:\\pwsh.exe");
   assert.match(w.planShell("win32", "powershell", "x", all, winEnv).args.join(" "), /function global:prompt/);
   assert.equal(w.planShell("win32", "auto", "x", finder({}), winEnv).file, "C:\\Windows\\system32\\cmd.exe");
-  assert.deepEqual(w.planShell("win32", "cmd", "acme-prod-eks", all, winEnv).args, ["/k", "title wayfinder: acme-prod-eks& prompt [acme-prod-eks] $P$G"]);
+  assert.deepEqual(w.planShell("win32", "cmd", "acme-prod-eks", all, winEnv).args, ["/k", "title wayfinder: acme-prod-eks& prompt $E[1;36m[acme-prod-eks]$E[0m $P$G"]);
   const gb = w.planShell("win32", "git-bash", "x", all, winEnv);
   assert.equal(gb.file, "D:\\Tools\\Git\\bin\\bash.exe");
   assert.equal(gb.env.CHERE_INVOKING, "1");
@@ -1335,12 +1335,12 @@ test("planTerminal: default console, Windows Terminal, iTerm2 and Linux terminal
   assert.equal(auto.args[3], '"start "Wayfinder" "C:\\node.exe" "C:\\wf\\wayfinder.cjs" "ssh" "acme-prod" "web-01" "--audited" "--pause""');
   const wt = w.planTerminal("win32", "windows-terminal", "C:\\node.exe", "C:\\wf\\wayfinder.cjs", args, "C:\\Users\\dev\\.wayfinder", finder({ wt: "C:\\wt.exe" }));
   assert.equal(wt.file, "C:\\wt.exe");
-  assert.deepEqual(wt.args, ["-w", "new", "new-tab", "--title", "Wayfinder", "C:\\node.exe", "C:\\wf\\wayfinder.cjs", "--home", "C:\\Users\\dev\\.wayfinder", ...args]);
+  assert.deepEqual(wt.args, ["-w", "new", "new-tab", "--title", "Wayfinder", "--suppressApplicationTitle", "C:\\node.exe", "C:\\wf\\wayfinder.cjs", "--home", "C:\\Users\\dev\\.wayfinder", ...args]);
   assert.throws(() => w.planTerminal("win32", "windows-terminal", "n", "s", args, "h", finder({})), /Windows Terminal \(wt.exe\) was not found/);
   const iterm = w.planTerminal("darwin", "iterm", "/usr/local/bin/node", "/Users/dev/wayfinder.cjs", args, "/Users/dev/.wayfinder", finder({}));
   assert.match(iterm.args.join(" "), /iTerm[\s\S]*write text "WAYFINDER_HOME='\/Users\/dev\/.wayfinder' '\/usr\/local\/bin\/node' '\/Users\/dev\/wayfinder.cjs' ssh acme-prod/);
   assert.match(w.planTerminal("darwin", "auto", "n", "s", args, "h", finder({})).args[1], /application "Terminal"/);
-  assert.deepEqual(w.planTerminal("linux", "gnome-terminal", "n", "s", args, "h", finder({ "gnome-terminal": "/usr/bin/gnome-terminal" })).args, ["--", "n", "s", ...args]);
+  assert.deepEqual(w.planTerminal("linux", "gnome-terminal", "n", "s", args, "h", finder({ "gnome-terminal": "/usr/bin/gnome-terminal" })).args, ["--title", "Wayfinder", "--", "n", "s", ...args]);
   assert.deepEqual(w.planTerminal("linux", "auto", "n", "s", args, "h", finder({ xterm: "/usr/bin/xterm" })), { file: "/usr/bin/xterm", args: ["-e", "n", "s", ...args], verbatim: false });
   assert.throws(() => w.planTerminal("linux", "auto", "n", "s", args, "h", finder({})), /no terminal program found/);
 });
@@ -1469,7 +1469,7 @@ test("Wayfinder inside WSL: windows open as Windows Terminal tabs running wsl.ex
   const plan = w.planTerminal("linux", "wsl-wt", "/home/ariv/.asdf/installs/nodejs/22/bin/node", "/home/ariv/wf/wayfinder.cjs", ["kube", "acme-dev", "eks-main", "--audited", "--pause"],
     "/home/ariv/.wayfinder", have, { ...win.options, path: "/home/ariv/.asdf/shims:/usr/bin:/mnt/c/Program Files/Amazon", cwd: "/home/ariv/wf", launcher: "/home/ariv/.wayfinder/state/launch-abc.sh" });
   assert.equal(plan.file, "/mnt/c/Users/ariv/AppData/Local/Microsoft/WindowsApps/wt.exe");
-  assert.deepEqual(plan.args, ["-w", "new", "new-tab", "--profile", "Ubuntu", "--title", "Wayfinder", "wsl.exe", "--distribution", "Ubuntu", "--exec", "/bin/sh", "/home/ariv/.wayfinder/state/launch-abc.sh"]);
+  assert.deepEqual(plan.args, ["-w", "new", "new-tab", "--profile", "Ubuntu", "--title", "Wayfinder", "--suppressApplicationTitle", "wsl.exe", "--distribution", "Ubuntu", "--exec", "/bin/sh", "/home/ariv/.wayfinder/state/launch-abc.sh"]);
   const body = plan.files["/home/ariv/.wayfinder/state/launch-abc.sh"];
   assert.match(body, /^#!\/bin\/sh\nrm -f "\$0"\n/);
   assert.match(body, /export PATH='\/home\/ariv\/.asdf\/shims:\/usr\/bin:\/mnt\/c\/Program Files\/Amazon' WAYFINDER_HOME='\/home\/ariv\/.wayfinder'/);
@@ -1504,4 +1504,34 @@ test("Inside WSL, sign-ins open the Windows browser and Connect tabs keep BROWSE
   const plan = w.planTerminal("linux", "wsl-wt", "/n", "/s", ["login", "acme"], "/h", have,
     { wt: "/mnt/c/wt.exe", distro: "Ubuntu", profile: "Ubuntu", launcher: "/h/state/l.sh", keepEnv: { BROWSER: "wslview", HTTPS_PROXY: "http://p:8080", "bad name": "x" } });
   assert.match(plan.files["/h/state/l.sh"], /export PATH='[^']*' WAYFINDER_HOME='\/h' BROWSER='wslview' HTTPS_PROXY='http:\/\/p:8080'\n/);
+});
+
+test("each connection's window shows what it is connected to; production is red", () => {
+  const acc = { name: "acme-prod", env: "prod" };
+  assert.equal(w.windowTitle("kube", { name: "eks-main", cluster: "helios-prod" }, acc, true), "PROD K8s helios-prod - acme-prod (prod)");
+  assert.equal(w.windowTitle("ssh", { name: "web-01", os: "windows" }, { name: "acme-dev", env: "dev" }, false), "RDP web-01 - acme-dev (dev)");
+  assert.equal(w.cleanTitle('a"b&c|d;e%f'), "abcdef");
+  const have = finder({ wt: "C:\\wt.exe" });
+  const wt = w.planTerminal("win32", "windows-terminal", "n", "s", ["kube", "a", "b"], "h", have, { title: "PROD K8s x - a (prod)", prod: true });
+  assert.deepEqual(wt.args.slice(3, 9), ["--title", "PROD K8s x - a (prod)", "--suppressApplicationTitle", "--tabColor", "#C42B1C", "n"]);
+  const con = w.planTerminal("win32", "auto", "n", "s", ["kube"], "h", have, { title: 'K8s x & "y"' });
+  assert.match(con.args[3], /^"start "K8s x y" /);
+  assert.deepEqual(w.planTerminal("linux", "xterm", "n", "s", ["kube"], "h", finder({ xterm: "/x" }), { title: "K8s x" }).args.slice(0, 2), ["-T", "K8s x"]);
+  // Shell prompts: the cluster in front, white on red for production.
+  const ps = w.planShell("win32", "pwsh", "acme-prod-eks", finder({ pwsh: "C:\\pwsh.exe" }), winEnv, { prod: true, title: "PROD K8s eks - acme-prod" });
+  assert.match(ps.args[3], /WindowTitle = 'PROD K8s eks - acme-prod'.*Write-Host '\[acme-prod-eks PROD\]' -NoNewline -ForegroundColor White -BackgroundColor DarkRed/);
+  assert.match(w.planShell("win32", "cmd", "x", finder({}), winEnv, { prod: true, title: "T" }).args[1], /^title T& prompt \$E\[1;37;41m\[x PROD\]\$E\[0m \$P\$G$/);
+  const bash = w.planShell("linux", "auto", "x", finder({}), (k) => ({ SHELL: "/bin/bash", TMPDIR: "/tmp" })[k]);
+  assert.equal(bash.file, "/bin/bash");
+  assert.equal(bash.args[0], "--rcfile");
+  assert.equal(bash.files[bash.args[1]], w.KUBE_BASHRC);
+  assert.match(w.KUBE_BASHRC, /\. ~\/\.bashrc[\s\S]*PS1="\$wf_c\[\$wf_ctx/);
+  if (process.platform !== "win32") {
+    const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "wf-ps1-"));
+    fs.writeFileSync(path.join(dir, ".bashrc"), "PS1='me$ '\n");
+    fs.writeFileSync(path.join(dir, "rc"), w.KUBE_BASHRC);
+    const out = require("node:child_process").execFileSync("bash", ["--rcfile", path.join(dir, "rc"), "-i"], { input: 'printf "%s" "$PS1"\n',
+      env: { ...process.env, HOME: dir, WAYFINDER_CONTEXT: "acme-prod-eks", WAYFINDER_PROD: "1", WAYFINDER_TITLE: "PROD K8s eks $(id)" }, stdio: ["pipe", "pipe", "ignore"] }).toString();
+    assert.match(out, /\\\[\\e\[1;37;41m\\\]\[acme-prod-eks PROD\]\\\[\\e\[0m\\\] me\$ \\\[\\e\]0;PROD K8s eks \(id\)\\a\\\]/);
+  }
 });
