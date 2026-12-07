@@ -305,6 +305,13 @@ node wayfinder.cjs kube acme-prod eks-main --shell cmd   # just this once
 
 `auto` keeps the original behaviour. Notes:
 
+- **One window, many tabs** (0.18): when Connect and Sign in use Windows
+  Terminal (on Windows, or with Wayfinder running in WSL), each one opens
+  as a new tab in a single Windows Terminal window named `wayfinder`
+  (`wt.exe -w wayfinder new-tab ...`); the first one creates it. Set
+  `wt_window` to `new` (Settings, Terminal, or
+  `node wayfinder.cjs settings wt-window new`) to get a new window each
+  time. The plain console window cannot hold tabs.
 - **Which window is which** (0.16, shorter in 0.17): every Connect window
   or tab is titled with the resource name first and its environment, such
   as `gspp-eks (pdev)`, `SSH web-01 (dev)` or `DB orders (dev)`, and

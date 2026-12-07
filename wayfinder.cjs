@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.17.0";
+const VERSION = "0.18.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -2189,7 +2189,10 @@ const DEFAULT_ENVIRONMENTS = [{ name: "dev" }, { name: "test" }, { name: "uat" }
 // kube_prompt: short = [cluster] folder$ ; full = [cluster] then your own
 // prompt; off = your own prompt unchanged (the window title still says it).
 const KUBE_PROMPTS = ["short", "full", "off"];
-const DEFAULT_SETTINGS = { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", environments: DEFAULT_ENVIRONMENTS };
+// wt_window: tabs = every Connect is a tab in one Windows Terminal window;
+// new = a new Windows Terminal window each time.
+const WT_WINDOWS = ["tabs", "new"];
+const DEFAULT_SETTINGS = { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", environments: DEFAULT_ENVIRONMENTS };
 // A WSL distribution name as `wsl.exe -l` shows it; "" is the default one.
 const WSL_DISTRO = /^$|^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -2214,6 +2217,7 @@ function loadSettings(home) {
   try { out.environments = checkEnvironments(out.environments); } catch { out.environments = DEFAULT_ENVIRONMENTS; }
   if (typeof out.wsl_distro !== "string" || !WSL_DISTRO.test(out.wsl_distro)) out.wsl_distro = "";
   if (!KUBE_PROMPTS.includes(out.kube_prompt)) out.kube_prompt = "short";
+  if (!WT_WINDOWS.includes(out.wt_window)) out.wt_window = "tabs";
   return out;
 }
 
@@ -2230,6 +2234,10 @@ function saveSettings(home, input, platform = process.platform) {
     const d = input.wsl_distro === "default" ? "" : String(input.wsl_distro).trim();
     if (!WSL_DISTRO.test(d)) throw new Error("wsl_distro must be a WSL distribution name (letters, digits, dot, dash, underscore) or empty for the default");
     next.wsl_distro = d;
+  }
+  if (input.wt_window !== undefined) {
+    if (!WT_WINDOWS.includes(input.wt_window)) throw new Error(`wt_window must be one of: ${WT_WINDOWS.join(", ")}`);
+    next.wt_window = input.wt_window;
   }
   if (input.kube_prompt !== undefined) {
     if (!KUBE_PROMPTS.includes(input.kube_prompt)) throw new Error(`kube_prompt must be one of: ${KUBE_PROMPTS.join(", ")}`);
@@ -2375,6 +2383,11 @@ function cleanTitle(t) {
   return String(t || "").replace(/[^A-Za-z0-9 ._()[\]:-]/g, "").replace(/\s+/g, " ").trim().slice(0, 80);
 }
 
+// Which Windows Terminal window gets the tab: one named "wayfinder" window
+// that collects every connection as a tab (made the first time), or a new
+// window each time.
+const wtWindow = (options) => (options.tabs ? "wayfinder" : "new");
+
 // Windows Terminal tab look: a fixed title (programs in the tab cannot
 // change it) and a red tab for production.
 function wtLook(options) {
@@ -2396,7 +2409,7 @@ function planTerminal(platform, choice, node, script, args, home, find, options 
       // process's environment, so the Wayfinder folder goes on the command line.
       if (/[;"]/.test(home)) throw new Error("the Wayfinder folder path has characters Windows Terminal cannot pass on");
       const profile = options.profile && !/[;"]/.test(options.profile) ? ["--profile", options.profile] : [];
-      return { file: wt, args: ["-w", "new", "new-tab", ...profile, ...wtLook(options), node, script, "--home", home, ...args], verbatim: false };
+      return { file: wt, args: ["-w", wtWindow(options), "new-tab", ...profile, ...wtLook(options), node, script, "--home", home, ...args], verbatim: false };
     }
     const q = (s) => `"${s}"`;
     return { file: "cmd.exe", args: ["/d", "/s", "/c", `"start "${cleanTitle(options.title) || "Wayfinder"}" ${q(node)} ${q(script)} ${args.map(q).join(" ")}"`], verbatim: true, comspec: true };
@@ -2413,7 +2426,7 @@ function planTerminal(platform, choice, node, script, args, home, find, options 
     const body = ["#!/bin/sh", 'rm -f "$0"', `export PATH=${sh(options.path || "/usr/local/bin:/usr/bin:/bin")} WAYFINDER_HOME=${sh(home)}${keep}`,
       `cd ${sh(options.cwd || home)} 2>/dev/null`, `exec ${sh(node)} ${sh(script)} --home ${sh(home)} ${args.map(sh).join(" ")}`, ""].join("\n");
     const profile = options.profile && !/[;"]/.test(options.profile) ? ["--profile", options.profile] : [];
-    return { file: options.wt, args: ["-w", "new", "new-tab", ...profile, ...wtLook(options), "wsl.exe", "--distribution", options.distro, "--exec", "/bin/sh", launcher],
+    return { file: options.wt, args: ["-w", wtWindow(options), "new-tab", ...profile, ...wtLook(options), "wsl.exe", "--distribution", options.distro, "--exec", "/bin/sh", launcher],
       verbatim: false, files: { [launcher]: body } };
   }
   const line = `WAYFINDER_HOME=${sh(home)} ${sh(node)} ${sh(script)} ${args.join(" ")}`;
@@ -2898,7 +2911,7 @@ function createUIHandler(opts) {
           const launch = (args, env, look = {}) => {
             const win = (deps.windowFor || windowFor)(loadSettings(opts.home), args[0]);
             windowNote = win.note || "";
-            return launchFn(args, env, win.choice, { ...win.options, ...look });
+            return launchFn(args, env, win.choice, { ...win.options, tabs: loadSettings(opts.home).wt_window !== "new", ...look });
           };
           const termEnv = { ...process.env, WAYFINDER_HOME: opts.home };
 
@@ -3663,7 +3676,7 @@ function uiBrowserApp() {
       return groups.replaceChildren(el("div", { class: "error" }, e.message));
     }
     if (state.view !== "terminal") return;
-    const pick = { terminal: view.settings.terminal, shell: view.settings.shell, wsl_distro: view.settings.wsl_distro || "", kube_prompt: view.settings.kube_prompt || "short" };
+    const pick = { terminal: view.settings.terminal, shell: view.settings.shell, wsl_distro: view.settings.wsl_distro || "", kube_prompt: view.settings.kube_prompt || "short", wt_window: view.settings.wt_window || "tabs" };
     const distros = (view.wslDistros || []).slice();
     if (pick.wsl_distro && !distros.includes(pick.wsl_distro)) distros.push(pick.wsl_distro);
     const distroOptions = [["", "Default distribution"]].concat(distros.map((d) => [d, d + ((view.wslDistros || []).includes(d) ? "" : " (not found)")]));
@@ -3684,6 +3697,7 @@ function uiBrowserApp() {
         field("Terminal window", pick.terminal, (v) => { pick.terminal = v; }, { options: options(view.terminal) }),
         field("Shell for Kubernetes", pick.shell, (v) => { pick.shell = v; showWsl(); }, { options: options(view.shell) }),
         view.platform === "win32" ? distroField : null,
+        field("Windows Terminal", pick.wt_window, (v) => { pick.wt_window = v; }, { options: [["tabs", "Each Connect as a new tab in one window"], ["new", "A new window for each Connect"]] }),
         field("Kubernetes prompt", pick.kube_prompt, (v) => { pick.kube_prompt = v; }, { options: [["short", "Short: [cluster] folder$"], ["full", "[cluster] then your own prompt"], ["off", "Your own prompt, unchanged"]] })),
       view.platform === "win32" ? wslHelp : null,
       wslWindowNote,
@@ -3692,7 +3706,7 @@ function uiBrowserApp() {
         el("button", { class: "btn primary", onclick: async () => {
           if (state.demo) return toast("Sample demo: settings are not changed.");
           try {
-            await api("/api/settings", { method: "PUT", body: view.platform === "win32" ? pick : { terminal: pick.terminal, shell: pick.shell, kube_prompt: pick.kube_prompt } });
+            await api("/api/settings", { method: "PUT", body: view.platform === "win32" ? pick : { terminal: pick.terminal, shell: pick.shell, kube_prompt: pick.kube_prompt, wt_window: pick.wt_window } });
             toast("Saved. Connect opens " + view.terminal.find((c) => c.value === pick.terminal).label + "; Kubernetes opens " +
               (pick.shell === "wsl" ? "WSL (" + (pick.wsl_distro || "default distribution") + ")" : view.shell.find((c) => c.value === pick.shell).label) + ".");
           } catch (e) {
@@ -4770,7 +4784,7 @@ Commands:
   doctor [--json] <account> [resource]
                                    Check every step of the connection path
   ui [--port ${DEFAULT_PORT}] [--no-browser]  Start the local web UI on 127.0.0.1
-  settings [terminal|shell|wsl-distro|kube-prompt <choice>]
+  settings [terminal|shell|wsl-distro|kube-prompt|wt-window <choice>]
                                    Show or set the terminal window Connect opens, the shell kube opens,
                                    and (Windows) the WSL distribution for the wsl shell
   validate <file>...               Check client files (for platform teams)
@@ -4957,15 +4971,16 @@ async function main(argv, io) {
         if (view.platform === "win32") {
           io.out(`wsl-distro: ${view.settings.wsl_distro || "default"}${view.wslDistros.length ? "   (installed: " + view.wslDistros.join(", ") + ")" : "   (no WSL distribution found)"}\n`);
         }
+        io.out(`wt-window: ${view.settings.wt_window}   (tabs: every Connect is a tab in one Windows Terminal window, new: a new window each time)\n`);
         io.out(`kube-prompt: ${view.settings.kube_prompt}   (short: [cluster] folder$, full: [cluster] + your prompt, off: your prompt)\n`);
         if (view.wslWindow) io.out(`${view.platform === "win32" ? "UI Connect for Kubernetes opens" : "UI Connect and Sign in open (WSL)"}: ${view.wslWindow}\n`);
         io.out("\nChange with: node wayfinder.cjs settings terminal <choice>   or   settings shell <choice>" +
           (view.platform === "win32" ? "   or   settings wsl-distro <name|default>" : "") + "\n");
         return 0;
       }
-      if (args.length !== 2 || !["terminal", "shell", "wsl-distro", "kube-prompt"].includes(args[0])) { io.err("usage: node wayfinder.cjs settings [terminal|shell|wsl-distro|kube-prompt <choice>]\n"); return 2; }
+      if (args.length !== 2 || !["terminal", "shell", "wsl-distro", "kube-prompt", "wt-window"].includes(args[0])) { io.err("usage: node wayfinder.cjs settings [terminal|shell|wsl-distro|kube-prompt|wt-window <choice>]\n"); return 2; }
       try {
-        const key = { "wsl-distro": "wsl_distro", "kube-prompt": "kube_prompt" }[args[0]] || args[0];
+        const key = { "wsl-distro": "wsl_distro", "kube-prompt": "kube_prompt", "wt-window": "wt_window" }[args[0]] || args[0];
         const saved = saveSettings(home(), { [key]: args[1] });
         io.out(`${args[0]} set to ${saved[key] || "default"}\n`);
         return 0;

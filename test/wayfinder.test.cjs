@@ -1348,8 +1348,8 @@ test("planTerminal: default console, Windows Terminal, iTerm2 and Linux terminal
 test("settings: saved per laptop, only known choices accepted", async () => {
   const home = cliHome();
   const ENVS = [{ name: "dev" }, { name: "test" }, { name: "uat" }, { name: "staging" }, { name: "prod", prod: true }];
-  assert.deepEqual(w.loadSettings(home), { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", environments: ENVS });
-  assert.deepEqual(w.saveSettings(home, { shell: "git-bash", terminal: "windows-terminal" }, "win32"), { terminal: "windows-terminal", shell: "git-bash", wsl_distro: "", kube_prompt: "short", environments: ENVS });
+  assert.deepEqual(w.loadSettings(home), { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", environments: ENVS });
+  assert.deepEqual(w.saveSettings(home, { shell: "git-bash", terminal: "windows-terminal" }, "win32"), { terminal: "windows-terminal", shell: "git-bash", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", environments: ENVS });
   assert.equal(w.saveSettings(home, { kube_prompt: "full" }).kube_prompt, "full");
   assert.throws(() => w.saveSettings(home, { kube_prompt: "fancy" }), /kube_prompt must be one of: short, full, off/);
   w.saveSettings(home, { kube_prompt: "short" });
@@ -1544,4 +1544,15 @@ test("each connection's window shows what it is connected to; production is red"
     assert.ok(ps1({ WAYFINDER_LABEL: "eks", WAYFINDER_PROMPT: "full" }).endsWith(tag + "me$ " + title));
     assert.ok(ps1({ WAYFINDER_LABEL: "eks", WAYFINDER_PROMPT: "off" }).endsWith("me$ " + title));
   }
+});
+
+test("Windows Terminal: connections open as tabs in one Wayfinder window unless set to new windows", () => {
+  const have = finder({ wt: "C:\\wt.exe" });
+  assert.deepEqual(w.planTerminal("win32", "windows-terminal", "n", "s", ["kube"], "h", have, { tabs: true }).args.slice(0, 3), ["-w", "wayfinder", "new-tab"]);
+  assert.deepEqual(w.planTerminal("win32", "windows-terminal", "n", "s", ["kube"], "h", have, {}).args.slice(0, 2), ["-w", "new"]);
+  assert.deepEqual(w.planTerminal("linux", "wsl-wt", "n", "s", ["kube"], "/h", have, { tabs: true, wt: "/mnt/c/wt.exe", distro: "Ubuntu", launcher: "/h/l.sh" }).args.slice(0, 2), ["-w", "wayfinder"]);
+  const home = cliHome();
+  assert.equal(w.loadSettings(home).wt_window, "tabs");
+  assert.equal(w.saveSettings(home, { wt_window: "new" }).wt_window, "new");
+  assert.throws(() => w.saveSettings(home, { wt_window: "x" }), /wt_window must be one of: tabs, new/);
 });
