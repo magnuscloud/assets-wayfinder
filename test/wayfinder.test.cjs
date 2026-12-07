@@ -1668,3 +1668,8 @@ test("ssm forward via that is the bastion is saved as 'use the bastion' and foll
   // The UI fills Via from the bastion when Connection switches to SSM forward.
   assert.match(w.UI_SCRIPT, /if \(v === "ssm-forward"\) prefillVia\(r, !r\.viaTyped\)/);
 });
+
+test("discover saves unsaved changes first and stops if the save fails", () => {
+  assert.match(w.UI_SCRIPT, /onclick: \(\) => saveThenDiscover\(a\.name, opts\.only === "accounts"\)/);
+  assert.match(w.UI_SCRIPT, /if \(draftChanged\(\)\) \{[\s\S]*?if \(!await saveInPlace\(\)\) return;/);
+});

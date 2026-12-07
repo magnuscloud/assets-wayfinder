@@ -450,7 +450,9 @@ at a time, saved to the same client file as the client editor:
 - **Cloud accounts**: pick a client to see only its accounts. Add, edit or
   remove accounts (and the client's SSO settings when accounts use SSO).
   Removing an account that has resources asks first and removes them too.
-  **Discover** jumps to the Resources page with what it found.
+  **Discover** saves any unsaved changes first (if they don't validate, it
+  shows why and doesn't run), then jumps to the Resources page with what it
+  found. In the client editor, Discover also saves first.
 - **Resources**: pick a client, then an account (or all of the client's
   accounts), to see only those resources, grouped by type (EC2 instances,
   RDS databases, EKS clusters, Azure VMs, ...) with a count for each. Add,

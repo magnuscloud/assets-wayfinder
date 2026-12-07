@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.21.1";
+const VERSION = "0.21.2";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -4383,11 +4383,8 @@ function uiBrowserApp() {
           field("Environment", a.env, (v) => { a.env = v; }, { options: envOptions(a.env) }));
       }
       fields.push(
-        el("button", { class: "btn small", title: "Find this account's servers, databases and clusters in " + CLOUD_LABEL[cloud], onclick: () => {
-          // On the Cloud accounts page, show the finds on the Resources page.
-          if (opts.only === "accounts") { state.manageAccount = a.name; state.view = "resources"; render(); }
-          discoverInto(a);
-        } }, "Discover"),
+        el("button", { class: "btn small", title: "Saves any changes, then finds this account's servers, databases and clusters in " + CLOUD_LABEL[cloud],
+          onclick: () => saveThenDiscover(a.name, opts.only === "accounts") }, "Discover"),
         el("button", { class: "btn small danger", onclick: () => {
           const owned = d.resources.filter((r) => a.name && r.account === a.name).length;
           const remove = () => { d.accounts.splice(i, 1); d.resources = d.resources.filter((r) => !a.name || r.account !== a.name); render(); };
@@ -4504,6 +4501,60 @@ function uiBrowserApp() {
         if (state.draftOriginal) { state.detail = state.draftOriginal; state.view = "client"; } else state.view = "clients";
         render();
       } }, "Cancel")));
+  }
+
+  // True when the draft differs from the saved client (or it is new).
+  function draftChanged() {
+    const saved = state.clients.find((c) => c.client === state.draftOriginal);
+    if (!saved) return true;
+    const now = JSON.stringify(draftForSave());
+    const keep = state.draft;
+    state.draft = draftOf(saved);
+    const base = JSON.stringify(draftForSave());
+    state.draft = keep;
+    return now !== base;
+  }
+
+  // Saves the draft and stays on the page. Shows the error and resolves
+  // false if the client does not validate.
+  async function saveInPlace() {
+    try {
+      const out = await api("/api/client", { method: "PUT", body: { client: draftForSave(), original: state.draftOriginal || undefined } });
+      await load();
+      forgetSignIn(state.accounts.filter((a) => a.client === out.client).map((a) => a.account.name));
+      if (state.view === "accounts" || state.view === "resources") {
+        startManage(out.client);
+        pickClient(out.client);
+      } else {
+        state.draftOriginal = out.client;
+        state.draft = draftOf(state.clients.find((c) => c.client === out.client));
+      }
+      state.draftError = "";
+      render();
+      return true;
+    } catch (e) {
+      state.draftError = e.message;
+      render();
+      window.scrollTo(0, 0);
+      toast("Not saved, so Discover did not run: " + e.message, true);
+      return false;
+    }
+  }
+
+  // Discover saves unsaved changes first, so a new or edited account can be
+  // searched straight away. From the Cloud accounts page the finds show on
+  // the Resources page.
+  async function saveThenDiscover(name, toResources) {
+    if (state.demo) return toast("Sample: in real use Discover lists this account's servers, databases and clusters to add.");
+    if (!name) return toast("Give the account a name first.", true);
+    if (draftChanged()) {
+      toast("Saving " + (state.draft.client || "the client") + " before Discover\u2026");
+      if (!await saveInPlace()) return;
+    }
+    if (toResources) { state.manageAccount = name; state.view = "resources"; render(); }
+    const a = draftAccount(name);
+    if (!a) return toast("No account named " + name + " after saving.", true);
+    discoverInto(a);
   }
 
   async function discoverInto(a) {
