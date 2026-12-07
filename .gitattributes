@@ -1,0 +1,3 @@
+# Keep wayfinder.cjs byte-for-byte identical on every OS, so a cloned copy
+# has the same SHA-256 as the release file.
+wayfinder.cjs -text
