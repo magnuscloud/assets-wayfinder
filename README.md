@@ -3,7 +3,7 @@
 Private, keyless access to client cloud resources.
 
 Wayfinder helps engineers on client-provided laptops reach a client's
-servers, databases and Kubernetes clusters on AWS, Azure and Google Cloud
+servers, databases and Kubernetes clusters on **AWS, Azure and Google Cloud**
 over private paths. It does not replace the clouds' own tools. It wraps them:
 the AWS CLI and Session Manager plugin, the Azure CLI with Azure Bastion, the
 Google Cloud CLI with Identity-Aware Proxy, and kubectl do the real work, and
@@ -12,37 +12,95 @@ Wayfinder works out the right account, role and path, then checks each step.
 - **One file, nothing to install.** `wayfinder.cjs` runs on Node.js 18 or
   later. No npm packages, no build step, no compiled binary for Windows to
   block. Security teams can read the whole tool in one file.
-- No SSH keys, no long-lived credentials, no inbound ports.
-- Each client gets its own isolated AWS config, Azure CLI folder and gcloud
-  folder. Your own `~/.aws`, `~/.azure` and gcloud settings are never read
-  or changed.
-- One file per client, owned by the client's platform team, says which
-  accounts and resources exist.
-- A CLI and a local web UI on `127.0.0.1:9000`.
+- **No SSH keys, no long-lived credentials, no inbound ports.** Sign-in is
+  the client's own SSO, Entra ID or Google identity, or short-lived STS
+  credentials.
+- **Isolated per client.** Each client gets its own AWS config, Azure CLI
+  folder and gcloud folder. Your own `~/.aws`, `~/.azure`, gcloud and
+  `~/.kube` settings are never read or changed.
+- **A CLI and a local web UI** on `127.0.0.1:9000`, with client profiles
+  managed in the UI, discovery, a doctor that checks every step, and a
+  sample demo for showing it to others.
+- **Guardrails**: production accounts need a reason for every connection,
+  and every connection is written to a local audit log.
 
-## Status
+## Contents
 
-| Step | What | State |
+- [Features](#features)
+- [Tech stack](#tech-stack)
+- [Quick start (Windows PowerShell)](#quick-start-windows-powershell)
+- [Connecting to AWS](#connecting-to-aws)
+- [Azure and Google Cloud](#azure-and-google-cloud)
+- [Local UI](#local-ui)
+- [Sample demo](#sample-demo)
+- [Client profiles](#client-profiles)
+- [What doctor checks](#what-doctor-checks)
+- [Releases, offline install and security](#releases-offline-install-and-security)
+- [Repository layout](#repository-layout)
+- [Development](#development)
+
+## Features
+
+| Area | What you get | Since |
 |---|---|---|
-| 1 | Client file format, `list`, `validate`, `doctor` for AWS | done |
-| 1b | `ui`: local web UI on port 9000 with favorites, groups by EC2, RDS, EKS, and doctor | done |
-| 2 | `login` (org SSO or pasted STS credentials), `ssh` (SSM shell), `db` (tunnel, IAM token or secret), prod reason, audit log, UI Connect buttons | done |
-| 3 | `kube` (isolated kubeconfig, direct or SSM-forward) and the UI's EKS Connect | done |
-| 4 | `discover`: list an account's EC2 (with SSM status), RDS, Aurora and EKS, and add them from the UI's client editor | done |
-| 5 | Azure (Bastion, AKS, private databases) and Google Cloud (IAP, GKE, Cloud SQL): login, ssh/RDP, db, kube, doctor, discover, UI | done |
-| 6 | Packaging: versioned releases with SHA-256 checksums, [offline install guide](docs/INSTALL-OFFLINE.md), [security note](docs/SECURITY.md) | done |
+| Client profiles | One YAML (or JSON) file per client: its accounts and resources. `list`, `validate` | 0.2 |
+| Doctor | Checks tools, network path, sign-in and each resource, with a fix for every failure | 0.2 |
+| Local UI | Favorites, resource groups, account switcher, search, health dots, doctor panel | 0.2 |
+| AWS sign-in | Org SSO (IAM Identity Center) or pasted STS credentials | 0.3 |
+| AWS servers | `ssh`: SSM Session Manager shell on EC2 | 0.3 |
+| AWS databases | `db`: RDS direct or SSM port forward; IAM token or Secrets Manager password to the clipboard | 0.3 |
+| Production guardrails | Reason or ticket required on `env: prod`; local `audit.log` | 0.3 |
+| Profiles in the UI | Add, edit, import and delete client profiles in **Clients** | 0.4 |
+| Sample demo | Built-in sample data for demos to management | 0.5 |
+| Kubernetes on AWS | `kube`: isolated kubeconfig for EKS, direct or through an SSM tunnel | 0.6 |
+| Discovery | `discover` and the UI's **Discover** button list an account's resources to add | 0.7 |
+| Bastion host | Optional bastion per AWS account, prefilled for SSM forward connections | 0.8 |
+| Azure | Entra ID sign-in, VMs through Azure Bastion (shell or RDP), AKS, private databases | 0.9 |
+| Google Cloud | Google sign-in, VMs through IAP (shell or RDP), GKE, Cloud SQL on private IP | 0.9 |
+| Packaging | Versioned releases with SHA-256 checksums, offline install guide, security note | 0.9 |
+
+Windows is the main target today; macOS and Linux work for the CLI and UI
+and will get more polish later.
+
+## Tech stack
+
+**Wayfinder itself**
+
+| Part | Built with |
+|---|---|
+| Runtime | Node.js 18 or later (CommonJS script, `wayfinder.cjs`) |
+| Dependencies | None. Only Node.js built-in modules: `fs`, `path`, `os`, `http`, `net`, `dns`, `crypto`, `child_process`, `readline` |
+| CLI | Plain Node.js argument handling; starts native tools directly (never through a shell) |
+| Local web UI | Node.js `http` server on `127.0.0.1`; plain HTML, CSS and browser JavaScript served from the same file. No framework, no bundler, no external assets |
+| UI security | Per-launch random token swapped for an HttpOnly, SameSite=Strict cookie; host and origin checks; strict Content Security Policy |
+| Client profiles | YAML (a safe built-in subset reader) or JSON |
+| Local state | Files under `~/.wayfinder` (profiles, favorites, per-client cloud config, kubeconfigs, `audit.log` as JSON Lines) |
+| Tests | Node.js built-in test runner (`node:test`) with a fake tool runner and fake network |
+| CI and releases | GitHub Actions: tests on Windows and Linux with Node 18 and 22; release workflow publishes files and `SHA256SUMS.txt` on version tags |
+
+**Cloud tools it drives** (installed separately, only for the clouds you use)
+
+| Cloud | Tools | Access paths |
+|---|---|---|
+| AWS | AWS CLI v2, Session Manager plugin, kubectl | IAM Identity Center or STS, SSM Session Manager and port forwarding, EKS private endpoints, RDS IAM auth, Secrets Manager |
+| Azure | Azure CLI with the `bastion` and `ssh` extensions, kubelogin, kubectl | Entra ID, Azure Bastion native client, AKS private clusters, private endpoints, Entra ID database tokens |
+| Google Cloud | Google Cloud CLI, gke-gcloud-auth-plugin, kubectl | Google sign-in, Identity-Aware Proxy TCP forwarding, GKE private endpoints, Cloud SQL private IP and IAM auth |
 
 ## Quick start (Windows PowerShell)
 
-git pull; node wayfinder.cjs ui
+Already set up? Update and start the UI:
 
-**1. Install the tools** (once). If you already have Node.js 18+ for other
-assets, skip that line.
+```powershell
+git pull; node wayfinder.cjs ui
+```
+
+**1. Install the tools** (once). Skip Node.js if you already have version 18
+or later, and skip the clouds you don't use.
 
 ```powershell
 winget install --id OpenJS.NodeJS.LTS -e
 winget install --id Amazon.AWSCLI -e                # AWS CLI v2
-winget install --id Amazon.SessionManagerPlugin -e
+winget install --id Amazon.SessionManagerPlugin -e  # AWS shells and tunnels
 winget install --id Kubernetes.kubectl -e           # only if you use EKS, AKS or GKE
 winget install --id Microsoft.AzureCLI -e           # only for Azure clients
 winget install --id Microsoft.Azure.Kubelogin -e    # only for AKS with Entra ID
@@ -51,12 +109,11 @@ winget install --id Google.CloudSDK -e              # only for Google Cloud clie
 
 For Azure VMs, add the CLI extensions once: `az extension add --name bastion`
 and `az extension add --name ssh`. For GKE: `gcloud components install
-gke-gcloud-auth-plugin`. No admin rights or no internet on the laptop? See
-[docs/INSTALL-OFFLINE.md](docs/INSTALL-OFFLINE.md).
+gke-gcloud-auth-plugin`.
 
-Close and reopen PowerShell, then check: `node --version`, `aws --version`,
-`session-manager-plugin --version`. If winget is blocked, use the MSI
-installers from the Node.js and AWS websites.
+Close and reopen PowerShell, then check with `node --version` and the
+`--version` of each cloud tool. No admin rights, winget blocked, or no
+internet on the laptop? Follow [docs/INSTALL-OFFLINE.md](docs/INSTALL-OFFLINE.md).
 
 **2. Get Wayfinder.** Download `wayfinder.cjs` and `SHA256SUMS.txt` from the
 latest release on the repository's Releases page and check the file
@@ -71,8 +128,9 @@ node wayfinder.cjs version
 ```
 
 **3. Add your client profile.** The easiest way is in the UI: run
-`node wayfinder.cjs ui`, then **Add client** (or **Import file** for a file
-from the client's platform team). You can also copy a file in by hand:
+`node wayfinder.cjs ui`, then **Clients**, **Add client** (or **Import file**
+for a file from the client's platform team). You can also copy a file in by
+hand:
 
 ```powershell
 New-Item -ItemType Directory -Force "$HOME\.wayfinder\clients" | Out-Null
@@ -84,17 +142,18 @@ node wayfinder.cjs validate "$HOME\.wayfinder\clients\acme.yaml"
 
 ```powershell
 node wayfinder.cjs ui                      # opens http://127.0.0.1:9000
-node wayfinder.cjs login acme-prod         # org SSO, or paste STS credentials
-node wayfinder.cjs ssh acme-prod web-01    # shell through SSM
+node wayfinder.cjs login acme-prod         # sign in
+node wayfinder.cjs ssh acme-prod web-01    # shell on a server
 node wayfinder.cjs db acme-prod orders-db  # host, port, password to clipboard; tunnel if needed
 node wayfinder.cjs kube acme-prod eks-main # shell with kubectl set up for the cluster
-node wayfinder.cjs discover acme-prod     # list what the account has, ready to paste
-node wayfinder.cjs doctor acme-prod
+node wayfinder.cjs discover acme-prod      # list what the account has, ready to add
+node wayfinder.cjs doctor acme-prod        # check every step
 ```
 
-Press Ctrl+C in PowerShell to stop the UI.
+Press Ctrl+C in PowerShell to stop the UI. `node wayfinder.cjs --help` lists
+every command and option.
 
-## Connecting
+## Connecting to AWS
 
 - **login**: with `auth.method: sso`, runs `aws sso login` for the client's
   SSO session and opens your browser. With `auth.method: sts`, paste the
@@ -116,21 +175,16 @@ Press Ctrl+C in PowerShell to stop the UI.
   so no token is stored. Then it opens a new shell (PowerShell on Windows)
   with `KUBECONFIG` set and the context in the prompt; type `exit` to leave.
   In `ssm-forward` mode it first opens a tunnel to the API server through
-  the `via` instance, points the kubeconfig at `https://localhost:<port>`
-  with `tls-server-name` set so certificate checks still pass, and closes
-  the tunnel when you leave the shell. `--print` only writes the kubeconfig
-  and prints the `$env:KUBECONFIG` line.
-- **Production accounts** (`env: prod`) ask for a reason or ticket before
-  `ssh`, `db` and `kube` (or pass `--reason "INC-123"`). Every connection is written
-  to `<home>/audit.log` as one JSON line.
+  the `via` instance (or the account's `bastion`), points the kubeconfig at
+  `https://localhost:<port>` with `tls-server-name` set so certificate
+  checks still pass, and closes the tunnel when you leave the shell.
+  `--print` only writes the kubeconfig and prints the `$env:KUBECONFIG` line.
+- **Production accounts** (`env: prod`, on any cloud) ask for a reason or
+  ticket before `ssh`, `db` and `kube` (or pass `--reason "INC-123"`).
+  Every connection is written to `<home>/audit.log` as one JSON line.
 
-In the UI, select an account to see whether you are signed in, and use
-**Sign in** (SSO opens a terminal window; STS shows a paste box). **Connect**
-and **Open tunnel** open a new terminal window running `ssh` or `db`, after
-asking for a reason on production.
-
-If your laptop reaches AWS through a proxy, set it for the session first:
-`$env:HTTPS_PROXY = "http://proxy.example:8080"`.
+If your laptop reaches the clouds through a proxy, set it for the session
+first: `$env:HTTPS_PROXY = "http://proxy.example:8080"`.
 
 Set `WAYFINDER_HOME` or pass `--home <dir>` (before the command) to use a
 different folder than `$HOME\.wayfinder`.
@@ -168,9 +222,6 @@ node wayfinder.cjs db globex-azure-prod orders-pg   # host and port; Entra ID to
 - **Kubernetes** (`aks`, `gke`) writes a separate kubeconfig per cluster
   (AKS with kubelogin, GKE with `--internal-ip`) and opens a shell that uses
   it.
-- **doctor** checks the tools and extensions, the sign-in and management
-  hosts, Bastion native client support, VM state, and private cluster and
-  database endpoints. **discover** lists VMs, databases and clusters.
 
 ![Azure resources in the UI](docs/ui-azure-resources.png)
 
@@ -186,11 +237,18 @@ node wayfinder.cjs ui --no-browser     # print the link only
 
 ![Connecting to a production resource](docs/ui-connect.png)
 
-The UI shows your favorites first, then every resource grouped by EC2, RDS
-and EKS, with an account switcher, sign-in status, search, Connect and Open
-tunnel buttons, and a Diagnose button that runs doctor and colors the health
-dot. Star a resource to pin it; favorites are
-saved in `<home>/favorites.json`.
+The sidebar shows **Favorites**, then **Servers**, **Databases** and
+**Kubernetes** across all clouds, **All**, and **Clients**. The top bar has
+an account switcher, search, sign-in status with a **Sign in** button, and
+**Run doctor**. Each resource row has a health dot, a star to pin it to
+favorites (saved in `<home>/favorites.json`), **Diagnose** (runs doctor for
+that resource) and a connect button: **Connect**, **Remote Desktop** for
+Windows VMs, **Open tunnel** for RDS, or **Get details** for Azure and
+Google Cloud databases. Connect opens a new terminal window running the same
+command as the CLI, after asking for a reason on production.
+
+Sign in from the top bar: AWS SSO, Azure and Google Cloud open a terminal
+window for the browser sign-in; pasted STS credentials go in a paste box.
 
 The UI is local and locked down:
 
@@ -206,57 +264,87 @@ The UI is local and locked down:
 ## Sample demo
 
 Click **Sample demo** at the bottom of the sidebar (or open the UI link with
-`#demo` at the end) to see Wayfinder fully built and in use, without any AWS
-access. It loads three sample clients (SSO and STS), eight accounts and 25
-EC2, RDS and EKS resources, with an **Overview** page (totals, health, items
-that need attention, active sessions and the audit log), favorites, doctor
-results, the production reason prompt, and sessions you can open and
-disconnect. A purple banner marks everything as sample data; nothing
-connects anywhere, and your own client profiles are untouched. Click **Exit
-sample demo** to go back.
+`#demo` at the end) to see Wayfinder fully built and in use, without any
+cloud access. It loads four sample clients (AWS with SSO and STS, plus one
+with Azure and Google Cloud), ten accounts and 33 servers, databases and
+clusters, with an **Overview** page (totals, health, items that need
+attention, active sessions and the audit log), favorites, doctor results,
+the production reason prompt, and sessions you can open and disconnect. A
+purple banner marks everything as sample data; nothing connects anywhere,
+and your own client profiles are untouched. Click **Exit sample demo** to
+go back.
 
 ![Sample demo overview](docs/ui-demo-overview.png)
 
 ## Client profiles
 
 Open **Clients** in the UI to add, edit, import or delete client profiles.
-Each account has a **Cloud** (AWS account, Azure subscription or Google Cloud
-project), and the resource types and fields follow it.
-The form covers the sign-in method (org SSO with start URL and region, or
-pasted STS credentials), AWS accounts (name, ID, region, role, environment)
-and resources (servers, databases and clusters for each cloud; AWS ones with direct or SSM-forward connections). Every
-save is validated and written as `<home>/clients/<client>.yaml`, so the same
-file works from the CLI and can be shared with teammates.
+Every save is validated and written as `<home>/clients/<client>.yaml`, so
+the same file works from the CLI and can be shared with teammates.
+
+- **Client and sign-in**: the client name and, if it has AWS accounts, the
+  AWS sign-in (org SSO with start URL and region, or pasted STS
+  credentials). Azure and Google Cloud need nothing here.
+- **Cloud accounts**: each has a **Cloud**: AWS account (ID, region, role,
+  optional bastion instance), Azure subscription (subscription ID, tenant,
+  optional Azure Bastion and its resource group) or Google Cloud project
+  (project ID). Each has an environment; `prod` asks for a reason before
+  connecting.
+- **Resources**: pick the account first; the types and fields follow its
+  cloud.
 
 ![Editing a client profile](docs/ui-client-editor.png)
 
 ![A client with Azure and Google Cloud accounts](docs/ui-multicloud-editor.png)
 
-**Discover** (next to each account in the editor) checks that you are signed in, then
-lists the account's running EC2 instances with their SSM status, RDS
-databases and Aurora clusters, and EKS clusters. Tick the ones you want and
-they are added to the form, already filled in; anything already in the
-profile is shown as added. It only makes read-only calls (`describe-*` and
-`list-clusters`), and a service the role cannot read is skipped with a note.
-Databases without IAM auth use the RDS-managed master secret when there is
-one; otherwise fill in `secret_id`. From the CLI, `discover <account>` prints
-the new resources as YAML to paste under `resources:`.
+**Discover** (next to each account in the editor) checks that you are signed
+in, then lists what the account has: EC2 instances with their SSM status,
+RDS databases and Aurora clusters, and EKS clusters on AWS; VMs, PostgreSQL,
+MySQL and SQL databases, and AKS clusters on Azure; VMs, Cloud SQL instances
+with a private IP, and GKE clusters on Google Cloud. Tick the ones you want
+and they are added to the form, already filled in; anything already in the
+profile is shown as added. It only makes read-only list and describe calls,
+and anything the role cannot read is skipped with a note. RDS databases
+without IAM auth use the RDS-managed master secret when there is one;
+otherwise fill in `secret_id`. From the CLI, `discover <account>` prints the
+new resources as YAML to paste under `resources:`.
 
-See [examples/acme.yaml](examples/acme.yaml) for a complete, commented file.
-Files go in `<home>/clients/` and may be `.yaml` or `.json`.
+### File format
 
-- `auth.method`: `sso` for the client's org SSO (IAM Identity Center), or
-  `sts` for temporary credentials copied from the client's SSO portal.
-- `accounts`: name, 12-digit ID (in quotes), region, role (the SSO
-  permission set) and env. Accounts with `env: prod` get a red banner and
-  will ask for confirmation before connecting.
-  `bastion` (optional) is an SSM-managed instance in the account's VPC: any
-  `ssm-forward` resource without its own `via` tunnels through it, and the
-  UI prefills it when you pick SSM forward.
-- `resources`: `ec2` (instance ID), `rds` (endpoint and port) and `eks`
-  (cluster name). RDS and EKS use `mode: direct` (default) when the laptop
-  routes to the VPC, or `mode: ssm-forward` with `via: <instance-id>` to
-  tunnel through an SSM-managed instance in the VPC.
+See [examples/acme.yaml](examples/acme.yaml) (AWS) and
+[examples/globex-multicloud.yaml](examples/globex-multicloud.yaml) (Azure
+and Google Cloud) for complete, commented files. Files go in
+`<home>/clients/` and may be `.yaml` or `.json`.
+
+- `auth.method` (needed only with AWS accounts): `sso` for the client's org
+  SSO (IAM Identity Center), or `sts` for temporary credentials copied from
+  the client's SSO portal.
+- `accounts`, by `cloud` (default `aws`):
+  - `aws`: `id` (12 digits, in quotes), `region`, `role` (the SSO permission
+    set), optional `bastion`: an SSM-managed instance in the VPC that any
+    `ssm-forward` resource without its own `via` tunnels through.
+  - `azure`: `subscription`, `tenant` (ID or domain), optional `bastion` and
+    `bastion_group` (needed for Azure VMs).
+  - `gcp`: `project`.
+  - All: `name` and `env`. Accounts with `env: prod` get a red banner and
+    ask for a reason before connecting.
+- `resources`, by type:
+
+| Cloud | Type | Fields |
+|---|---|---|
+| AWS | `ec2` | `instance_id` |
+| AWS | `rds` | `endpoint`, `port`, `engine`, `db_user`, `db_auth` (`iam` or `secret` with `secret_id`), `mode`, `via`, `local_port` |
+| AWS | `eks` | `cluster`, `mode`, `via`, optional `endpoint` |
+| Azure | `azure-vm` | `resource_id`, optional `os: windows` |
+| Azure | `azure-db` | `endpoint`, `port`, `engine`, `db_user`, `db_auth` (`token` or `password`) |
+| Azure | `aks` | `cluster`, `resource_group` |
+| Google Cloud | `gcp-vm` | `instance`, `zone`, optional `os: windows` |
+| Google Cloud | `gcp-db` | `endpoint`, `port`, `engine`, `db_user`, `db_auth` (`token` or `password`) |
+| Google Cloud | `gke` | `cluster`, `location` |
+
+  Every resource has `name`, `type`, `account` and an optional `group`. AWS
+  `rds` and `eks` use `mode: direct` (default) when the laptop routes to the
+  VPC, or `mode: ssm-forward` to tunnel through an SSM-managed instance.
 
 Wayfinder reads plain block YAML (maps, lists, values, comments). Anchors,
 `{ }` maps and multi-line strings are rejected with a line number. Unknown
@@ -265,7 +353,10 @@ keys are rejected, and every problem is reported at once.
 ## What doctor checks
 
 Checks follow the connection path, so the first failure is usually the one
-to fix.
+to fix. Doctor exits with code 1 if any check fails; `--json` prints the
+report as JSON.
+
+**AWS**
 
 1. **Local tools**: AWS CLI v2, Session Manager plugin, kubectl (if the
    account has EKS clusters).
@@ -282,23 +373,58 @@ to fix.
    - EKS: the cluster is active with private endpoint access on, then the API
      server (direct) or the tunnel instance (ssm-forward).
 
-Doctor exits with code 1 if any check fails.
+**Azure and Google Cloud**
 
-## Releases and security
+1. **Local tools**: Azure CLI and its `bastion` and `ssh` extensions,
+   kubelogin; or Google Cloud CLI and gke-gcloud-auth-plugin; kubectl when
+   needed.
+2. **Sign-in and management hosts**: `login.microsoftonline.com` and
+   `management.azure.com`, or Google's sign-in, Compute, IAP tunnel,
+   GKE and Cloud SQL hosts.
+3. **Sign-in**: the session works, for the right tenant on Azure.
+4. **Azure Bastion**: Standard or Premium SKU with native client support,
+   and its host is reachable.
+5. **Each resource**: VM running (and Entra ID SSH sign-in on Azure Linux
+   VMs), AKS or GKE cluster running with a reachable private endpoint,
+   database private endpoint reachable.
 
-Push a tag like `v0.9.0` (matching `VERSION` in `wayfinder.cjs`) and the
-release workflow runs the tests and publishes `wayfinder.cjs`, a zip with
-the examples and docs, and `SHA256SUMS.txt`. `node wayfinder.cjs version`
-prints the running file's checksum. For client security teams:
-[docs/SECURITY.md](docs/SECURITY.md).
+## Releases, offline install and security
+
+- **Releases**: push a tag like `v0.9.0` (matching `VERSION` in
+  `wayfinder.cjs`). The release workflow runs the tests and publishes
+  `wayfinder.cjs`, a zip with the examples and docs, and `SHA256SUMS.txt`.
+  `node wayfinder.cjs version` prints the running file's checksum to
+  compare.
+- **Offline or locked-down laptops**: [docs/INSTALL-OFFLINE.md](docs/INSTALL-OFFLINE.md)
+  (no admin rights needed for Node.js or Wayfinder).
+- **For client security teams**: [docs/SECURITY.md](docs/SECURITY.md), a
+  one-page note on what Wayfinder does and stores, the permissions to grant
+  and the network hosts to allow.
+
+## Repository layout
+
+```
+wayfinder.cjs                 the whole tool: CLI, cloud providers, doctor, UI
+examples/acme.yaml            sample AWS client profile
+examples/globex-multicloud.yaml   sample Azure and Google Cloud client profile
+docs/INSTALL-OFFLINE.md       install guide for locked-down Windows laptops
+docs/SECURITY.md              security note for client security teams
+docs/*.png                    screenshots used in this README
+test/wayfinder.test.cjs       tests (node:test)
+.github/workflows/ci.yml      tests on Windows and Linux, Node 18 and 22
+.github/workflows/release.yml release on v* tags
+```
 
 ## Development
 
 ```powershell
 node --test test/wayfinder.test.cjs
+node wayfinder.cjs validate examples/acme.yaml examples/globex-multicloud.yaml
 ```
 
-`wayfinder.cjs` is organized in numbered sections (YAML reader, client
-schema, AWS config isolation, tool runner, doctor, UI server, UI page,
-command line). Tests use a fake tool runner and fake network, so they never
-call AWS. CI runs on Windows and Linux with Node 18 and 22.
+`wayfinder.cjs` is organized in numbered sections: 1 YAML reader, 2 client
+schema and validation, 3 per-client AWS config, 4 tool runner and network
+checks, 5 AWS doctor, 5b sign-in and connections (AWS), 5c Azure and Google
+Cloud, 6 UI server, 7 UI page, 8 command line. Tests use a fake tool runner
+and a fake network, so they never call a cloud. CI runs on Windows and Linux
+with Node 18 and 22. Keep it dependency-free: Node.js built-ins only.
