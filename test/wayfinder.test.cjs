@@ -1348,8 +1348,11 @@ test("planTerminal: default console, Windows Terminal, iTerm2 and Linux terminal
 test("settings: saved per laptop, only known choices accepted", async () => {
   const home = cliHome();
   const ENVS = [{ name: "dev" }, { name: "test" }, { name: "uat" }, { name: "staging" }, { name: "prod", prod: true }];
-  assert.deepEqual(w.loadSettings(home), { terminal: "auto", shell: "auto", wsl_distro: "", environments: ENVS });
-  assert.deepEqual(w.saveSettings(home, { shell: "git-bash", terminal: "windows-terminal" }, "win32"), { terminal: "windows-terminal", shell: "git-bash", wsl_distro: "", environments: ENVS });
+  assert.deepEqual(w.loadSettings(home), { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", environments: ENVS });
+  assert.deepEqual(w.saveSettings(home, { shell: "git-bash", terminal: "windows-terminal" }, "win32"), { terminal: "windows-terminal", shell: "git-bash", wsl_distro: "", kube_prompt: "short", environments: ENVS });
+  assert.equal(w.saveSettings(home, { kube_prompt: "full" }).kube_prompt, "full");
+  assert.throws(() => w.saveSettings(home, { kube_prompt: "fancy" }), /kube_prompt must be one of: short, full, off/);
+  w.saveSettings(home, { kube_prompt: "short" });
   assert.throws(() => w.saveSettings(home, { shell: "git-bash" }, "linux"), /shell must be one of: auto, bash, zsh/);
   assert.throws(() => w.saveSettings(home, { terminal: "calc.exe" }, "win32"), /terminal must be one of/);
   const view = w.settingsView(home, "win32", finder({ wt: "C:\\wt.exe" }), () => []);
@@ -1508,8 +1511,9 @@ test("Inside WSL, sign-ins open the Windows browser and Connect tabs keep BROWSE
 
 test("each connection's window shows what it is connected to; production is red", () => {
   const acc = { name: "acme-prod", env: "prod" };
-  assert.equal(w.windowTitle("kube", { name: "eks-main", cluster: "helios-prod" }, acc, true), "PROD K8s helios-prod - acme-prod (prod)");
-  assert.equal(w.windowTitle("ssh", { name: "web-01", os: "windows" }, { name: "acme-dev", env: "dev" }, false), "RDP web-01 - acme-dev (dev)");
+  assert.equal(w.windowTitle("kube", { name: "eks-main", cluster: "helios-prod" }, acc, true), "eks-main (PROD)");
+  assert.equal(w.windowTitle("kube", { name: "gspp-eks" }, { name: "workload-pdev", env: "pdev" }, false), "gspp-eks (pdev)");
+  assert.equal(w.windowTitle("ssh", { name: "web-01", os: "windows" }, { name: "acme-dev", env: "dev" }, false), "RDP web-01 (dev)");
   assert.equal(w.cleanTitle('a"b&c|d;e%f'), "abcdef");
   const have = finder({ wt: "C:\\wt.exe" });
   const wt = w.planTerminal("win32", "windows-terminal", "n", "s", ["kube", "a", "b"], "h", have, { title: "PROD K8s x - a (prod)", prod: true });
@@ -1525,15 +1529,19 @@ test("each connection's window shows what it is connected to; production is red"
   assert.equal(bash.file, "/bin/bash");
   assert.equal(bash.args[0], "--rcfile");
   assert.equal(bash.files[bash.args[1]], w.KUBE_BASHRC);
-  assert.match(w.WSL_BASHRC, /wf_title=[\s\S]*PS1="\$wf_c/);
+  assert.match(w.WSL_BASHRC, /wf_title=[\s\S]*wf_tag="\$wf_c/);
   assert.doesNotMatch(w.WSL_BASHRC, /\$\{BASH_PROMPT\}/);
-  assert.match(w.KUBE_BASHRC, /\. ~\/\.bashrc[\s\S]*PS1="\$wf_c\[\$wf_ctx/);
+  assert.match(w.KUBE_BASHRC, /\. ~\/\.bashrc[\s\S]*wf_tag="\$wf_c\[\$wf_ctx/);
   if (process.platform !== "win32") {
     const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "wf-ps1-"));
     fs.writeFileSync(path.join(dir, ".bashrc"), "PS1='me$ '\n");
     fs.writeFileSync(path.join(dir, "rc"), w.KUBE_BASHRC);
-    const out = require("node:child_process").execFileSync("bash", ["--rcfile", path.join(dir, "rc"), "-i"], { input: 'printf "%s" "$PS1"\n',
-      env: { ...process.env, HOME: dir, WAYFINDER_CONTEXT: "acme-prod-eks", WAYFINDER_PROD: "1", WAYFINDER_TITLE: "PROD K8s eks $(id)" }, stdio: ["pipe", "pipe", "ignore"] }).toString();
-    assert.match(out, /\\\[\\e\[1;37;41m\\\]\[acme-prod-eks PROD\]\\\[\\e\[0m\\\] me\$ \\\[\\e\]0;PROD K8s eks \(id\)\\a\\\]/);
+    const ps1 = (extra) => require("node:child_process").execFileSync("bash", ["--rcfile", path.join(dir, "rc"), "-i"], { input: 'printf "%s" "$PS1"\n',
+      env: { ...process.env, HOME: dir, WAYFINDER_CONTEXT: "acme-prod-eks", WAYFINDER_PROD: "1", WAYFINDER_TITLE: "eks (PROD) $(id)", ...extra }, stdio: ["pipe", "pipe", "ignore"] }).toString();
+    const tag = "\\[\\e[1;37;41m\\][eks PROD]\\[\\e[0m\\] ";
+    const title = "\\[\\e]0;eks (PROD) (id)\\a\\]";
+    assert.ok(ps1({ WAYFINDER_LABEL: "eks" }).endsWith(tag + "\\W$ " + title));
+    assert.ok(ps1({ WAYFINDER_LABEL: "eks", WAYFINDER_PROMPT: "full" }).endsWith(tag + "me$ " + title));
+    assert.ok(ps1({ WAYFINDER_LABEL: "eks", WAYFINDER_PROMPT: "off" }).endsWith("me$ " + title));
   }
 });

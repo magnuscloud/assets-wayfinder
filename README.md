@@ -305,16 +305,20 @@ node wayfinder.cjs kube acme-prod eks-main --shell cmd   # just this once
 
 `auto` keeps the original behaviour. Notes:
 
-- **Which window is which** (0.16): every Connect window or tab is titled
-  with what it is connected to, such as `K8s helios-prod - acme-prod (prod)`,
-  `Shell web-01 - acme-dev (dev)` or `DB orders - acme-dev (dev)`, with
-  `PROD` in front for production. In Windows Terminal the title is fixed
-  (programs in the tab cannot change it) and production tabs are red.
-  Kubernetes shells also put the cluster in front of your prompt, such as
-  `[acme-prod-eks-main PROD]`, white on red for production and cyan
-  otherwise: in bash (your `~/.bashrc` is loaded first, then the tag is
-  added to your own prompt), WSL, PowerShell and Command Prompt. Git Bash
-  and zsh get the window title only.
+- **Which window is which** (0.16, shorter in 0.17): every Connect window
+  or tab is titled with the resource name first and its environment, such
+  as `gspp-eks (pdev)`, `SSH web-01 (dev)` or `DB orders (dev)`, and
+  `(PROD)` for production. In Windows Terminal the title is fixed (programs
+  in the tab cannot change it) and production tabs are red.
+  Kubernetes shells show the cluster in the prompt, white on red for
+  production and cyan otherwise. `kube_prompt` picks the style:
+  `short` (default) is `[gspp-eks] assets-wayfinder$` (the cluster and the
+  current folder's name), `full` puts `[gspp-eks]` in front of your own
+  prompt, and `off` leaves your prompt alone (the title still says it).
+  Set it under Settings, Terminal, or with
+  `node wayfinder.cjs settings kube-prompt short|full|off`. Works in bash
+  (your `~/.bashrc` is loaded first), WSL, PowerShell and Command Prompt;
+  Git Bash and zsh get the window title only.
 
 - **Git Bash** is offered as the shell, not as the window: interactive cloud
   sessions can misbehave in Git Bash's own window (mintty). Pick Git Bash

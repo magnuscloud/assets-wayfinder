@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.16.1";
+const VERSION = "0.17.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -745,10 +745,16 @@ const systemRunner = {
 
 // The title of a connection's window or tab: what it is connected to, so
 // several open windows can be told apart.
+// Short: the resource's name first (tabs cut long titles), then the
+// environment; production says PROD. Clusters need no kind word.
 function windowTitle(action, res, account, prod) {
-  const what = { kube: "K8s", ssh: res.os === "windows" ? "RDP" : "Shell", db: "DB" }[action] || action;
-  return cleanTitle(`${prod ? "PROD " : ""}${what} ${res.cluster && res.cluster !== res.name ? res.cluster : res.name} - ${account.name}${account.env ? ` (${account.env})` : ""}`);
+  const what = { kube: "", ssh: res.os === "windows" ? "RDP " : "SSH ", db: "DB " }[action] ?? "";
+  const env = prod ? "PROD" : (account.env || account.name);
+  return cleanTitle(`${what}${res.name} (${env})`);
 }
+
+// The short name a Kubernetes shell's prompt shows: the resource name.
+const promptLabel = (res) => String(res.name).replace(/[^A-Za-z0-9._-]/g, "");
 
 // Inside WSL there is usually no Linux browser, so the sign-ins of the AWS
 // CLI, az and gcloud (which honour BROWSER) could not open one. This script
@@ -815,7 +821,8 @@ systemRunner.background = function background(envOverrides, name, args) {
 // extra environment. label is a context name shown in the prompt.
 systemRunner.shell = function shell(envOverrides, label, choice = "auto", wslDistro = "") {
   const plan = planShell(process.platform, choice, label, findProgram, undefined,
-    { wslDistro, prod: (envOverrides || {}).WAYFINDER_PROD === "1", title: (envOverrides || {}).WAYFINDER_TITLE });
+    { wslDistro, prod: (envOverrides || {}).WAYFINDER_PROD === "1", title: (envOverrides || {}).WAYFINDER_TITLE,
+      label: (envOverrides || {}).WAYFINDER_LABEL, prompt: (envOverrides || {}).WAYFINDER_PROMPT });
   for (const d of plan.dirs || []) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
   for (const [f, text] of Object.entries(plan.files || {})) fs.writeFileSync(f, text, { mode: 0o600 });
   const extra = { ...plan.env, ...envOverrides };
@@ -1572,7 +1579,8 @@ async function kubeCommand(deps, io, opts, client, account, res) {
   try {
     const settings = loadSettings(deps.home);
     const prod = isProd(account, prodEnvs(deps.home));
-    code = await deps.runner.shell({ KUBECONFIG: file, WAYFINDER_CONTEXT: context, WAYFINDER_PROD: prod ? "1" : "", WAYFINDER_TITLE: windowTitle("kube", res, account, prod) },
+    code = await deps.runner.shell({ KUBECONFIG: file, WAYFINDER_CONTEXT: context, WAYFINDER_PROD: prod ? "1" : "", WAYFINDER_TITLE: windowTitle("kube", res, account, prod),
+      WAYFINDER_LABEL: promptLabel(res), WAYFINDER_PROMPT: settings.kube_prompt },
       context, opts.shell || settings.shell, settings.wsl_distro);
   } finally {
     if (tunnel) tunnel.stop();
@@ -1813,7 +1821,8 @@ async function kubeCloud(deps, io, opts, client, account, res) {
   io.out(`\nConnected to ${res.cluster} in ${account.name}${isProd(account, prodEnvs(deps.home)) ? " [PRODUCTION]" : ""}.\n` +
     `A new shell is starting with KUBECONFIG set for this cluster. Try: kubectl get nodes\nType exit to leave.\n\n`);
   const prod = isProd(account, prodEnvs(deps.home));
-  const shellEnv = { KUBECONFIG: file, WAYFINDER_CONTEXT: context, WAYFINDER_PROD: prod ? "1" : "", WAYFINDER_TITLE: windowTitle("kube", res, account, prod) };
+  const shellEnv = { KUBECONFIG: file, WAYFINDER_CONTEXT: context, WAYFINDER_PROD: prod ? "1" : "", WAYFINDER_TITLE: windowTitle("kube", res, account, prod),
+    WAYFINDER_LABEL: promptLabel(res), WAYFINDER_PROMPT: loadSettings(deps.home).kube_prompt };
   for (const k of ["AZURE_CONFIG_DIR", "AZURE_EXTENSION_DIR", "CLOUDSDK_CONFIG", "CLOUDSDK_CORE_PROJECT"]) if (env[k]) shellEnv[k] = env[k];
   if (res.type === "gke") shellEnv.USE_GKE_GCLOUD_AUTH_PLUGIN = "True";
   const settings = loadSettings(deps.home);
@@ -2177,7 +2186,10 @@ const platformKey = (p) => (p === "win32" || p === "darwin" ? p : "linux");
 // The environments offered for accounts, in order. prod: connections ask
 // for a reason and are marked production.
 const DEFAULT_ENVIRONMENTS = [{ name: "dev" }, { name: "test" }, { name: "uat" }, { name: "staging" }, { name: "prod", prod: true }];
-const DEFAULT_SETTINGS = { terminal: "auto", shell: "auto", wsl_distro: "", environments: DEFAULT_ENVIRONMENTS };
+// kube_prompt: short = [cluster] folder$ ; full = [cluster] then your own
+// prompt; off = your own prompt unchanged (the window title still says it).
+const KUBE_PROMPTS = ["short", "full", "off"];
+const DEFAULT_SETTINGS = { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", environments: DEFAULT_ENVIRONMENTS };
 // A WSL distribution name as `wsl.exe -l` shows it; "" is the default one.
 const WSL_DISTRO = /^$|^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -2201,6 +2213,7 @@ function loadSettings(home) {
   const out = { ...DEFAULT_SETTINGS, ...(isObj(v) ? v : {}) };
   try { out.environments = checkEnvironments(out.environments); } catch { out.environments = DEFAULT_ENVIRONMENTS; }
   if (typeof out.wsl_distro !== "string" || !WSL_DISTRO.test(out.wsl_distro)) out.wsl_distro = "";
+  if (!KUBE_PROMPTS.includes(out.kube_prompt)) out.kube_prompt = "short";
   return out;
 }
 
@@ -2217,6 +2230,10 @@ function saveSettings(home, input, platform = process.platform) {
     const d = input.wsl_distro === "default" ? "" : String(input.wsl_distro).trim();
     if (!WSL_DISTRO.test(d)) throw new Error("wsl_distro must be a WSL distribution name (letters, digits, dot, dash, underscore) or empty for the default");
     next.wsl_distro = d;
+  }
+  if (input.kube_prompt !== undefined) {
+    if (!KUBE_PROMPTS.includes(input.kube_prompt)) throw new Error(`kube_prompt must be one of: ${KUBE_PROMPTS.join(", ")}`);
+    next.kube_prompt = input.kube_prompt;
   }
   if (input.environments !== undefined) next.environments = checkEnvironments(input.environments);
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -2243,14 +2260,19 @@ function findGitBash(find, getenv = (k) => process.env[k]) {
 // keeps the engineer's own prompt and puts the cluster in front of it,
 // white on red for production, cyan otherwise, and sets the window title
 // on every prompt (after the engineer's own title, so it stays).
-const BASH_PROMPT = String.raw`wf_ctx="${"$"}{WAYFINDER_CONTEXT//[^A-Za-z0-9._-]/}"
+const BASH_PROMPT = String.raw`wf_ctx="${"$"}{WAYFINDER_LABEL:-$WAYFINDER_CONTEXT}"
+wf_ctx="${"$"}{wf_ctx//[^A-Za-z0-9._-]/}"
 wf_title="${"$"}{WAYFINDER_TITLE//[^A-Za-z0-9 ._():-]/}"
-[ -n "$wf_title" ] || wf_title="wayfinder: $wf_ctx"
+[ -n "$wf_title" ] || wf_title="$wf_ctx"
 if [ "$WAYFINDER_PROD" = 1 ]; then wf_c='\[\e[1;37;41m\]'; else wf_c='\[\e[1;36m\]'; fi
-[ -n "$PS1" ] || PS1='\w\$ '
-PS1="$wf_c[$wf_ctx${"$"}{WAYFINDER_PROD:+ PROD}]\[\e[0m\] $PS1\[\e]0;$wf_title\a\]"
+wf_tag="$wf_c[$wf_ctx${"$"}{WAYFINDER_PROD:+ PROD}]\[\e[0m\]"
+case "$WAYFINDER_PROMPT" in
+  off) PS1="${"$"}{PS1:-\\w\\$ }\[\e]0;$wf_title\a\]" ;;
+  full) PS1="$wf_tag ${"$"}{PS1:-\\w\\$ }\[\e]0;$wf_title\a\]" ;;
+  *) PS1="$wf_tag \W\$ \[\e]0;$wf_title\a\]" ;;
+esac
 printf '\033]0;%s\007' "$wf_title"
-unset wf_ctx wf_title wf_c`;
+unset wf_ctx wf_title wf_c wf_tag`;
 
 // The Linux/macOS bash startup file: the engineer's ~/.bashrc, then the prompt.
 const KUBE_BASHRC = `# Written by Wayfinder for its Kubernetes shell. Rewritten on every use.
@@ -2292,18 +2314,20 @@ function wslenvFor(names, existing = "") {
 // path or null; find.exists(path) says whether a file exists. options.wslDistro
 // picks the WSL distribution ("" for the default one).
 function planShell(platform, choice, label, find, getenv = (k) => process.env[k], options = {}) {
-  const safe = String(label).replace(/[^A-Za-z0-9._-]/g, "");
+  const safe = String(options.label || label).replace(/[^A-Za-z0-9._-]/g, "");
   const title = cleanTitle(options.title) || `wayfinder: ${safe}`;
+  const style = KUBE_PROMPTS.includes(options.prompt) ? options.prompt : "short";
   const prod = !!options.prod;
   const tag = `[${safe}${prod ? " PROD" : ""}]`;
   // PowerShell: the cluster in front of the prompt, white on red for
   // production; the title is set again on every prompt so tools cannot
   // leave their own.
-  const ps = (file) => ({ file, args: ["-NoLogo", "-NoExit", "-Command",
+  const where = style === "full" ? "(Get-Location)" : "(Split-Path -Leaf (Get-Location))";
+  const ps = (file) => ({ file, args: ["-NoLogo", "-NoExit", "-Command", style === "off" ? `$host.UI.RawUI.WindowTitle = '${title}'` :
     `$host.UI.RawUI.WindowTitle = '${title}'; function global:prompt { $host.UI.RawUI.WindowTitle = '${title}'; ` +
-    `Write-Host '${tag}' -NoNewline -ForegroundColor ${prod ? "White -BackgroundColor DarkRed" : "Cyan"}; ' ' + (Get-Location) + '> ' }`], env: {} });
+    `Write-Host '${tag}' -NoNewline -ForegroundColor ${prod ? "White -BackgroundColor DarkRed" : "Cyan"}; ' ' + ${where} + '> ' }`], env: {} });
   if (platformKey(platform) === "win32") {
-    const cmd = () => ({ file: getenv("ComSpec") || "cmd.exe", args: ["/k", `title ${title}& prompt $E[${prod ? "1;37;41" : "1;36"}m${tag}$E[0m $P$G`], env: {} });
+    const cmd = () => ({ file: getenv("ComSpec") || "cmd.exe", args: ["/k", style === "off" ? `title ${title}` : `title ${title}& prompt $E[${prod ? "1;37;41" : "1;36"}m${tag}$E[0m $P$G`], env: {} });
     switch (choice) {
       case "pwsh": { const f = find("pwsh"); if (!f) throw new Error("PowerShell 7 (pwsh) is not installed"); return ps(f); }
       case "powershell": { const f = find("powershell"); if (!f) throw new Error("Windows PowerShell was not found"); return ps(f); }
@@ -3639,7 +3663,7 @@ function uiBrowserApp() {
       return groups.replaceChildren(el("div", { class: "error" }, e.message));
     }
     if (state.view !== "terminal") return;
-    const pick = { terminal: view.settings.terminal, shell: view.settings.shell, wsl_distro: view.settings.wsl_distro || "" };
+    const pick = { terminal: view.settings.terminal, shell: view.settings.shell, wsl_distro: view.settings.wsl_distro || "", kube_prompt: view.settings.kube_prompt || "short" };
     const distros = (view.wslDistros || []).slice();
     if (pick.wsl_distro && !distros.includes(pick.wsl_distro)) distros.push(pick.wsl_distro);
     const distroOptions = [["", "Default distribution"]].concat(distros.map((d) => [d, d + ((view.wslDistros || []).includes(d) ? "" : " (not found)")]));
@@ -3659,7 +3683,8 @@ function uiBrowserApp() {
       el("div", { class: "fields" },
         field("Terminal window", pick.terminal, (v) => { pick.terminal = v; }, { options: options(view.terminal) }),
         field("Shell for Kubernetes", pick.shell, (v) => { pick.shell = v; showWsl(); }, { options: options(view.shell) }),
-        view.platform === "win32" ? distroField : null),
+        view.platform === "win32" ? distroField : null,
+        field("Kubernetes prompt", pick.kube_prompt, (v) => { pick.kube_prompt = v; }, { options: [["short", "Short: [cluster] folder$"], ["full", "[cluster] then your own prompt"], ["off", "Your own prompt, unchanged"]] })),
       view.platform === "win32" ? wslHelp : null,
       wslWindowNote,
       view.platform === "win32" ? el("p", { class: "help" }, "Git Bash's own window is not offered for Connect because interactive cloud sessions can misbehave in it; pick Git Bash as the shell and Windows Terminal as the window instead.") : null,
@@ -3667,7 +3692,7 @@ function uiBrowserApp() {
         el("button", { class: "btn primary", onclick: async () => {
           if (state.demo) return toast("Sample demo: settings are not changed.");
           try {
-            await api("/api/settings", { method: "PUT", body: view.platform === "win32" ? pick : { terminal: pick.terminal, shell: pick.shell } });
+            await api("/api/settings", { method: "PUT", body: view.platform === "win32" ? pick : { terminal: pick.terminal, shell: pick.shell, kube_prompt: pick.kube_prompt } });
             toast("Saved. Connect opens " + view.terminal.find((c) => c.value === pick.terminal).label + "; Kubernetes opens " +
               (pick.shell === "wsl" ? "WSL (" + (pick.wsl_distro || "default distribution") + ")" : view.shell.find((c) => c.value === pick.shell).label) + ".");
           } catch (e) {
@@ -4745,7 +4770,7 @@ Commands:
   doctor [--json] <account> [resource]
                                    Check every step of the connection path
   ui [--port ${DEFAULT_PORT}] [--no-browser]  Start the local web UI on 127.0.0.1
-  settings [terminal|shell|wsl-distro <choice>]
+  settings [terminal|shell|wsl-distro|kube-prompt <choice>]
                                    Show or set the terminal window Connect opens, the shell kube opens,
                                    and (Windows) the WSL distribution for the wsl shell
   validate <file>...               Check client files (for platform teams)
@@ -4932,14 +4957,15 @@ async function main(argv, io) {
         if (view.platform === "win32") {
           io.out(`wsl-distro: ${view.settings.wsl_distro || "default"}${view.wslDistros.length ? "   (installed: " + view.wslDistros.join(", ") + ")" : "   (no WSL distribution found)"}\n`);
         }
+        io.out(`kube-prompt: ${view.settings.kube_prompt}   (short: [cluster] folder$, full: [cluster] + your prompt, off: your prompt)\n`);
         if (view.wslWindow) io.out(`${view.platform === "win32" ? "UI Connect for Kubernetes opens" : "UI Connect and Sign in open (WSL)"}: ${view.wslWindow}\n`);
         io.out("\nChange with: node wayfinder.cjs settings terminal <choice>   or   settings shell <choice>" +
           (view.platform === "win32" ? "   or   settings wsl-distro <name|default>" : "") + "\n");
         return 0;
       }
-      if (args.length !== 2 || !["terminal", "shell", "wsl-distro"].includes(args[0])) { io.err("usage: node wayfinder.cjs settings [terminal|shell|wsl-distro <choice>]\n"); return 2; }
+      if (args.length !== 2 || !["terminal", "shell", "wsl-distro", "kube-prompt"].includes(args[0])) { io.err("usage: node wayfinder.cjs settings [terminal|shell|wsl-distro|kube-prompt <choice>]\n"); return 2; }
       try {
-        const key = args[0] === "wsl-distro" ? "wsl_distro" : args[0];
+        const key = { "wsl-distro": "wsl_distro", "kube-prompt": "kube_prompt" }[args[0]] || args[0];
         const saved = saveSettings(home(), { [key]: args[1] });
         io.out(`${args[0]} set to ${saved[key] || "default"}\n`);
         return 0;
