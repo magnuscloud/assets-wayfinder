@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.7.0";
+const VERSION = "0.7.1";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -1955,6 +1955,7 @@ h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: v
 .disc .mono { font-family: Consolas, "SF Mono", monospace; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .disc .note { font-size: 11px; color: var(--warn); }
 .toolbar { display: flex; gap: 8px; margin-bottom: 16px; }
+[hidden] { display: none !important; }
 .demo-banner { background: #5b3cc4; color: #fff; padding: 6px 16px; font-weight: 600; display: flex; align-items: center; gap: 12px; }
 .demo-banner .btn { margin-left: auto; }
 body.demo .topbar { border-bottom: 3px solid #8b6cf0; }
