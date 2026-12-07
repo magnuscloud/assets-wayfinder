@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.16.0";
+const VERSION = "0.16.1";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -2271,7 +2271,7 @@ if wf_has cmd.exe; then
   gcloud() { ( cd "$WAYFINDER_WINDIR" 2>/dev/null; cmd.exe /d /c gcloud "$@" ); }
 fi
 unset -f wf_has
-${"$"}{BASH_PROMPT}
+${BASH_PROMPT}
 echo "Wayfinder: kubectl, helm, k9s, kubelogin, aws, az and gcloud here run the Windows tools, so kubectl uses this connection's sign-in and tunnel."
 `;
 

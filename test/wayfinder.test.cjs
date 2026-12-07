@@ -1525,6 +1525,8 @@ test("each connection's window shows what it is connected to; production is red"
   assert.equal(bash.file, "/bin/bash");
   assert.equal(bash.args[0], "--rcfile");
   assert.equal(bash.files[bash.args[1]], w.KUBE_BASHRC);
+  assert.match(w.WSL_BASHRC, /wf_title=[\s\S]*PS1="\$wf_c/);
+  assert.doesNotMatch(w.WSL_BASHRC, /\$\{BASH_PROMPT\}/);
   assert.match(w.KUBE_BASHRC, /\. ~\/\.bashrc[\s\S]*PS1="\$wf_c\[\$wf_ctx/);
   if (process.platform !== "win32") {
     const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "wf-ps1-"));
