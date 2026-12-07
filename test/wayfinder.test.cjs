@@ -388,6 +388,21 @@ test("browser script parses", () => {
   assert.doesNotThrow(() => new Function(w.UI_SCRIPT));
 });
 
+test("clients page has a sign in per client and a client page", () => {
+  // The browser code is checked in a real browser by hand; here we make sure
+  // the pieces are wired: per-client Sign in, clickable name, detail view.
+  assert.match(w.UI_SCRIPT, /function clientSignIn\(c\)/);
+  assert.match(w.UI_SCRIPT, /class: "client-link"[^\n]*openClient\(c\.client\)/);
+  assert.match(w.UI_SCRIPT, /state\.view === "client" \? renderClientDetail\(\)/);
+  for (const section of ['"Sign-in"', '"Accounts"', '"Resources"']) assert.ok(w.UI_SCRIPT.includes('el("h2", null, ' + section + ')'), section);
+});
+
+test("top bar has a client picker before the account picker", () => {
+  assert.match(w.UI_HTML, /<select id="client"><\/select><\/label>\s*<label class="account">/);
+  assert.match(w.UI_SCRIPT, /"All clients"/);
+  assert.match(w.UI_SCRIPT, /state\.clientPick && r\.client !== state\.clientPick/);
+});
+
 // ---------- step 2: login, ssh, db ----------
 
 const KEY = "ASIAXXXXEXAMPLE12345";

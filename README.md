@@ -61,6 +61,7 @@ Wayfinder works out the right account, role and path, then checks each step.
 | Packaging | Versioned releases with SHA-256 checksums, offline install guide, security note | 0.9 |
 | Terminal choice | Pick the window Connect opens and the shell `kube` opens (PowerShell, cmd, Git Bash, Windows Terminal, iTerm2, ...) | 0.10 |
 | One SSO per client | A client's one org SSO serves every account set to SSO, with one Sign in; each AWS account picks SSO or pasted STS | 0.11 |
+| Client pages | Client picker in the top bar; **Sign in** next to every client with its sign-in status; click a client's name for a page with its sign-in method, accounts and resources | 0.12 |
 
 Windows is the main target today; macOS and Linux work for the CLI and UI
 and will get more polish later.
@@ -246,7 +247,8 @@ node wayfinder.cjs ui --no-browser     # print the link only
 
 The sidebar shows **Favorites**, then **Servers**, **Databases** and
 **Kubernetes** across all clouds, **All**, and **Clients**. The top bar has
-an account switcher, search, sign-in status with a **Sign in** button, and
+a client picker (**All clients** or one client, which limits the account
+list and every resource view to that client), an account switcher, search, sign-in status with a **Sign in** button, and
 **Run doctor**. Each resource row has a health dot, a star to pin it to
 favorites (saved in `<home>/favorites.json`), **Diagnose** (runs doctor for
 that resource) and a connect button: **Connect**, **Remote Desktop** for
@@ -255,9 +257,10 @@ Google Cloud databases. Connect opens a new terminal window running the same
 command as the CLI, after asking for a reason on production.
 
 Sign in from the top bar (pick the account first), or on the Clients page:
-each client has one **Sign in with SSO** button for all its SSO accounts,
-and a **Sign in** button for each pasted-STS, Azure or Google Cloud account.
-AWS SSO, Azure and Google
+each client has a **Sign in** button and a status (Signed in, 2 of 3, Not
+signed in). If the client needs one sign-in (say, only org SSO), the button
+starts it; if it needs several (org SSO plus a pasted-STS, Azure or Google
+Cloud account), it lists them with their status so you pick one. AWS SSO, Azure and Google
 Cloud open a terminal window for the browser sign-in; pasted STS credentials
 go in a paste box. The top bar shows "Signed in" once the sign-in finishes.
 If you press Connect before signing in, the terminal window signs you in
@@ -325,7 +328,33 @@ go back.
 
 ## Client profiles
 
-Open **Clients** in the UI to add, edit, import or delete client profiles.
+Open **Clients** in the UI to see every client with its clouds, account
+and resource counts, environments, sign-in method and sign-in status, and
+a **Sign in** button. Click a client's name (or **Details**) to open its
+page:
+
+- **Sign-in**: the default AWS sign-in, the org SSO start URL and region,
+  which accounts use SSO and which use pasted STS, Azure and Google Cloud
+  accounts, the profile file, and one row per separate sign-in with its
+  status and **Sign in** button.
+- **Accounts**: each account with its cloud, ID, region or tenant,
+  environment, sign-in method and role, bastion, sign-in status, and
+  **Sign in**, **Diagnose** and **Discover**.
+- **Resources**: each resource with its type, account, how it connects
+  (SSM Session Manager, direct, SSM forward via the bastion, Azure Bastion,
+  IAP, private endpoint), its target, and the favorite star, **Diagnose**
+  and connect buttons.
+
+**Edit client** and **Delete** are on the same page; saving an edit
+returns to it.
+
+![Clients list](docs/ui-clients.png)
+
+![Client page](docs/ui-client-detail.png)
+
+![Client picker in the top bar](docs/ui-client-picker.png)
+
+From the list you can also add, edit, import or delete client profiles.
 Every save is validated and written as `<home>/clients/<client>.yaml`, so
 the same file works from the CLI and can be shared with teammates.
 

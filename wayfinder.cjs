@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.11.0";
+const VERSION = "0.12.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -2583,6 +2583,7 @@ const UI_HTML = `<!DOCTYPE html>
 <body>
 <header class="topbar">
   <div class="brand"><span class="mark" aria-hidden="true">&#9670;</span> Wayfinder <span id="version" class="version"></span></div>
+  <label class="client-pick"><span class="sr">Client</span><select id="client"></select></label>
   <label class="account"><span class="sr">Account</span><select id="account"></select></label>
   <input id="search" type="search" placeholder="Search resources" aria-label="Search resources">
   <span id="signin-status" class="signin-status"></span>
@@ -2650,6 +2651,7 @@ body { margin: 0; background: var(--bg); }
 .version { font-weight: 400; font-size: 12px; color: #aab3c5; margin-left: 4px; }
 .topbar select, .topbar input { height: 32px; border-radius: 6px; border: 1px solid #3a4356; background: #2a3242; color: #fff; padding: 0 10px; font: inherit; }
 .topbar select { min-width: 260px; }
+.topbar #client { min-width: 170px; max-width: 220px; }
 .topbar input { flex: 1; max-width: 420px; }
 .btn { height: 32px; padding: 0 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface); color: var(--text); font: inherit; cursor: pointer; white-space: nowrap; }
 .btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
@@ -2735,10 +2737,36 @@ body.demo .topbar { border-bottom: 3px solid #8b6cf0; }
 .welcome { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 28px; max-width: 640px; }
 .welcome h2 { margin: 0 0 8px; font-size: 18px; }
 .welcome p { color: var(--muted); margin: 0 0 18px; }
-.client-card { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; padding: 14px 16px; border-top: 1px solid var(--line); }
+.client-card { display: grid; grid-template-columns: 1fr auto auto; gap: 16px; align-items: center; padding: 14px 16px; border-top: 1px solid var(--line); }
 .client-card:first-child { border-top: 0; }
 .client-card .meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
-.client-card .signin-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.client-card .envs { display: flex; gap: 4px; margin-top: 6px; }
+.client-link { border: 0; background: none; padding: 0; font: inherit; font-size: 15px; font-weight: 600; color: var(--accent); cursor: pointer; text-align: left; }
+.client-link:hover { text-decoration: underline; }
+.chip { display: inline-block; font-size: 12px; font-weight: 600; padding: 3px 10px; border-radius: 12px; background: #e8ebf1; color: var(--muted); white-space: nowrap; }
+.chip.ok { background: #e3f5ea; color: var(--pass); } .chip.off { background: #fdecec; color: var(--fail); } .chip.part { background: #fff3dc; color: var(--warn); }
+.crumb { border: 0; background: none; padding: 0; color: var(--accent); font: inherit; cursor: pointer; }
+.crumb:hover { text-decoration: underline; }
+.crumb-sep { color: var(--muted); margin: 0 8px; font-weight: 400; }
+.table td.nowrap { white-space: nowrap; }
+.detail-bar { align-items: center; max-width: 1100px; }
+.detail-bar .spacer { flex: 1; }
+main .tiles { max-width: 1100px; margin-bottom: 16px; }
+.kv { display: grid; grid-template-columns: 180px 1fr; gap: 6px 14px; margin: 8px 0 14px; font-size: 13px; }
+.kv dt { color: var(--muted); } .kv dd { margin: 0; word-break: break-all; }
+.pick-row { display: grid; grid-template-columns: 1fr auto auto; gap: 12px; align-items: center; padding: 9px 12px; border-top: 1px solid var(--line); }
+.pick-row small { display: block; color: var(--muted); font-size: 12px; }
+.targets, .picker { border: 1px solid var(--line); border-radius: 8px; }
+.targets .pick-row:first-child, .picker .pick-row:first-child { border-top: 0; }
+.table-wrap { overflow-x: auto; }
+.table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.table th { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); font-weight: 600; padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.table td { padding: 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+.table tr:last-child td { border-bottom: 0; }
+.table td.strong { font-weight: 600; } .table td small { display: block; font-weight: 400; color: var(--muted); }
+.table td.mono { font-family: Consolas, "SF Mono", monospace; font-size: 12px; color: var(--muted); max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.table td.actions { display: table-cell; text-align: right; white-space: nowrap; } .table td.actions > * { margin-left: 6px; }
+.table .dot { display: inline-block; }
 .form { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; margin-bottom: 16px; max-width: 1100px; }
 .form h2 { font-size: 15px; margin: 0 0 4px; }
 .form .help { color: var(--muted); margin: 0 0 12px; font-size: 13px; }
@@ -2760,7 +2788,7 @@ function uiBrowserApp() {
   const state = {
     clients: [], problems: [], folder: "", draft: null, draftOriginal: null, draftError: "", demo: null, realView: "",
     accounts: [], resources: [], favorites: new Set(),
-    account: "", view: "favorites", search: "", health: {},
+    account: "", clientPick: "", view: "favorites", search: "", health: {}, detail: "",
   };
   // Headings in list order: servers, then databases, then clusters.
   const TYPE_LABEL = { ec2: "EC2 instances", "azure-vm": "Azure VMs", "gcp-vm": "Google Cloud VMs",
@@ -2768,7 +2796,7 @@ function uiBrowserApp() {
     eks: "EKS clusters", aks: "AKS clusters", gke: "GKE clusters" };
   const KINDS = { servers: ["ec2", "azure-vm", "gcp-vm"], databases: ["rds", "azure-db", "gcp-db"], kubernetes: ["eks", "aks", "gke"] };
   const VIEW_TITLE = { favorites: "Favorites", servers: "Servers", databases: "Databases", kubernetes: "Kubernetes clusters", all: "All resources",
-    clients: "Clients", edit: "Client profile", overview: "Overview", terminal: "Terminal" };
+    clients: "Clients", client: "Client", edit: "Client profile", overview: "Overview", terminal: "Terminal" };
   const ENVS = ["dev", "test", "uat", "staging", "prod"];
   const CLOUD_LABEL = { aws: "AWS", azure: "Azure", gcp: "Google Cloud" };
   const TYPES_BY_CLOUD = { aws: ["ec2", "rds", "eks"], azure: ["azure-vm", "azure-db", "aks"], gcp: ["gcp-vm", "gcp-db", "gke"] };
@@ -2832,6 +2860,7 @@ function uiBrowserApp() {
     const q = state.search.trim().toLowerCase();
     return state.resources.filter((r) => {
       if (state.account && r.account !== state.account) return false;
+      if (state.clientPick && r.client !== state.clientPick) return false;
       if (state.view === "favorites" && !state.favorites.has(key(r))) return false;
       if (KINDS[state.view] && !KINDS[state.view].includes(r.res.type)) return false;
       if (q && ![r.res.name, r.account, r.client, r.res.group, describe(r.res)].join(" ").toLowerCase().includes(q)) return false;
@@ -2840,7 +2869,7 @@ function uiBrowserApp() {
   }
 
   function updateCounts() {
-    const inAccount = state.resources.filter((r) => !state.account || r.account === state.account);
+    const inAccount = state.resources.filter((r) => (!state.account || r.account === state.account) && (!state.clientPick || r.client === state.clientPick));
     const counts = { favorites: inAccount.filter((r) => state.favorites.has(key(r))).length, all: inAccount.length };
     for (const k of Object.keys(KINDS)) counts[k] = inAccount.filter((r) => KINDS[k].includes(r.res.type)).length;
     counts.clients = state.clients.length;
@@ -2860,19 +2889,20 @@ function uiBrowserApp() {
       $("prod-banner").hidden = true;
       return renderOverview();
     }
-    const navView = state.view === "edit" ? "clients" : state.view;
+    const navView = state.view === "edit" || state.view === "client" ? "clients" : state.view;
     for (const b of document.querySelectorAll(".nav")) b.classList.toggle("active", b.dataset.view === navView);
-    $("search").disabled = ["clients", "edit", "terminal"].includes(state.view);
+    $("search").disabled = ["clients", "client", "edit", "terminal"].includes(state.view);
     if (state.view === "terminal") {
       $("empty").hidden = true;
       $("prod-banner").hidden = true;
       return renderTerminal();
     }
-    if (state.view === "clients" || state.view === "edit") {
+    if (state.view === "clients" || state.view === "client" || state.view === "edit") {
       $("empty").hidden = true;
+      $("prod-banner").hidden = true;
       const counts = document.querySelector('[data-count="clients"]');
       if (counts) counts.textContent = state.clients.length || "";
-      return state.view === "clients" ? renderClients() : renderEditor();
+      return state.view === "clients" ? renderClients() : state.view === "client" ? renderClientDetail() : renderEditor();
     }
     if (!state.clients.length) {
       $("empty").hidden = true;
@@ -2935,7 +2965,7 @@ function uiBrowserApp() {
 
   // Shows a dialog. onOk receives the typed value and may throw to keep the
   // dialog open with an error.
-  function modal({ title, text, input, area, placeholder, okLabel, onOk, body, wide }) {
+  function modal({ title, text, input, area, placeholder, okLabel, onOk, body, wide, noOk }) {
     $("modal-title").textContent = title;
     $("modal-body").replaceChildren(...(body ? [body] : []));
     document.querySelector(".modal-box").classList.toggle("wide", !!wide);
@@ -2947,6 +2977,8 @@ function uiBrowserApp() {
     for (const f of [$("modal-input"), $("modal-area")]) { f.value = ""; f.placeholder = placeholder || ""; }
     $("modal-error").hidden = true;
     $("modal-ok").textContent = okLabel || "OK";
+    $("modal-ok").hidden = !!noOk;
+    $("modal-cancel").textContent = noOk ? "Close" : "Cancel";
     $("modal").hidden = false;
     if (field) field.focus();
     const close = () => { $("modal").hidden = true; $("modal-ok").onclick = null; $("modal-file").hidden = true; };
@@ -3033,12 +3065,23 @@ function uiBrowserApp() {
         const who = await api("/api/whoami", { method: "POST", body: { account: name } });
         if (who.ok) {
           if (name === state.account) refreshSignIn();
+          afterSignIn(name);
           return toast("Signed in to " + name + ".");
         }
       } catch { /* try again */ }
       setTimeout(tick, 5000);
     };
     setTimeout(tick, 5000);
+  }
+
+  // A sign-in changes the status of the account, and for org SSO of every
+  // SSO account of the same client.
+  function afterSignIn(name) {
+    const entry = state.accounts.find((a) => a.account.name === name);
+    const c = entry && state.clients.find((x) => x.client === entry.client);
+    const names = c && signinOf(c, entry.account) === "sso" ? ssoAccountsOf(c).map((a) => a.name) : [name];
+    forgetSignIn(names);
+    if (state.view === "clients" || state.view === "client") render();
   }
 
   // Signs in to one account: a paste box for STS clients, otherwise a
@@ -3060,6 +3103,7 @@ function uiBrowserApp() {
           const who = await api("/api/credentials", { method: "POST", body: { account: name, text } });
           toast("Signed in as " + who.arn);
           refreshSignIn();
+          afterSignIn(name);
         },
       });
       return;
@@ -3204,6 +3248,98 @@ function uiBrowserApp() {
         } }, "Save"))));
   }
 
+  // ---- Clients list and client detail ----
+
+  const SIGNIN_LABEL = { sso: "Org SSO", sts: "Pasted STS", azure: "Azure sign-in (az)", gcp: "Google sign-in (gcloud)" };
+  const signinKind = (c, a) => cloudOf(a) === "aws" ? (signinOf(c, a) || "sso") : cloudOf(a);
+  const TYPE_SHORT = { ec2: "EC2", rds: "RDS", eks: "EKS", "azure-vm": "Azure VM", "azure-db": "Azure DB", aks: "AKS", "gcp-vm": "GCP VM", "gcp-db": "Cloud SQL", gke: "GKE" };
+  const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
+  const accountIdOf = (a) => ({ aws: a.id, azure: a.subscription, gcp: a.project }[cloudOf(a)] || "");
+
+  // How a resource is reached, in words.
+  function connectionOf(res, a) {
+    const rdp = res.os === "windows" ? " (Remote Desktop)" : "";
+    if (res.type === "ec2") return "SSM Session Manager" + rdp;
+    if (res.type === "rds" || res.type === "eks") return res.mode === "ssm-forward" ? "SSM forward via " + (res.via || "?") : "Direct (private network)";
+    if (res.type === "azure-vm") return "Azure Bastion" + (a && a.bastion ? " " + a.bastion : " (not set)") + rdp;
+    if (res.type === "gcp-vm") return "IAP tunnel" + rdp;
+    if (res.type === "azure-db") return "Private endpoint";
+    if (res.type === "gcp-db") return "Private IP";
+    return "Direct (private network)";
+  }
+
+  // Sign-in status per account: { ok, who, reason, at }. Checked when a
+  // Clients page shows, and again after a sign-in.
+  const signinState = {};
+  async function checkAccounts(names, force) {
+    const todo = names.filter((n) => force || !signinState[n] || (!signinState[n].checking && Date.now() - signinState[n].at > 60000));
+    if (!todo.length) return;
+    for (const n of todo) signinState[n] = { ...(signinState[n] || {}), checking: true, at: Date.now() };
+    await Promise.all(todo.map(async (n) => {
+      let s;
+      if (state.demo) {
+        const entry = state.accounts.find((a) => a.account.name === n);
+        s = entry && entry.account.signin === "sts" ? { ok: false, reason: "credentials expired" } : { ok: true, who: (entry && entry.account.role ? entry.account.role + "/" : "") + "you@company.com" };
+      } else {
+        try {
+          const who = await api("/api/whoami", { method: "POST", body: { account: n } });
+          s = who.ok ? { ok: true, who: who.arn.split("/").slice(-2).join("/") } : { ok: false, reason: who.reason };
+        } catch (e) {
+          s = { ok: false, reason: e.message };
+        }
+      }
+      signinState[n] = { ...s, at: Date.now() };
+    }));
+    if (state.view === "clients" || state.view === "client") render();
+  }
+  function forgetSignIn(names) { for (const n of names) delete signinState[n]; }
+
+  function statusChip(names) {
+    const known = names.map((n) => signinState[n]).filter((s) => s && s.ok !== undefined);
+    if (!names.length) return el("span", { class: "chip" }, "No accounts");
+    if (known.length < names.length) return el("span", { class: "chip" }, "Checking sign-in\u2026");
+    const ok = known.filter((s) => s.ok).length;
+    if (ok === names.length) return el("span", { class: "chip ok" }, names.length === 1 ? "Signed in" : "Signed in \u00b7 all " + names.length);
+    if (!ok) return el("span", { class: "chip off" }, "Not signed in");
+    return el("span", { class: "chip part" }, "Signed in \u00b7 " + ok + " of " + names.length);
+  }
+
+  // The separate sign-ins a client needs: one for its org SSO (covering
+  // every SSO account), then one per pasted-STS, Azure or GCP account.
+  function signInTargets(c) {
+    const targets = [];
+    const sso = ssoAccountsOf(c);
+    if (sso.length) targets.push({ label: "Org SSO", sub: plural(sso.length, "account") + ": " + sso.map((a) => a.name).join(", "), accounts: sso.map((a) => a.name), run: () => signIn(sso[0].name) });
+    for (const a of c.accounts.filter((x) => signinKind(c, x) !== "sso")) {
+      targets.push({ label: a.name, sub: SIGNIN_LABEL[signinKind(c, a)], accounts: [a.name], run: () => signIn(a.name) });
+    }
+    return targets;
+  }
+
+  function clientSignIn(c) {
+    const targets = signInTargets(c);
+    if (!targets.length) return toast("Add an account to " + c.client + " first.", true);
+    if (targets.length === 1) return targets[0].run();
+    const box = el("div", { class: "picker" });
+    for (const t of targets) {
+      const s = t.accounts.map((n) => signinState[n]);
+      const done = s.every((x) => x && x.ok);
+      box.append(el("div", { class: "pick-row" },
+        el("div", null, el("div", { class: "name" }, t.label), el("small", null, t.sub)),
+        statusChip(t.accounts),
+        el("button", { class: "btn small" + (done ? "" : " primary"), onclick: () => { $("modal").hidden = true; t.run(); } }, done ? "Sign in again" : "Sign in")));
+    }
+    modal({ title: "Sign in to " + c.client, text: "This client needs " + targets.length + " separate sign-ins. Pick one.", body: box, noOk: true });
+  }
+
+  function openClient(name) {
+    state.detail = name;
+    pickClient(name);
+    state.view = "client";
+    window.scrollTo(0, 0);
+    render();
+  }
+
   function renderClients() {
     const groups = $("groups");
     groups.replaceChildren(el("div", { class: "toolbar" },
@@ -3219,30 +3355,149 @@ function uiBrowserApp() {
     }
     const list = el("div", { class: "list" });
     for (const c of state.clients) {
+      const names = c.accounts.map((a) => a.name);
+      const methods = [...new Set(c.accounts.map((a) => SIGNIN_LABEL[signinKind(c, a)]))];
+      const envs = [...new Set(c.accounts.map((a) => a.env).filter(Boolean))];
       list.append(el("div", { class: "client-card" },
         el("div", null,
-          el("div", { class: "name" }, c.client),
+          el("button", { class: "client-link", title: "Open " + c.client, onclick: () => openClient(c.client) }, c.client),
           el("div", { class: "meta" }, [
-            [...new Set(c.accounts.map(cloudOf))].map((cl) => cl === "aws"
-              ? "AWS (" + [...new Set(c.accounts.map((a) => signinOf(c, a)).filter(Boolean))].sort().map((m) => m === "sso" ? "org SSO" : "pasted STS").join(" + ") + ")"
-              : CLOUD_LABEL[cl]).join(", "),
-            c.accounts.length + " account" + (c.accounts.length === 1 ? "" : "s"),
-            c.resources.length + " resource" + (c.resources.length === 1 ? "" : "s"),
-            c.file,
-          ].join(" · ")),
-          // One org SSO per client: a single Sign in covers every SSO
-          // account. Pasted-STS, Azure and GCP accounts sign in one by one.
-          c.accounts.length ? el("div", { class: "signin-row" },
-            ssoAccountsOf(c).length ? el("button", { class: "btn small", title: "One SSO sign-in for " + ssoAccountsOf(c).map((a) => a.name).join(", ") + (c.sso ? " (" + c.sso.start_url + ")" : ""),
-              onclick: () => signIn(ssoAccountsOf(c)[0].name) }, "Sign in with SSO (" + ssoAccountsOf(c).length + " account" + (ssoAccountsOf(c).length === 1 ? "" : "s") + ")") : null,
-            ...c.accounts.filter((a) => signinOf(c, a) !== "sso").map((a) =>
-              el("button", { class: "btn small", title: "Sign in to " + a.name, onclick: () => signIn(a.name) }, "Sign in: " + a.name))) : null),
+            [...new Set(c.accounts.map((a) => CLOUD_LABEL[cloudOf(a)]))].join(", ") || "No cloud yet",
+            plural(c.accounts.length, "account"),
+            plural(c.resources.length, "resource"),
+          ].join(" \u00b7 ")),
+          el("div", { class: "meta" }, "Sign-in: " + (methods.join(" + ") || "none")),
+          envs.length ? el("div", { class: "envs" }, ...envs.map((e) => el("span", { class: "badge" + (e === "prod" || e === "production" ? " prod" : "") }, e))) : null),
+        statusChip(names),
         el("div", { class: "actions" },
+          el("button", { class: "btn primary", title: signInTargets(c).map((t) => t.label + " (" + t.sub + ")").join("\n"), onclick: () => clientSignIn(c) }, "Sign in"),
+          el("button", { class: "btn", onclick: () => openClient(c.client) }, "Details"),
           el("button", { class: "btn", onclick: () => editClient(c.client) }, "Edit"),
           el("button", { class: "btn danger", onclick: () => deleteClient(c.client) }, "Delete"))));
     }
     groups.append(list);
-    groups.append(el("p", { class: "empty" }, "Profiles are saved as YAML files in " + state.folder));
+    groups.append(el("p", { class: "empty" }, "Click a client's name to see its sign-in, accounts and resources. Profiles are saved as YAML files in " + state.folder));
+    checkAccounts(state.clients.flatMap((c) => c.accounts.map((a) => a.name)));
+  }
+
+  function renderClientDetail() {
+    const groups = $("groups");
+    const c = state.clients.find((x) => x.client === state.detail);
+    if (!c) { state.view = "clients"; return render(); }
+    $("view-title").replaceChildren(el("button", { class: "crumb", onclick: () => { state.view = "clients"; render(); } }, "Clients"), el("span", { class: "crumb-sep" }, "/"), c.client);
+    const names = c.accounts.map((a) => a.name);
+    const ok = names.filter((n) => signinState[n] && signinState[n].ok).length;
+    const prodCount = c.accounts.filter(isProd).length;
+
+    groups.replaceChildren(
+      el("div", { class: "toolbar detail-bar" },
+        statusChip(names),
+        el("span", { class: "spacer" }),
+        el("button", { class: "btn primary", onclick: () => clientSignIn(c) }, "Sign in"),
+        el("button", { class: "btn", onclick: () => editClient(c.client) }, "Edit client"),
+        el("button", { class: "btn danger", onclick: () => deleteClient(c.client) }, "Delete")),
+      el("div", { class: "tiles" },
+        tile("Accounts", c.accounts.length, [...new Set(c.accounts.map((a) => CLOUD_LABEL[cloudOf(a)]))].join(", ")),
+        tile("Resources", c.resources.length, Object.keys(KINDS).map((k) => c.resources.filter((r) => KINDS[k].includes(r.type)).length + " " + k).join(", ")),
+        tile("Signed in", ok + " / " + names.length, ok === names.length && names.length ? "all accounts ready" : "use Sign in", ok === names.length && names.length ? "good" : "bad"),
+        tile("Production", prodCount, prodCount ? "ask for a reason on connect" : "no prod accounts")));
+
+    // Sign-in method
+    const signin = el("div", { class: "form" }, el("h2", null, "Sign-in"));
+    const kv = el("dl", { class: "kv" });
+    const row = (k, v) => kv.append(el("dt", null, k), el("dd", null, v));
+    const sso = ssoAccountsOf(c);
+    if (c.accounts.some((a) => cloudOf(a) === "aws")) row("Default AWS sign-in", c.auth === "sts" ? "Pasted STS credentials" : "Org SSO (IAM Identity Center)");
+    if (sso.length) {
+      row("SSO start URL", c.sso ? c.sso.start_url : "not set");
+      row("SSO region", c.sso ? c.sso.region : "not set");
+      row("Uses org SSO", sso.map((a) => a.name).join(", ") + "  (one sign-in covers all)");
+    }
+    const sts = c.accounts.filter((a) => signinKind(c, a) === "sts");
+    if (sts.length) row("Uses pasted STS", sts.map((a) => a.name).join(", ") + "  (paste credentials per account)");
+    const az = c.accounts.filter((a) => cloudOf(a) === "azure");
+    if (az.length) row("Azure (az)", az.map((a) => a.name + (a.tenant ? " \u00b7 tenant " + a.tenant : "")).join(", "));
+    const gc = c.accounts.filter((a) => cloudOf(a) === "gcp");
+    if (gc.length) row("Google Cloud (gcloud)", gc.map((a) => a.name).join(", "));
+    row("Profile file", (state.folder ? state.folder.replace(/[\\/]+$/, "") + (state.folder.includes("\\") ? "\\" : "/") : "") + c.file);
+    signin.append(kv);
+    const targets = el("div", { class: "targets" });
+    for (const t of signInTargets(c)) {
+      targets.append(el("div", { class: "pick-row" },
+        el("div", null, el("div", { class: "name" }, t.label), el("small", null, t.sub)),
+        statusChip(t.accounts),
+        el("button", { class: "btn small", onclick: t.run }, t.accounts.every((n) => signinState[n] && signinState[n].ok) ? "Sign in again" : "Sign in")));
+    }
+    signin.append(targets);
+    groups.append(signin);
+
+    // Accounts
+    const acc = el("div", { class: "form" }, el("h2", null, "Accounts"));
+    const at = el("table", { class: "table" }, el("thead", null, el("tr", null,
+      ...["Account", "Region / tenant", "Sign-in and role", "Bastion", "Status", ""].map((h) => el("th", null, h)))));
+    const atb = el("tbody");
+    for (const a of c.accounts) {
+      const s = signinState[a.name];
+      atb.append(el("tr", null,
+        el("td", { class: "strong nowrap" }, a.name, " ", el("span", { class: "badge" + (isProd(a) ? " prod" : "") }, a.env || "-"),
+          el("small", null, CLOUD_LABEL[cloudOf(a)] + " \u00b7 " + (accountIdOf(a) || "no ID"))),
+        el("td", null, cloudOf(a) === "aws" ? a.region : cloudOf(a) === "azure" ? (a.tenant || "") : ""),
+        el("td", null, SIGNIN_LABEL[signinKind(c, a)], a.role ? el("small", null, "Role " + a.role) : null),
+        el("td", { class: "mono" }, cloudOf(a) === "azure" ? [a.bastion, a.bastion_group].filter(Boolean).join(" in ") : a.bastion || ""),
+        el("td", { title: s && !s.ok ? s.reason || "" : s && s.who || "" }, !s || s.ok === undefined ? el("span", { class: "chip" }, "Checking\u2026")
+          : s.ok ? el("span", { class: "chip ok" }, "Signed in") : el("span", { class: "chip off" }, "Not signed in")),
+        el("td", { class: "actions" },
+          el("button", { class: "btn small", onclick: () => signIn(a.name) }, s && s.ok ? "Sign in again" : "Sign in"),
+          el("button", { class: "btn small", title: "Check tools, network and sign-in for " + a.name, onclick: () => runDoctor(a.name) }, "Diagnose"),
+          el("button", { class: "btn small", title: "Find servers, databases and clusters in " + a.name, onclick: () => discoverFromDetail(c, a) }, "Discover"))));
+    }
+    at.append(atb);
+    acc.append(c.accounts.length ? el("div", { class: "table-wrap" }, at) : el("p", { class: "empty" }, "No accounts yet. Use Edit client to add one."));
+    groups.append(acc);
+
+    // Resources
+    const res = el("div", { class: "form" }, el("h2", null, "Resources"));
+    const rt = el("table", { class: "table" }, el("thead", null, el("tr", null,
+      ...["", "Name", "Type", "Account", "Connection", "Target", ""].map((h) => el("th", null, h)))));
+    const rtb = el("tbody");
+    const order = Object.keys(TYPE_LABEL);
+    const sorted = c.resources.slice().sort((x, y) => order.indexOf(x.type) - order.indexOf(y.type) || x.account.localeCompare(y.account) || x.name.localeCompare(y.name));
+    for (const r of sorted) {
+      const a = c.accounts.find((x) => x.name === r.account);
+      const row = { client: c.client, account: r.account, res: r };
+      const k = key(row);
+      const fav = state.favorites.has(k);
+      rtb.append(el("tr", null,
+        el("td", null, el("span", { class: "dot " + (state.health[k] || ""), title: state.health[k] ? "Last doctor result: " + state.health[k] : "Not checked yet" })),
+        el("td", { class: "strong nowrap" }, r.name, r.group ? el("small", null, r.group) : null),
+        el("td", { class: "nowrap" }, TYPE_SHORT[r.type] || r.type),
+        el("td", { class: "nowrap" }, r.account, " ", el("span", { class: "badge" + (a && isProd(a) ? " prod" : "") }, (a && a.env) || "-")),
+        el("td", null, connectionOf(r, a)),
+        el("td", { class: "mono", title: describe(r) }, describe(r)),
+        el("td", { class: "actions" },
+          el("button", { class: "star" + (fav ? " on" : ""), title: fav ? "Remove from favorites" : "Add to favorites", "aria-pressed": fav ? "true" : "false",
+            onclick: () => toggleFavorite(k) }, fav ? "\u2605" : "\u2606"),
+          el("button", { class: "btn small", onclick: () => runDoctor(r.account, r.name) }, "Diagnose"),
+          el("button", { class: "btn small primary", onclick: () => connect(row) }, connectLabel(r)))));
+    }
+    rt.append(rtb);
+    res.append(c.resources.length ? el("div", { class: "table-wrap" }, rt)
+      : el("p", { class: "empty" }, "No resources yet. Use Discover on an account, or Edit client to add them."));
+    groups.append(res);
+    checkAccounts(names);
+  }
+
+  function tile(label, value, sub, mood) {
+    return el("div", { class: "tile" + (mood ? " " + mood : "") }, el("div", { class: "tile-label" }, label), el("div", { class: "tile-value" }, String(value)), el("div", { class: "tile-sub" }, sub));
+  }
+
+  // Discover from the detail page: open the editor and run Discover there,
+  // so the found resources can be reviewed before saving.
+  function discoverFromDetail(c, a) {
+    if (state.demo) return toast("Sample: in real use Discover lists this account's servers, databases and clusters to add.");
+    editClient(c.client);
+    const d = draftAccount(a.name);
+    if (d) discoverInto(d);
   }
 
   function editClient(name) {
@@ -3422,7 +3677,10 @@ function uiBrowserApp() {
 
     groups.append(el("div", { class: "form-actions" },
       el("button", { class: "btn primary", onclick: saveDraft }, "Save client"),
-      el("button", { class: "btn", onclick: () => { state.view = "clients"; render(); } }, "Cancel")));
+      el("button", { class: "btn", onclick: () => {
+        if (state.draftOriginal) { state.detail = state.draftOriginal; state.view = "client"; } else state.view = "clients";
+        render();
+      } }, "Cancel")));
   }
 
   async function discoverInto(a) {
@@ -3519,10 +3777,13 @@ function uiBrowserApp() {
       const first = state.accounts.find((a) => a.client === out.client);
       if (first && !state.accounts.some((a) => a.client === out.client && a.account.name === state.account)) {
         state.account = first.account.name;
-        $("account").value = state.account;
       }
+      state.clientPick = out.client;
+      fillPickers();
       toast("Saved client " + out.client + ". Use Sign in to connect to its accounts.");
-      state.view = "clients";
+      forgetSignIn(state.accounts.filter((a) => a.client === out.client).map((a) => a.account.name));
+      state.detail = out.client;
+      state.view = "client";
       render();
       refreshSignIn();
     } catch (e) {
@@ -3852,6 +4113,8 @@ function uiBrowserApp() {
   }
 
   function setDemo(on) {
+    for (const n of Object.keys(signinState)) delete signinState[n];
+    state.clientPick = "";
     if (on) {
       state.demo = demoData();
       state.realView = state.view;
@@ -3890,15 +4153,34 @@ function uiBrowserApp() {
     $("error").hidden = !msg;
   }
 
+  // The top bar's client and account pickers. Picking a client limits the
+  // account list and every resource view to that client.
+  function fillPickers() {
+    if (state.clientPick && !state.clients.some((c) => c.client === state.clientPick)) state.clientPick = "";
+    if (state.account && state.clientPick && !state.accounts.some((a) => a.client === state.clientPick && a.account.name === state.account)) state.account = "";
+    const cs = $("client");
+    cs.replaceChildren(el("option", { value: "" }, "All clients"), ...state.clients.map((c) => el("option", { value: c.client }, c.client)));
+    cs.value = state.clientPick;
+    const sel = $("account");
+    sel.replaceChildren(el("option", { value: "" }, state.clientPick ? "All " + state.clientPick + " accounts" : "All accounts"));
+    for (const { client, account } of state.accounts) {
+      if (state.clientPick && client !== state.clientPick) continue;
+      sel.append(el("option", { value: account.name }, (state.clientPick ? "" : client + " \u00b7 ") + account.name + " (" + (account.env || "no env") + ", " + whereOf(account) + ")"));
+    }
+    sel.value = state.account;
+  }
+
+  function pickClient(name) {
+    if (state.clientPick === name) return;
+    state.clientPick = name;
+    fillPickers();
+    refreshSignIn();
+  }
+
   async function load() {
     if (state.demo) {
       loadDemo();
-      const sel = $("account");
-      sel.replaceChildren(el("option", { value: "" }, "All accounts"));
-      for (const { client, account } of state.accounts) {
-        sel.append(el("option", { value: account.name }, client + " \u00b7 " + account.name + " (" + account.env + ", " + whereOf(account) + ")"));
-      }
-      sel.value = state.account;
+      fillPickers();
       showError("");
       render();
       return;
@@ -3921,12 +4203,7 @@ function uiBrowserApp() {
       state.favorites = new Set(favs);
       if (!state.favorites.size && state.view === "favorites") state.view = "all";
       if (state.account && !state.accounts.some((a) => a.account.name === state.account)) state.account = "";
-      const sel = $("account");
-      sel.replaceChildren(el("option", { value: "" }, "All accounts"));
-      for (const { client, account } of state.accounts) {
-        sel.append(el("option", { value: account.name }, client + " \u00b7 " + account.name + " (" + (account.env || "no env") + ", " + whereOf(account) + ")"));
-      }
-      sel.value = state.account;
+      fillPickers();
       render();
       refreshSignIn();
     } catch (e) {
@@ -3935,7 +4212,20 @@ function uiBrowserApp() {
   }
 
   for (const b of document.querySelectorAll(".nav[data-view]")) b.addEventListener("click", () => { state.view = b.dataset.view; render(); });
-  $("account").addEventListener("change", (e) => { state.account = e.target.value; render(); refreshSignIn(); });
+  $("account").addEventListener("change", (e) => {
+    state.account = e.target.value;
+    const entry = state.accounts.find((a) => a.account.name === state.account);
+    if (entry && !state.clientPick) { state.clientPick = entry.client; fillPickers(); }
+    render();
+    refreshSignIn();
+  });
+  $("client").addEventListener("change", (e) => {
+    pickClient(e.target.value);
+    // On a client's page, picking another client opens that one.
+    if (state.view === "client" && state.clientPick) state.detail = state.clientPick;
+    if (state.view === "client" && !state.clientPick) state.view = "clients";
+    render();
+  });
   $("signin").addEventListener("click", signIn);
   $("demo-toggle").addEventListener("click", () => setDemo(!state.demo));
   $("demo-exit").addEventListener("click", () => setDemo(false));
@@ -4267,7 +4557,7 @@ async function main(argv, io) {
 module.exports = {
   VERSION, parseYaml, YamlError, parseClient, validateClient, ValidationError, loadClientFile, loadClientDir,
   findAccount, findResource, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, isPrivateIP,
-  doctor, formatReport, createUIHandler, startUI, saveFavorites, loadFavorites, main, UI_SCRIPT,
+  doctor, formatReport, createUIHandler, startUI, saveFavorites, loadFavorites, main, UI_SCRIPT, UI_HTML,
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
   kubeCommand, kubeconfigFor, discover, toResourceName, planShell, planTerminal, loadSettings, saveSettings, settingsView, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
   parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,
