@@ -45,7 +45,10 @@ only by them):
   adds no permissions and works with read-only roles plus the session
   permissions below.
 - The optional local web UI listens only on `127.0.0.1`, needs a random
-  per-launch token, and rejects other hosts and cross-site requests.
+  per-launch token, and rejects other hosts and cross-site requests. The
+  token is swapped for an HttpOnly, SameSite=Strict browser-session cookie
+  whose key is kept in `<home>/state/ui-session.key` (owner-only), so an
+  open tab survives a UI restart; `ui --new-session` rotates it.
 
 **Permissions to grant** (least privilege)
 - AWS: `ssm:StartSession` on the instances and port-forward documents,

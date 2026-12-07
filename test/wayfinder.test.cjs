@@ -1682,3 +1682,82 @@ test("resource lists group by Group by default, with a toggle to group by type",
   assert.match(w.UI_SCRIPT, /localStorage\.getItem\("wayfinder\.groupBy"\) === "type" \? "type" : "group"/);
   assert.match(w.UI_SCRIPT, /k \|\| "Ungrouped"/);
 });
+
+// ---------- restart: an open tab reconnects instead of a new tab ----------
+
+test("ui session key survives restarts and can be renewed", () => {
+  const home = tmp();
+  const k1 = w.loadUiSessionKey(home);
+  assert.match(k1, /^[0-9a-f]{64}$/);
+  assert.equal(w.loadUiSessionKey(home), k1);
+  if (process.platform !== "win32") assert.equal(fs.statSync(path.join(home, "state", "ui-session.key")).mode & 0o077, 0);
+  assert.notEqual(w.loadUiSessionKey(home, true), k1);
+});
+
+function get(port, p, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const r = http.request({ host: "127.0.0.1", port, method: "GET", path: p, headers: { Host: `127.0.0.1:${port}`, ...headers } }, (res) => {
+      let data = "";
+      res.on("data", (c) => { data += c; });
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
+    });
+    r.on("error", reject);
+    r.end();
+  });
+}
+
+async function runUi(home, ping) {
+  const port = 39000 + Math.floor(Math.random() * 2000);
+  const opened = [];
+  let server;
+  let out = "";
+  const io = { out: (s) => { out += s; }, err: (s) => { out += s; }, getenv: (k) => (k === "WAYFINDER_HOME" ? home : undefined), homedir: () => "/nonexistent",
+    runner: healthy(), net: fakeNet(), openBrowser: (u) => opened.push(u), reconnectWaitMs: 300, onServer: (s) => { server = s; } };
+  const done = w.main(["ui", "--port", String(port)], io);
+  while (!server) await new Promise((r) => setTimeout(r, 10));
+  const r = await ping(port);
+  await new Promise((ok) => setTimeout(ok, 450));
+  server.close();
+  await done;
+  return { opened, out, r };
+}
+
+test("ui restart: an open tab with the old cookie reconnects, so no new tab opens", async () => {
+  const home = cliHome();
+  const key = w.loadUiSessionKey(home);
+  // A tab from before the restart still has the cookie and checks in.
+  let run = await runUi(home, (port) => get(port, "/api/ping", { Cookie: `wayfinder_session=${key}`, "X-Wayfinder-Tab": "1" }));
+  assert.equal(run.r.status, 200);
+  assert.match(JSON.parse(run.r.body).instance, /^[0-9a-f]{16}$/);
+  assert.deepEqual(run.opened, []);
+  assert.match(run.out, /tab reconnected/);
+  // No tab: a new one opens, and its link sets the same session cookie.
+  run = await runUi(home, async (port) => get(port, "/?token=nope"));
+  assert.equal(run.opened.length, 1);
+  // A stale or missing cookie does not count as a tab.
+  run = await runUi(home, (port) => get(port, "/api/ping", { Cookie: "wayfinder_session=old", "X-Wayfinder-Tab": "1" }));
+  assert.equal(run.r.status, 401);
+  assert.equal(run.opened.length, 1);
+});
+
+test("ui link sets the persistent session cookie", async () => {
+  const handler = w.createUIHandler({ port: 9000, token: TOKEN, session: "s".repeat(64), home: cliHome(), version: "t", instance: "i1",
+    deps: { home: tmp(), runner: healthy(), net: fakeNet(), getenv: () => undefined } });
+  const server = http.createServer(handler);
+  await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+  const port = server.address().port;
+  const req = (p, headers) => new Promise((resolve, reject) => {
+    const r = http.request({ host: "127.0.0.1", port, path: p, headers: { Host: "127.0.0.1:9000", ...headers } }, (res) => {
+      let d = ""; res.on("data", (c) => { d += c; }); res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: d }));
+    });
+    r.on("error", reject);
+    r.end();
+  });
+  try {
+    const r = await req(`/?token=${TOKEN}`);
+    assert.equal(r.status, 303);
+    assert.match(r.headers["set-cookie"][0], new RegExp(`wayfinder_session=${"s".repeat(64)}; Path=/; HttpOnly; SameSite=Strict`));
+    assert.equal((await req("/api/ping", { Cookie: `wayfinder_session=${TOKEN}` })).status, 401);
+    assert.equal(JSON.parse((await req("/api/ping", { Cookie: `wayfinder_session=${"s".repeat(64)}` })).body).instance, "i1");
+  } finally { server.close(); }
+});

@@ -242,8 +242,14 @@ node wayfinder.cjs db globex-azure-prod orders-pg   # host and port; Entra ID to
 ```powershell
 node wayfinder.cjs ui                  # http://127.0.0.1:9000, opens your browser
 node wayfinder.cjs ui --port 9100      # if 9000 is taken
-node wayfinder.cjs ui --no-browser     # print the link only
+node wayfinder.cjs ui --no-browser     # print the link only (--no-open works too)
+node wayfinder.cjs ui --new-session    # sign out every open tab
 ```
+
+Restarting the UI doesn't open another tab: a Wayfinder tab that is
+already open shows "Wayfinder is not running" while it's stopped, and
+reloads by itself when you start it again. The UI waits a few seconds for
+such a tab and opens a new one only if none reconnects.
 
 ![Wayfinder UI with the doctor panel](docs/ui-doctor.png)
 
@@ -299,6 +305,11 @@ The UI is local and locked down:
 - It listens on `127.0.0.1` only, never on the network.
 - Each launch prints a one-time link with a random token. The browser swaps
   it for an HttpOnly, SameSite=Strict cookie; nothing works without it.
+  The cookie holds a browser-session key kept in
+  `<home>/state/ui-session.key` (readable only by you), so a tab that is open
+  when the UI restarts stays signed in and reloads. The cookie ends when
+  the browser closes; `ui --new-session` makes a new key and signs out
+  every open tab.
 - Requests must name `127.0.0.1` or `localhost` as the host (blocks DNS
   rebinding), and changes must come from the UI's own origin (blocks
   requests from other tabs).

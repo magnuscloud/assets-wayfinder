@@ -7,7 +7,7 @@
  *   node wayfinder.cjs list [account]
  *   node wayfinder.cjs doctor [--json] <account> [resource]
  *   node wayfinder.cjs validate <file>...
- *   node wayfinder.cjs ui [--port 9000] [--no-browser]
+ *   node wayfinder.cjs ui [--port 9000] [--no-browser] [--new-session]
  *
  * Wayfinder wraps the cloud's own tools (AWS CLI, Session Manager plugin,
  * kubectl). It never stores long-lived keys, never opens inbound ports, and
@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.22.0";
+const VERSION = "0.23.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -2892,6 +2892,11 @@ function createUIHandler(opts) {
   const clientsDir = path.join(opts.home, "clients");
   const favFile = path.join(opts.home, "favorites.json");
   const tokenOK = (v) => !!opts.token && safeEqual(v || "", opts.token);
+  // The cookie holds the browser-session key, which stays the same across
+  // restarts (see loadUiSessionKey) so an open tab keeps working. Without
+  // one (tests), the cookie is the launch token itself.
+  const cookieValue = opts.session || opts.token;
+  const cookieOK = (v) => !!cookieValue && safeEqual(v || "", cookieValue);
 
   function send(res, code, body, type) {
     res.writeHead(code, { ...SECURITY_HEADERS, "Content-Type": type });
@@ -2933,10 +2938,10 @@ function createUIHandler(opts) {
       if (tok && url.pathname === "/") {
         if (!tokenOK(tok)) return text(res, 401, "This link is invalid or from an earlier run. Use the link printed by `node wayfinder.cjs ui`.");
         res.writeHead(303, { ...SECURITY_HEADERS, Location: "/",
-          "Set-Cookie": `${COOKIE}=${opts.token}; Path=/; HttpOnly; SameSite=Strict` });
+          "Set-Cookie": `${COOKIE}=${cookieValue}; Path=/; HttpOnly; SameSite=Strict` });
         return res.end();
       }
-      if (!tokenOK(parseCookies(req.headers.cookie)[COOKIE])) {
+      if (!cookieOK(parseCookies(req.headers.cookie)[COOKIE])) {
         return text(res, 401, "Not signed in to this Wayfinder UI. Open the link printed by `node wayfinder.cjs ui`.");
       }
       if (req.method !== "GET" && req.method !== "HEAD") {
@@ -2945,6 +2950,13 @@ function createUIHandler(opts) {
       }
 
       const route = `${req.method} ${url.pathname}`;
+      // Open tabs ask this every few seconds. A new instance id tells a tab
+      // the server restarted, so it reloads; a tab asking soon after start
+      // means no new browser tab is needed.
+      if (route === "GET /api/ping") {
+        if (req.headers["x-wayfinder-tab"] && opts.onTab) opts.onTab();
+        return json(res, 200, { instance: opts.instance || "", version: opts.version || "" });
+      }
       switch (route) {
         case "GET /":
         case "GET /index.html":
@@ -3110,6 +3122,26 @@ function createUIHandler(opts) {
   };
 }
 
+// The key a browser's session cookie holds. Kept in <home>/state so a tab
+// that is open when the UI restarts stays signed in and can reload itself.
+// Only this user can read it (like the rest of <home>); the cookie stays
+// HttpOnly, SameSite=Strict and ends when the browser closes. `ui
+// --new-session` makes a new key, which signs out every open tab.
+function loadUiSessionKey(home, fresh = false) {
+  const dir = path.join(home, "state");
+  const file = path.join(dir, "ui-session.key");
+  if (!fresh) {
+    try {
+      const k = fs.readFileSync(file, "utf8").trim();
+      if (/^[0-9a-f]{64}$/.test(k)) return k;
+    } catch { /* make one */ }
+  }
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const k = crypto.randomBytes(32).toString("hex");
+  fs.writeFileSync(file, k + "\n", { mode: 0o600 });
+  return k;
+}
+
 function startUI(opts) {
   const server = http.createServer(createUIHandler(opts));
   server.requestTimeout = 180000;
@@ -3164,6 +3196,7 @@ const UI_HTML = `<!DOCTYPE html>
   <button id="doctor-account" class="btn">Run doctor</button>
 </header>
 <div id="toast" class="toast" hidden role="status"></div>
+<div id="conn-banner" class="conn-banner" hidden role="status"></div>
 <div id="modal" class="modal" hidden>
   <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <h2 id="modal-title"></h2>
@@ -3339,6 +3372,7 @@ body.demo .topbar { border-bottom: 3px solid #8b6cf0; }
 .seg-btn.on { background: #e8eefc; color: var(--accent); font-weight: 600; }
 .list-tools { display: flex; justify-content: flex-end; margin: -4px 0 -10px; }
 .form-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.conn-banner { position: fixed; top: 0; left: 0; right: 0; z-index: 30; background: #c27c0e; color: #fff; font-weight: 600; padding: 8px 16px; text-align: center; }
 .via-note { align-self: center; margin-top: 18px; }
 .manage-bar { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; max-width: 1100px; align-items: flex-end; }
 .manage-bar .spacer { flex: 1; }
@@ -5217,6 +5251,33 @@ function uiBrowserApp() {
   $("signin").addEventListener("click", signIn);
   $("demo-toggle").addEventListener("click", () => setDemo(!state.demo));
   setInterval(() => { if (!document.hidden) refreshSessions(); }, 5000);
+  // Keeps in touch with the server: shows a banner while it is stopped and
+  // reloads the page when it is started again (it then answers with a new
+  // instance id). Checks even in a background tab, so a restarted server
+  // finds this tab instead of opening a new one.
+  let instance = "";
+  async function ping() {
+    let r;
+    try { r = await fetch("/api/ping", { headers: { "X-Wayfinder-Tab": "1" }, cache: "no-store" }); } catch { r = null; }
+    const banner = $("conn-banner");
+    if (!r) {
+      banner.textContent = "Wayfinder is not running. Start it again (node wayfinder.cjs ui) and this tab reconnects by itself.";
+      banner.hidden = false;
+      return;
+    }
+    if (r.status === 401) {
+      banner.textContent = "Wayfinder was restarted with a new sign-in. Open the link it printed.";
+      banner.hidden = false;
+      return;
+    }
+    let got = {};
+    try { got = await r.json(); } catch { /* keep going */ }
+    if (instance && got.instance && got.instance !== instance) return location.reload();
+    if (got.instance) instance = got.instance;
+    banner.hidden = true;
+  }
+  ping();
+  setInterval(ping, 1500);
   $("demo-exit").addEventListener("click", () => setDemo(false));
   if (location.hash === "#demo") { state.demo = demoData(); state.view = "overview"; }
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("modal").hidden = true; });
@@ -5248,7 +5309,7 @@ Commands:
   list [account]                   Show accounts and resources from your client files
   doctor [--json] <account> [resource]
                                    Check every step of the connection path
-  ui [--port ${DEFAULT_PORT}] [--no-browser]  Start the local web UI on 127.0.0.1
+  ui [--port ${DEFAULT_PORT}] [--no-browser] [--new-session]  Start the local web UI on 127.0.0.1
   settings [terminal|shell|wsl-distro|kube-prompt|wt-window <choice>]
                                    Show or set the terminal window Connect opens, the shell kube opens,
                                    and (Windows) the WSL distribution for the wsl shell
@@ -5403,25 +5464,38 @@ async function main(argv, io) {
     case "ui": {
       let port = DEFAULT_PORT;
       let browser = true;
+      let fresh = false;
       for (let i = 0; i < args.length; i++) {
         const a = args[i];
-        if (a === "--no-browser") browser = false;
+        if (a === "--no-browser" || a === "--no-open") browser = false;
+        else if (a === "--new-session") fresh = true;
         else if (a === "--port") port = Number(args[++i]);
         else if (a.startsWith("--port=")) port = Number(a.slice(7));
-        else { io.err("usage: node wayfinder.cjs ui [--port 9000] [--no-browser]\n"); return 2; }
+        else { io.err("usage: node wayfinder.cjs ui [--port 9000] [--no-browser] [--new-session]\n"); return 2; }
       }
       if (!Number.isInteger(port) || port < 1 || port > 65535) { io.err("--port must be between 1 and 65535\n"); return 2; }
       const token = crypto.randomBytes(32).toString("hex");
       let server;
+      let tabSeen = false;
       try {
-        server = await startUI({ port, token, home: home(), deps: deps(), version: VERSION });
+        const session = loadUiSessionKey(home(), fresh);
+        server = await startUI({ port, token, session, instance: crypto.randomBytes(8).toString("hex"), onTab: () => { tabSeen = true; },
+          home: home(), deps: deps(), version: VERSION });
       } catch (e) {
         io.err(e.message + "\n");
         return 1;
       }
       const url = `http://127.0.0.1:${port}/?token=${token}`;
       io.out(`Wayfinder UI is running. Open this link (it works only while this window is open):\n\n  ${url}\n\nPress Ctrl+C to stop.\n`);
-      if (browser && io.openBrowser) io.openBrowser(url);
+      // A Wayfinder tab that was open before the restart reconnects and
+      // reloads by itself within a couple of seconds; open a new tab only
+      // if none does.
+      if (browser && io.openBrowser) {
+        setTimeout(() => {
+          if (tabSeen) io.out("An open Wayfinder tab reconnected; it has reloaded.\n");
+          else io.openBrowser(url);
+        }, io.reconnectWaitMs === undefined ? 3500 : io.reconnectWaitMs);
+      }
       if (io.onServer) io.onServer(server, url);
       return new Promise((resolve) => server.on("close", () => resolve(0)));
     }
@@ -5558,7 +5632,7 @@ async function main(argv, io) {
 module.exports = {
   VERSION, parseYaml, YamlError, parseClient, validateClient, ValidationError, loadClientFile, loadClientDir,
   findAccount, findResource, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, isPrivateIP,
-  startSession, listSessions, endSession, readAudit,
+  startSession, listSessions, endSession, readAudit, loadUiSessionKey,
   doctor, formatReport, createUIHandler, startUI, saveFavorites, loadFavorites, main, UI_SCRIPT, UI_HTML,
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
   kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, windowTitle, cleanTitle, KUBE_BASHRC, wslBrowser, WSL_BROWSER_SH, windowFor, wslProfileName, stripJsonComments, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
