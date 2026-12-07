@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.13.0";
+const VERSION = "0.14.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -778,9 +778,13 @@ systemRunner.background = function background(envOverrides, name, args) {
 
 // Opens the chosen shell (see planShell) attached to this terminal, with
 // extra environment. label is a context name shown in the prompt.
-systemRunner.shell = function shell(envOverrides, label, choice = "auto") {
-  const plan = planShell(process.platform, choice, label, findProgram);
-  const env = mergeEnv(process.env, { ...plan.env, ...envOverrides });
+systemRunner.shell = function shell(envOverrides, label, choice = "auto", wslDistro = "") {
+  const plan = planShell(process.platform, choice, label, findProgram, undefined, { wslDistro });
+  for (const [f, text] of Object.entries(plan.files || {})) fs.writeFileSync(f, text, { mode: 0o600 });
+  const extra = { ...plan.env, ...envOverrides };
+  // WSL only receives the variables WSLENV names.
+  if (plan.wsl) extra.WSLENV = wslenvFor(Object.keys(extra).filter((k) => extra[k] !== null && extra[k] !== undefined), process.env.WSLENV);
+  const env = mergeEnv(process.env, extra);
   const file = plan.file;
   const args = plan.args;
   return new Promise((resolve, reject) => {
@@ -1529,7 +1533,8 @@ async function kubeCommand(deps, io, opts, client, account, res) {
     `Type exit to leave${forward ? " and close the tunnel" : ""}.\n\n`);
   let code;
   try {
-    code = await deps.runner.shell({ KUBECONFIG: file, WAYFINDER_CONTEXT: context }, context, opts.shell || loadSettings(deps.home).shell);
+    const settings = loadSettings(deps.home);
+    code = await deps.runner.shell({ KUBECONFIG: file, WAYFINDER_CONTEXT: context }, context, opts.shell || settings.shell, settings.wsl_distro);
   } finally {
     if (tunnel) tunnel.stop();
   }
@@ -1771,7 +1776,8 @@ async function kubeCloud(deps, io, opts, client, account, res) {
   const shellEnv = { KUBECONFIG: file, WAYFINDER_CONTEXT: context };
   for (const k of ["AZURE_CONFIG_DIR", "AZURE_EXTENSION_DIR", "CLOUDSDK_CONFIG", "CLOUDSDK_CORE_PROJECT"]) if (env[k]) shellEnv[k] = env[k];
   if (res.type === "gke") shellEnv.USE_GKE_GCLOUD_AUTH_PLUGIN = "True";
-  const code = await deps.runner.shell(shellEnv, context, opts.shell || loadSettings(deps.home).shell);
+  const settings = loadSettings(deps.home);
+  const code = await deps.runner.shell(shellEnv, context, opts.shell || settings.shell, settings.wsl_distro);
   io.out(`Left ${context}.\n`);
   return code === 0 ? 0 : 1;
 }
@@ -2122,7 +2128,7 @@ const TERMINAL_CHOICES = {
 };
 const SHELL_CHOICES = {
   win32: [["auto", "PowerShell 7 if installed, else Windows PowerShell"], ["pwsh", "PowerShell 7"], ["powershell", "Windows PowerShell 5.1"],
-    ["cmd", "Command Prompt"], ["git-bash", "Git Bash"]],
+    ["cmd", "Command Prompt"], ["git-bash", "Git Bash"], ["wsl", "WSL (bash in a Linux distribution)"]],
   darwin: [["auto", "Your login shell"], ["zsh", "zsh"], ["bash", "bash"]],
   linux: [["auto", "Your login shell"], ["bash", "bash"], ["zsh", "zsh"]],
 };
@@ -2130,7 +2136,9 @@ const platformKey = (p) => (p === "win32" || p === "darwin" ? p : "linux");
 // The environments offered for accounts, in order. prod: connections ask
 // for a reason and are marked production.
 const DEFAULT_ENVIRONMENTS = [{ name: "dev" }, { name: "test" }, { name: "uat" }, { name: "staging" }, { name: "prod", prod: true }];
-const DEFAULT_SETTINGS = { terminal: "auto", shell: "auto", environments: DEFAULT_ENVIRONMENTS };
+const DEFAULT_SETTINGS = { terminal: "auto", shell: "auto", wsl_distro: "", environments: DEFAULT_ENVIRONMENTS };
+// A WSL distribution name as `wsl.exe -l` shows it; "" is the default one.
+const WSL_DISTRO = /^$|^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 function checkEnvironments(list) {
   if (!Array.isArray(list) || !list.length) throw new Error("environments must be a list with at least one entry");
@@ -2151,6 +2159,7 @@ function loadSettings(home) {
   try { v = JSON.parse(fs.readFileSync(path.join(home, "settings.json"), "utf8")); } catch { v = {}; }
   const out = { ...DEFAULT_SETTINGS, ...(isObj(v) ? v : {}) };
   try { out.environments = checkEnvironments(out.environments); } catch { out.environments = DEFAULT_ENVIRONMENTS; }
+  if (typeof out.wsl_distro !== "string" || !WSL_DISTRO.test(out.wsl_distro)) out.wsl_distro = "";
   return out;
 }
 
@@ -2162,6 +2171,11 @@ function saveSettings(home, input, platform = process.platform) {
     const allowed = list[platformKey(platform)].map((c) => c[0]);
     if (!allowed.includes(input[k])) throw new Error(`${k} must be one of: ${allowed.join(", ")}`);
     next[k] = input[k];
+  }
+  if (input.wsl_distro !== undefined) {
+    const d = input.wsl_distro === "default" ? "" : String(input.wsl_distro).trim();
+    if (!WSL_DISTRO.test(d)) throw new Error("wsl_distro must be a WSL distribution name (letters, digits, dot, dash, underscore) or empty for the default");
+    next.wsl_distro = d;
   }
   if (input.environments !== undefined) next.environments = checkEnvironments(input.environments);
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -2178,9 +2192,49 @@ function findGitBash(find, getenv = (k) => process.env[k]) {
   return candidates.find((c) => find.exists(c)) || null;
 }
 
+// The WSL shell. Its startup file reads the engineer's own ~/.bashrc, then
+// makes kubectl, helm, k9s, kubelogin and aws run the Windows programs
+// (through WSL interop) and az and gcloud run through cmd.exe. Those are
+// the tools Wayfinder signed in, and on Windows they reach Wayfinder's
+// tunnels on 127.0.0.1, which Linux tools in WSL 2 usually cannot.
+// `command kubectl` still runs a Linux kubectl if one is installed.
+const WSL_BASHRC = String.raw`# Written by Wayfinder for its WSL shell. Rewritten on every use.
+[ -f ~/.bashrc ] && . ~/.bashrc
+wf_has() { command -v "$1" >/dev/null 2>&1; }
+wf_has kubectl.exe && kubectl() { kubectl.exe "$@"; }
+wf_has helm.exe && helm() { helm.exe "$@"; }
+wf_has k9s.exe && k9s() { k9s.exe "$@"; }
+wf_has kubelogin.exe && kubelogin() { kubelogin.exe "$@"; }
+wf_has aws.exe && aws() { aws.exe "$@"; }
+if wf_has cmd.exe; then
+  az() { ( cd "$WAYFINDER_WINDIR" 2>/dev/null; cmd.exe /d /c az "$@" ); }
+  gcloud() { ( cd "$WAYFINDER_WINDIR" 2>/dev/null; cmd.exe /d /c gcloud "$@" ); }
+fi
+unset -f wf_has
+wf_ctx="${"$"}{WAYFINDER_CONTEXT//[^A-Za-z0-9._-]/}"
+PS1="[$wf_ctx] \w\$ "
+printf '\033]0;wayfinder: %s\007' "$wf_ctx"
+unset wf_ctx
+echo "Wayfinder: kubectl, helm, k9s, kubelogin, aws, az and gcloud here run the Windows tools, so kubectl uses this connection's sign-in and tunnel."
+`;
+
+// Variables a Wayfinder shell gets that hold Windows paths. In WSL they are
+// passed with /p, so WSL sees /mnt/c/... and Windows tools started from WSL
+// get the Windows path back.
+const WSL_PATH_VARS = new Set(["KUBECONFIG", "AZURE_CONFIG_DIR", "AZURE_EXTENSION_DIR", "CLOUDSDK_CONFIG", "WAYFINDER_RCFILE", "WAYFINDER_WINDIR"]);
+
+// The WSLENV value that shares names with WSL (and back with Windows tools
+// started from it), added to any WSLENV already set.
+function wslenvFor(names, existing = "") {
+  const have = new Set(String(existing || "").split(":").filter(Boolean).map((e) => e.split("/")[0]));
+  const add = [...names].filter((n) => !have.has(n)).map((n) => (WSL_PATH_VARS.has(n) ? `${n}/p` : n));
+  return [...String(existing || "").split(":").filter(Boolean), ...add].join(":");
+}
+
 // Works out how to start the chosen shell. find(name) returns a program's
-// path or null; find.exists(path) says whether a file exists.
-function planShell(platform, choice, label, find, getenv = (k) => process.env[k]) {
+// path or null; find.exists(path) says whether a file exists. options.wslDistro
+// picks the WSL distribution ("" for the default one).
+function planShell(platform, choice, label, find, getenv = (k) => process.env[k], options = {}) {
   const safe = String(label).replace(/[^A-Za-z0-9._-]/g, "");
   const ps = (file) => ({ file, args: ["-NoLogo", "-NoExit", "-Command",
     `$host.UI.RawUI.WindowTitle = 'wayfinder: ${safe}'; function global:prompt { '[${safe}] ' + (Get-Location) + '> ' }`], env: {} });
@@ -2195,6 +2249,18 @@ function planShell(platform, choice, label, find, getenv = (k) => process.env[k]
         if (!f) throw new Error("Git Bash was not found (install Git for Windows)");
         // CHERE_INVOKING keeps Git Bash in the current folder.
         return { file: f, args: ["--login", "-i"], env: { CHERE_INVOKING: "1", MSYS2_PATH_TYPE: "inherit" } };
+      }
+      case "wsl": {
+        const f = find("wsl");
+        if (!f) throw new Error("WSL was not found (install it with: wsl --install)");
+        const distro = options.wslDistro || "";
+        if (!WSL_DISTRO.test(distro)) throw new Error(`not a WSL distribution name: ${distro}`);
+        const tmp = getenv("TEMP") || getenv("TMP") || path.win32.join(getenv("LOCALAPPDATA") || "C:\\Windows", "Temp");
+        const rcfile = path.win32.join(tmp, "wayfinder-wsl.bashrc");
+        // The startup file's path arrives in WSL through WSLENV (see
+        // wslenvFor), already translated to WSL's own form.
+        return { file: f, args: [...(distro ? ["--distribution", distro] : []), "--cd", "~", "--exec", "bash", "-c", 'exec bash --rcfile "$WAYFINDER_RCFILE" -i'],
+          env: { WAYFINDER_RCFILE: rcfile, WAYFINDER_WINDIR: tmp }, files: { [rcfile]: WSL_BASHRC }, wsl: true };
       }
       default: { const f = find("pwsh") || find("powershell"); return f ? ps(f) : cmd(); }
     }
@@ -2267,9 +2333,11 @@ findProgram.exists = (p) => { try { return fs.statSync(p).isFile(); } catch { re
 const SAFE_ARG = /^[A-Za-z0-9][A-Za-z0-9._-]*$|^--[a-z-]+$/;
 // Current settings and the choices on this platform, marking programs that
 // are not installed.
-function settingsView(home, platform = process.platform, find = findProgram) {
+function settingsView(home, platform = process.platform, find = findProgram, distros = listWslDistros) {
   const key = platformKey(platform);
+  const wslDistros = key === "win32" && find("wsl") ? distros(find("wsl")) : [];
   const have = (kind, v) => {
+    if (v === "wsl") return wslDistros.length > 0;
     if (v === "auto" || v === "cmd") return true;
     if (v === "git-bash") return !!findGitBash(find);
     if (v === "windows-terminal") return !!find("wt");
@@ -2277,7 +2345,29 @@ function settingsView(home, platform = process.platform, find = findProgram) {
     return !!find(v);
   };
   const list = (kind, choices) => choices[key].map(([value, label]) => ({ value, label, found: have(kind, value) }));
-  return { platform: key, settings: loadSettings(home), terminal: list("terminal", TERMINAL_CHOICES), shell: list("shell", SHELL_CHOICES) };
+  return { platform: key, settings: loadSettings(home), terminal: list("terminal", TERMINAL_CHOICES), shell: list("shell", SHELL_CHOICES), wslDistros };
+}
+
+// Installed WSL distributions, by name. Docker Desktop's internal ones
+// cannot host a shell, so they are left out.
+function parseWslList(buf) {
+  // wsl.exe writes UTF-16 unless WSL_UTF8=1 is set.
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf));
+  const text = b.length > 1 && b.indexOf(0) !== -1 ? b.toString("utf16le") : b.toString("utf8");
+  return text.replace(/^\uFEFF/, "").split(/\r?\n/).map((l) => l.replace(/\0/g, "").trim())
+    .filter((n) => n && WSL_DISTRO.test(n) && !/^docker-desktop/i.test(n));
+}
+
+// Cached for a minute: the UI asks for settings on every page load.
+let wslListCache = { at: 0, list: [] };
+function listWslDistros(wsl) {
+  if (Date.now() - wslListCache.at < 60000) return wslListCache.list;
+  let list = [];
+  try {
+    list = parseWslList(childProcess.execFileSync(wsl, ["--list", "--quiet"], { timeout: 8000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }));
+  } catch { /* WSL not set up */ }
+  wslListCache = { at: Date.now(), list };
+  return list;
 }
 
 function launchTerminal(args, env, choice = "auto") {
@@ -3260,7 +3350,15 @@ function uiBrowserApp() {
       return groups.replaceChildren(el("div", { class: "error" }, e.message));
     }
     if (state.view !== "terminal") return;
-    const pick = { terminal: view.settings.terminal, shell: view.settings.shell };
+    const pick = { terminal: view.settings.terminal, shell: view.settings.shell, wsl_distro: view.settings.wsl_distro || "" };
+    const distros = (view.wslDistros || []).slice();
+    if (pick.wsl_distro && !distros.includes(pick.wsl_distro)) distros.push(pick.wsl_distro);
+    const distroOptions = [["", "Default distribution"]].concat(distros.map((d) => [d, d + ((view.wslDistros || []).includes(d) ? "" : " (not found)")]));
+    const wslHelp = el("p", { class: "help" }, "WSL: Kubernetes connections open bash in the chosen Linux distribution. Inside it, kubectl, helm, k9s, kubelogin, aws, az and gcloud run the Windows tools " +
+      "(through WSL interop), because those are the ones Wayfinder signed in and they can reach its tunnels on localhost. Your Linux tools stay available with: command kubectl. " +
+      "Connect and Sign in still open a Windows window: Session Manager, Remote Desktop and database tunnels are Windows programs. Needs WSL with bash and Windows interop turned on (the default).");
+    const distroField = field("WSL distribution", pick.wsl_distro, (v) => { pick.wsl_distro = v; }, { options: distroOptions });
+    const showWsl = () => { const on = pick.shell === "wsl"; distroField.style.display = on ? "" : "none"; wslHelp.style.display = on ? "" : "none"; };
     const options = (list) => list.map((c) => [c.value, c.label + (c.found ? "" : " (not found)")]);
     const os = { win32: "Windows", darwin: "macOS", linux: "Linux" }[view.platform];
     groups.replaceChildren(el("div", { class: "form" },
@@ -3269,19 +3367,22 @@ function uiBrowserApp() {
         "Saved on this laptop only. Showing the choices for " + os + "."),
       el("div", { class: "fields" },
         field("Terminal window", pick.terminal, (v) => { pick.terminal = v; }, { options: options(view.terminal) }),
-        field("Shell for Kubernetes", pick.shell, (v) => { pick.shell = v; }, { options: options(view.shell) })),
-      view.platform === "win32" ? el("p", { class: "help" }, "WSL: run Wayfinder inside WSL instead (node wayfinder.cjs ui there). It then uses WSL's own Linux cloud tools and sign-ins. " +
-        "Git Bash's own window is not offered for Connect because interactive cloud sessions can misbehave in it; pick Git Bash as the shell and Windows Terminal as the window instead.") : null,
+        field("Shell for Kubernetes", pick.shell, (v) => { pick.shell = v; showWsl(); }, { options: options(view.shell) }),
+        view.platform === "win32" ? distroField : null),
+      view.platform === "win32" ? wslHelp : null,
+      view.platform === "win32" ? el("p", { class: "help" }, "Git Bash's own window is not offered for Connect because interactive cloud sessions can misbehave in it; pick Git Bash as the shell and Windows Terminal as the window instead.") : null,
       el("div", { class: "form-actions" },
         el("button", { class: "btn primary", onclick: async () => {
           if (state.demo) return toast("Sample demo: settings are not changed.");
           try {
-            await api("/api/settings", { method: "PUT", body: pick });
-            toast("Saved. Connect opens " + view.terminal.find((c) => c.value === pick.terminal).label + "; Kubernetes opens " + view.shell.find((c) => c.value === pick.shell).label + ".");
+            await api("/api/settings", { method: "PUT", body: view.platform === "win32" ? pick : { terminal: pick.terminal, shell: pick.shell } });
+            toast("Saved. Connect opens " + view.terminal.find((c) => c.value === pick.terminal).label + "; Kubernetes opens " +
+              (pick.shell === "wsl" ? "WSL (" + (pick.wsl_distro || "default distribution") + ")" : view.shell.find((c) => c.value === pick.shell).label) + ".");
           } catch (e) {
             toast(e.message, true);
           }
         } }, "Save"))));
+    showWsl();
   }
 
   // Settings > Environments: the list offered for accounts, and which ones
@@ -4352,8 +4453,9 @@ Commands:
   doctor [--json] <account> [resource]
                                    Check every step of the connection path
   ui [--port ${DEFAULT_PORT}] [--no-browser]  Start the local web UI on 127.0.0.1
-  settings [terminal|shell <choice>]
-                                   Show or set the terminal window Connect opens and the shell kube opens
+  settings [terminal|shell|wsl-distro <choice>]
+                                   Show or set the terminal window Connect opens, the shell kube opens,
+                                   and (Windows) the WSL distribution for the wsl shell
   validate <file>...               Check client files (for platform teams)
   version                          Print the version and this file's SHA-256 checksum
 
@@ -4535,13 +4637,18 @@ async function main(argv, io) {
           io.out(`${kind}: ${view.settings[kind]}\n`);
           for (const c of view[kind]) io.out(`  ${c.value === view.settings[kind] ? "*" : " "} ${c.value.padEnd(18)} ${c.label}${c.found ? "" : " (not found)"}\n`);
         }
-        io.out("\nChange with: node wayfinder.cjs settings terminal <choice>   or   settings shell <choice>\n");
+        if (view.platform === "win32") {
+          io.out(`wsl-distro: ${view.settings.wsl_distro || "default"}${view.wslDistros.length ? "   (installed: " + view.wslDistros.join(", ") + ")" : "   (no WSL distribution found)"}\n`);
+        }
+        io.out("\nChange with: node wayfinder.cjs settings terminal <choice>   or   settings shell <choice>" +
+          (view.platform === "win32" ? "   or   settings wsl-distro <name|default>" : "") + "\n");
         return 0;
       }
-      if (args.length !== 2 || !["terminal", "shell"].includes(args[0])) { io.err("usage: node wayfinder.cjs settings [terminal|shell <choice>]\n"); return 2; }
+      if (args.length !== 2 || !["terminal", "shell", "wsl-distro"].includes(args[0])) { io.err("usage: node wayfinder.cjs settings [terminal|shell|wsl-distro <choice>]\n"); return 2; }
       try {
-        const saved = saveSettings(home(), { [args[0]]: args[1] });
-        io.out(`${args[0]} set to ${saved[args[0]]}\n`);
+        const key = args[0] === "wsl-distro" ? "wsl_distro" : args[0];
+        const saved = saveSettings(home(), { [key]: args[1] });
+        io.out(`${args[0]} set to ${saved[key] || "default"}\n`);
         return 0;
       } catch (e) {
         io.err(e.message + "\n");
@@ -4651,7 +4758,7 @@ module.exports = {
   findAccount, findResource, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, isPrivateIP,
   doctor, formatReport, createUIHandler, startUI, saveFavorites, loadFavorites, main, UI_SCRIPT, UI_HTML,
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
-  kubeCommand, kubeconfigFor, discover, toResourceName, planShell, planTerminal, loadSettings, saveSettings, settingsView, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
+  kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
   parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,
 };
 

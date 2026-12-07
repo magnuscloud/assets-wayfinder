@@ -59,7 +59,7 @@ Wayfinder works out the right account, role and path, then checks each step.
 | Azure | Entra ID sign-in, VMs through Azure Bastion (shell or RDP), AKS, private databases | 0.9 |
 | Google Cloud | Google sign-in, VMs through IAP (shell or RDP), GKE, Cloud SQL on private IP | 0.9 |
 | Packaging | Versioned releases with SHA-256 checksums, offline install guide, security note | 0.9 |
-| Terminal choice | Pick the window Connect opens and the shell `kube` opens (PowerShell, cmd, Git Bash, Windows Terminal, iTerm2, ...) | 0.10 |
+| Terminal choice | Pick the window Connect opens and the shell `kube` opens (PowerShell, cmd, Git Bash, WSL, Windows Terminal, iTerm2, ...) | 0.10, WSL 0.14 |
 | One SSO per client | A client's one org SSO serves every account set to SSO, with one Sign in; each AWS account picks SSO or pasted STS | 0.11 |
 | Client pages | Client picker in the top bar; **Sign in** next to every client with its sign-in status; click a client's name for a page with its sign-in method, accounts and resources | 0.12 |
 | Environments | Edit the environment list (Settings > Environments) and mark which ones are production | 0.13 |
@@ -291,12 +291,15 @@ UI under **Settings**, **Terminal**, or from the CLI:
 | Setting | What it controls | Windows | macOS | Linux |
 |---|---|---|---|---|
 | `terminal` | The window the UI's Connect and Sign in buttons open | `auto` (default console window), `windows-terminal` | `auto` (Terminal), `iterm` | `auto`, `gnome-terminal`, `konsole`, `xterm` |
-| `shell` | The shell `kube` opens with `KUBECONFIG` set | `auto` (PowerShell 7, else Windows PowerShell), `pwsh`, `powershell`, `cmd`, `git-bash` | `auto` (your login shell), `zsh`, `bash` | `auto`, `bash`, `zsh` |
+| `shell` | The shell `kube` opens with `KUBECONFIG` set | `auto` (PowerShell 7, else Windows PowerShell), `pwsh`, `powershell`, `cmd`, `git-bash`, `wsl` | `auto` (your login shell), `zsh`, `bash` | `auto`, `bash`, `zsh` |
+| `wsl_distro` | Windows only: the WSL distribution the `wsl` shell opens | empty = your default distribution, or a name from `wsl -l` | | |
 
 ```powershell
 node wayfinder.cjs settings                         # show the choices; (not found) marks missing programs
 node wayfinder.cjs settings terminal windows-terminal
 node wayfinder.cjs settings shell git-bash
+node wayfinder.cjs settings shell wsl
+node wayfinder.cjs settings wsl-distro Ubuntu-22.04   # or: default
 node wayfinder.cjs kube acme-prod eks-main --shell cmd   # just this once
 ```
 
@@ -305,10 +308,30 @@ node wayfinder.cjs kube acme-prod eks-main --shell cmd   # just this once
 - **Git Bash** is offered as the shell, not as the window: interactive cloud
   sessions can misbehave in Git Bash's own window (mintty). Pick Git Bash
   as the shell and Windows Terminal as the window instead.
-- **WSL**: run Wayfinder inside WSL (`node wayfinder.cjs ui` there). It then
-  works as on Linux, with WSL's own cloud tools and sign-ins, and the UI
-  still opens in your Windows browser. The UI's Connect needs a Linux
-  terminal program in WSL; otherwise it shows the command to run.
+- **WSL as the shell** (Windows, 0.14): `kube` opens bash in your WSL
+  distribution (`wsl.exe --distribution <name>`), in your Linux home folder,
+  with `KUBECONFIG` and the client's Azure/Google Cloud folders passed in
+  through `WSLENV` (paths translated to `/mnt/c/...`). Your `~/.bashrc` is
+  loaded first. Then `kubectl`, `helm`, `k9s`, `kubelogin` and `aws` run the
+  Windows `.exe` programs through WSL interop, and `az` and `gcloud` run
+  through `cmd.exe`. That is on purpose: the kubeconfig signs in with the
+  Windows AWS/Azure/Google tools and this client's isolated config, and an
+  `ssm-forward` cluster's tunnel listens on Windows' `127.0.0.1`, which
+  Linux programs in WSL 2 cannot reach unless mirrored networking is on.
+  Limits:
+  - Use `command kubectl` to run a Linux kubectl installed in WSL. It reads
+    the same kubeconfig but cannot start its Windows sign-in program, so it
+    usually will not work against Wayfinder clusters.
+  - Needs bash in the distribution and Windows interop turned on (both
+    default). Docker Desktop's internal distributions are not offered.
+  - Only the Kubernetes shell uses WSL. Connect and Sign in still open a
+    Windows window, because Session Manager, Remote Desktop and database
+    tunnels are Windows programs.
+- **Wayfinder inside WSL**: you can also run Wayfinder itself in WSL
+  (`node wayfinder.cjs ui` there). It then works as on Linux, with WSL's own
+  cloud tools and sign-ins, and the UI still opens in your Windows browser.
+  The UI's Connect needs a Linux terminal program in WSL; otherwise it shows
+  the command to run.
 
 ![Terminal settings](docs/ui-terminal-settings.png)
 

@@ -156,8 +156,8 @@ function fakeRunner(responses, tools = ["aws", "session-manager-plugin", "kubect
       return { stop() { call.stopped = true; } };
     },
     shellCalls: [],
-    async shell(env, label, choice) {
-      this.shellCalls.push({ env, label, choice });
+    async shell(env, label, choice, wslDistro) {
+      this.shellCalls.push({ env, label, choice, wslDistro });
       return 0;
     },
     lookPath: (n) => (tools.includes(n) ? n : null),
@@ -1288,6 +1288,46 @@ test("planShell mac and linux: login shell by default, bash or zsh on request", 
   assert.throws(() => w.planShell("linux", "zsh", "x", finder({})), /zsh is not installed/);
 });
 
+test("planShell windows: WSL opens bash in the chosen distribution with Wayfinder's startup file", () => {
+  const env = (k) => ({ ...{ TEMP: "C:\\Users\\Jo Smith\\AppData\\Local\\Temp" } })[k] || winEnv(k);
+  const plan = w.planShell("win32", "wsl", "acme-prod-eks", finder({ wsl: "C:\\Windows\\System32\\wsl.exe" }), env, { wslDistro: "Ubuntu-22.04" });
+  assert.equal(plan.file, "C:\\Windows\\System32\\wsl.exe");
+  assert.deepEqual(plan.args, ["--distribution", "Ubuntu-22.04", "--cd", "~", "--exec", "bash", "-c", 'exec bash --rcfile "$WAYFINDER_RCFILE" -i']);
+  assert.equal(plan.env.WAYFINDER_RCFILE, "C:\\Users\\Jo Smith\\AppData\\Local\\Temp\\wayfinder-wsl.bashrc");
+  assert.equal(plan.files[plan.env.WAYFINDER_RCFILE], w.WSL_BASHRC);
+  assert.equal(plan.wsl, true);
+  // Default distribution: no --distribution flag.
+  assert.equal(w.planShell("win32", "wsl", "x", finder({ wsl: "wsl.exe" }), env).args[0], "--cd");
+  assert.throws(() => w.planShell("win32", "wsl", "x", finder({}), env), /WSL was not found/);
+  assert.throws(() => w.planShell("win32", "wsl", "x", finder({ wsl: "wsl.exe" }), env, { wslDistro: "a b&c" }), /not a WSL distribution/);
+  // The startup file sends the cloud tools to the Windows programs and keeps the user's bashrc.
+  assert.match(w.WSL_BASHRC, /kubectl\(\) \{ kubectl\.exe "\$@"; \}/);
+  assert.match(w.WSL_BASHRC, /\. ~\/\.bashrc/);
+  assert.match(w.WSL_BASHRC, /cmd\.exe \/d \/c az "\$@"/);
+  assert.doesNotMatch(w.WSL_BASHRC, /\r/);
+});
+
+test("wslenvFor shares Wayfinder's variables with WSL, translating paths, and keeps an existing WSLENV", () => {
+  assert.equal(w.wslenvFor(["KUBECONFIG", "WAYFINDER_CONTEXT", "CLOUDSDK_CONFIG", "USE_GKE_GCLOUD_AUTH_PLUGIN"]),
+    "KUBECONFIG/p:WAYFINDER_CONTEXT:CLOUDSDK_CONFIG/p:USE_GKE_GCLOUD_AUTH_PLUGIN");
+  assert.equal(w.wslenvFor(["KUBECONFIG", "WAYFINDER_RCFILE"], "USERPROFILE/p:KUBECONFIG/p"), "USERPROFILE/p:KUBECONFIG/p:WAYFINDER_RCFILE/p");
+});
+
+test("WSL distributions: listed from wsl.exe's UTF-16 output, saved per laptop", () => {
+  const raw = Buffer.from("\uFEFFUbuntu\r\ndocker-desktop\r\nDebian\r\n\r\n", "utf16le");
+  assert.deepEqual(w.parseWslList(raw), ["Ubuntu", "Debian"]);
+  assert.deepEqual(w.parseWslList(Buffer.from("Ubuntu-24.04\n")), ["Ubuntu-24.04"]);
+  const home = cliHome();
+  assert.equal(w.saveSettings(home, { shell: "wsl", wsl_distro: "Ubuntu" }, "win32").wsl_distro, "Ubuntu");
+  assert.equal(w.saveSettings(home, { wsl_distro: "default" }, "win32").wsl_distro, "");
+  assert.throws(() => w.saveSettings(home, { wsl_distro: "x;calc" }, "win32"), /wsl_distro must be/);
+  assert.throws(() => w.saveSettings(home, { shell: "wsl" }, "linux"), /shell must be one of/);
+  const view = w.settingsView(home, "win32", finder({ wsl: "wsl.exe" }), () => ["Ubuntu"]);
+  assert.deepEqual(view.wslDistros, ["Ubuntu"]);
+  assert.equal(view.shell.find((c) => c.value === "wsl").found, true);
+  assert.equal(w.settingsView(home, "win32", finder({ wsl: "wsl.exe" }), () => []).shell.find((c) => c.value === "wsl").found, false);
+});
+
 test("planTerminal: default console, Windows Terminal, iTerm2 and Linux terminals", () => {
   const args = ["ssh", "acme-prod", "web-01", "--audited", "--pause"];
   const auto = w.planTerminal("win32", "auto", "C:\\node.exe", "C:\\wf\\wayfinder.cjs", args, "C:\\Users\\dev\\.wayfinder", finder({}));
@@ -1308,11 +1348,11 @@ test("planTerminal: default console, Windows Terminal, iTerm2 and Linux terminal
 test("settings: saved per laptop, only known choices accepted", async () => {
   const home = cliHome();
   const ENVS = [{ name: "dev" }, { name: "test" }, { name: "uat" }, { name: "staging" }, { name: "prod", prod: true }];
-  assert.deepEqual(w.loadSettings(home), { terminal: "auto", shell: "auto", environments: ENVS });
-  assert.deepEqual(w.saveSettings(home, { shell: "git-bash", terminal: "windows-terminal" }, "win32"), { terminal: "windows-terminal", shell: "git-bash", environments: ENVS });
+  assert.deepEqual(w.loadSettings(home), { terminal: "auto", shell: "auto", wsl_distro: "", environments: ENVS });
+  assert.deepEqual(w.saveSettings(home, { shell: "git-bash", terminal: "windows-terminal" }, "win32"), { terminal: "windows-terminal", shell: "git-bash", wsl_distro: "", environments: ENVS });
   assert.throws(() => w.saveSettings(home, { shell: "git-bash" }, "linux"), /shell must be one of: auto, bash, zsh/);
   assert.throws(() => w.saveSettings(home, { terminal: "calc.exe" }, "win32"), /terminal must be one of/);
-  const view = w.settingsView(home, "win32", finder({ wt: "C:\\wt.exe" }));
+  const view = w.settingsView(home, "win32", finder({ wt: "C:\\wt.exe" }), () => []);
   assert.equal(view.settings.shell, "git-bash");
   assert.deepEqual(view.terminal.map((c) => [c.value, c.found]), [["auto", true], ["windows-terminal", true]]);
   assert.equal(view.shell.find((c) => c.value === "pwsh").found, false);
@@ -1357,6 +1397,13 @@ test("cli settings shows and sets choices; kube opens the chosen shell, --shell 
   assert.equal(r.runner.shellCalls[0].choice, other);
   r = await cli(["kube", "acme-prod", "eks-main", "--reason", "INC-1", "--shell", "auto"], home, { runner: eksRunner() });
   assert.equal(r.runner.shellCalls[0].choice, "auto");
+  // The saved WSL distribution goes to the shell; wsl-distro default clears it.
+  assert.equal((await cli(["settings", "wsl-distro", "Ubuntu"], home)).code, 0);
+  r = await cli(["kube", "acme-prod", "eks-main", "--reason", "INC-1"], home, { runner: eksRunner() });
+  assert.equal(r.runner.shellCalls[0].wslDistro, "Ubuntu");
+  assert.equal((await cli(["settings", "wsl-distro", "default"], home)).code, 0);
+  assert.equal(w.loadSettings(home).wsl_distro, "");
+  assert.equal((await cli(["settings", "wsl-distro", "bad name"], home)).code, 2);
   assert.equal((await cli(["kube", "acme-prod", "eks-main", "--shell", "fish"], home)).code, 2);
 });
 
