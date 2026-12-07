@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.21.0";
+const VERSION = "0.21.1";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -518,7 +518,10 @@ function clientToYaml(c) {
     }
   };
   list("accounts", c.accounts, KEYS.account);
-  list("resources", c.resources || [], KEYS.resource);
+  // An SSM forward via that is just the account's bastion host is left out,
+  // so the resource keeps following the bastion when it changes.
+  const bastion = new Map(c.accounts.filter((a) => a.bastion).map((a) => [a.name, a.bastion]));
+  list("resources", (c.resources || []).map((r) => (r.mode === MODE_SSM_FORWARD && r.via && r.via === bastion.get(r.account) ? { ...r, via: undefined } : r)), KEYS.resource);
   return lines.join("\n") + "\n";
 }
 
@@ -3330,6 +3333,7 @@ body.demo .topbar { border-bottom: 3px solid #8b6cf0; }
 .check-label { display: flex; align-items: center; gap: 6px; height: 32px; font-size: 13px; }
 .note-muted { color: var(--muted); font-size: 12px; margin-bottom: 8px; }
 .env-actions { margin-top: 14px; }
+.via-note { align-self: center; margin-top: 18px; }
 .manage-bar { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; max-width: 1100px; align-items: flex-end; }
 .manage-bar .spacer { flex: 1; }
 .manage-bar .chip { margin-bottom: 6px; }
@@ -4196,11 +4200,19 @@ function uiBrowserApp() {
 
   // An editable copy of a saved client, or a new empty one.
   function draftOf(c) {
-    return c
-      ? JSON.parse(JSON.stringify({ client: c.client, auth: { method: c.auth || "sso", sso: c.sso || { start_url: "", region: "" } },
-        accounts: c.accounts.map((a) => cloudOf(a) === "aws" ? { ...a, signin: signinOf({ auth: c.auth || "sso" }, a) } : a), resources: c.resources }))
-      : { client: "", auth: { method: "sso", sso: { start_url: "", region: "" } },
-        accounts: [{ name: "", cloud: "aws", id: "", region: "", role: "", signin: "sso", env: "dev" }], resources: [] };
+    if (c) {
+      const d = JSON.parse(JSON.stringify({ client: c.client, auth: { method: c.auth || "sso", sso: c.sso || { start_url: "", region: "" } },
+        accounts: c.accounts.map((a) => cloudOf(a) === "aws" ? { ...a, signin: signinOf({ auth: c.auth || "sso" }, a) } : a), resources: c.resources }));
+      // SSM forward resources that use their account's bastion host keep
+      // following it when the bastion changes.
+      for (const r of d.resources) {
+        const a = d.accounts.find((x) => x.name === r.account);
+        if (r.mode === "ssm-forward" && a && a.bastion && (!r.via || r.via === a.bastion)) { r.via = a.bastion; r.viaFromBastion = true; }
+      }
+      return d;
+    }
+    return { client: "", auth: { method: "sso", sso: { start_url: "", region: "" } },
+      accounts: [{ name: "", cloud: "aws", id: "", region: "", role: "", signin: "sso", env: "dev" }], resources: [] };
   }
 
   // ---- Settings > Cloud accounts and Settings > Resources ----
@@ -4409,16 +4421,25 @@ function uiBrowserApp() {
       fitType(r);
       const types = TYPES_BY_CLOUD[cloudOf(draftAccount(r.account))];
       const common = el("div", { class: "fields" },
-        field("Account", r.account, (v) => { r.account = v; fitType(r); if (r.mode === "ssm-forward") prefillVia(r); render(); }, { options: accountOptions }),
+        field("Account", r.account, (v) => { r.account = v; fitType(r); if (r.mode === "ssm-forward") prefillVia(r, !r.viaTyped); render(); }, { options: accountOptions }),
         field("Type", r.type, (v) => { r.type = v; render(); }, { options: types.map((t) => [t, TYPE_OPTION[t]]) }),
         field("Name", r.name, (v) => { r.name = v.toLowerCase(); }, { placeholder: "web-01", width: "150px" }),
         field("Group (optional)", r.group, (v) => { r.group = v; }, { placeholder: "Web tier", width: "140px" }),
         el("button", { class: "btn small danger", onclick: () => { d.resources.splice(i, 1); render(); } }, "Remove"));
       const specific = el("div", { class: "fields" });
       const modeFields = () => {
-        specific.append(field("Connection", r.mode || "direct", (v) => { r.mode = v; if (v === "ssm-forward") prefillVia(r); render(); }, { options: [["direct", "Direct (private network)"], ["ssm-forward", "SSM forward"]] }));
-        if (r.mode === "ssm-forward") specific.append(field("Via instance", r.via, (v) => { r.via = v; r.viaFromBastion = false; }, { placeholder: bastionOf(r.account) || "i-0abc...", width: "190px",
-          hint: bastionOf(r.account) ? "Defaults to the account's bastion host" : "" }));
+        specific.append(field("Connection", r.mode || "direct", (v) => { r.mode = v; if (v === "ssm-forward") prefillVia(r, !r.viaTyped); render(); }, { options: [["direct", "Direct (private network)"], ["ssm-forward", "SSM forward"]] }));
+        if (r.mode === "ssm-forward") {
+          const b = bastionOf(r.account);
+          specific.append(field("Via instance", r.via, (v) => {
+            r.via = v.trim();
+            r.viaTyped = true;
+            r.viaFromBastion = !!b && r.via === b;
+          }, { placeholder: b || "i-0abc...", width: "190px", hint: b ? "Defaults to the account's bastion host" : "" }));
+          specific.append(el("span", { class: "note-muted via-note" }, r.viaFromBastion ? "Bastion host of " + r.account
+            : b ? "" : "Tip: set a bastion host on the account (Cloud accounts) to fill this in"));
+          if (b && !r.viaFromBastion && r.via) specific.append(el("button", { class: "linkish via-note", onclick: () => { r.viaTyped = false; prefillVia(r, true); render(); } }, "Use bastion " + b));
+        }
       };
       const engines = [["", "Choose…"], ["postgres", "PostgreSQL"], ["mysql", "MySQL"], ["mariadb", "MariaDB"], ["aurora-postgresql", "Aurora PostgreSQL"], ["aurora-mysql", "Aurora MySQL"], ["sqlserver", "SQL Server"], ["oracle", "Oracle"]];
       const osField = () => field("Operating system", r.os || "linux", (v) => { r.os = v === "linux" ? undefined : v; }, { options: [["linux", "Linux (shell)"], ["windows", "Windows (Remote Desktop)"]] });
@@ -4534,9 +4555,14 @@ function uiBrowserApp() {
     const a = draftAccount(name);
     return a && cloudOf(a) === "aws" && a.bastion ? String(a.bastion).trim() : "";
   }
-  function prefillVia(r) {
+  // Fills an SSM forward resource's via instance from its account's bastion
+  // host: when empty, when it already follows the bastion, or when force is
+  // set (Connection just switched to SSM forward, or the account changed,
+  // and the via was not typed by hand).
+  function prefillVia(r, force) {
     const b = bastionOf(r.account);
-    if (!r.via || r.viaFromBastion) { r.via = b; r.viaFromBastion = !!b; }
+    if (b && (force || !r.via || r.viaFromBastion)) { r.via = b; r.viaFromBastion = true; }
+    else if (!b && r.viaFromBastion) { r.via = ""; r.viaFromBastion = false; }
   }
 
   function draftForSave() {
@@ -4561,6 +4587,10 @@ function uiBrowserApp() {
       for (const k of Object.keys(r)) if (!["name", "type", "account", "group"].includes(k) && !keep.includes(k)) delete r[k];
       if (TYPES_BY_CLOUD.aws.includes(r.type)) {
         if (r.mode !== "ssm-forward") { delete r.via; delete r.local_port; }
+        // A via that is the account's bastion host is left out of the file,
+        // so the resource keeps following the bastion when it changes.
+        const acct = d.accounts.find((a) => a.name === r.account);
+        if (r.mode === "ssm-forward" && acct && acct.bastion && String(r.via || "").trim() === String(acct.bastion).trim()) delete r.via;
         if (r.mode === "direct") delete r.mode;
         if (r.db_auth !== "secret") delete r.secret_id;
       } else if (r.db_auth === "password") {

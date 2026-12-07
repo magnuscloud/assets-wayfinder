@@ -1644,3 +1644,27 @@ test("ui: sessions and recent audit entries", async () => {
   assert.deepEqual(killed, [process.pid]);
   assert.deepEqual(w.listSessions(home), []);
 });
+
+test("ssm forward via that is the bastion is saved as 'use the bastion' and follows it", () => {
+  const dir = tmp();
+  const client = { client: "bast", auth: { method: "sso", sso: { start_url: "https://bast.awsapps.com/start", region: "ap-south-1" } },
+    accounts: [{ name: "bast-dev", id: "123456789012", region: "ap-south-1", role: "Dev", env: "dev", bastion: "i-0aaaabbbbcccc1111" }],
+    resources: [
+      { name: "db1", type: "rds", account: "bast-dev", endpoint: "db1.local", port: 5432, engine: "postgres", db_user: "u", mode: "ssm-forward", via: "i-0aaaabbbbcccc1111" },
+      { name: "db2", type: "rds", account: "bast-dev", endpoint: "db2.local", port: 5432, engine: "postgres", db_user: "u", mode: "ssm-forward", via: "i-0ddddeeeeffff2222" },
+    ] };
+  w.saveClientProfile(dir, client);
+  const text = fs.readFileSync(path.join(dir, "bast.yaml"), "utf8");
+  assert.doesNotMatch(text, /via: "i-0aaaabbbbcccc1111"/);
+  assert.match(text, /via: "i-0ddddeeeeffff2222"/);
+  let loaded = w.loadClientFile(path.join(dir, "bast.yaml"));
+  assert.equal(loaded.resources[0].via, "i-0aaaabbbbcccc1111");
+  // Changing the bastion moves the resources that follow it, not the others.
+  w.saveClientProfile(dir, { ...client, accounts: [{ ...client.accounts[0], bastion: "i-0999988887777aaaa" }],
+    resources: [{ ...client.resources[0], via: undefined }, client.resources[1]] }, "bast");
+  loaded = w.loadClientFile(path.join(dir, "bast.yaml"));
+  assert.equal(loaded.resources[0].via, "i-0999988887777aaaa");
+  assert.equal(loaded.resources[1].via, "i-0ddddeeeeffff2222");
+  // The UI fills Via from the bastion when Connection switches to SSM forward.
+  assert.match(w.UI_SCRIPT, /if \(v === "ssm-forward"\) prefillVia\(r, !r\.viaTyped\)/);
+});
