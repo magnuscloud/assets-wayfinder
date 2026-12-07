@@ -1423,3 +1423,24 @@ test("ui: settings API, and Connect opens the chosen terminal", async () => {
     assert.equal(launched[0].choice, term);
   });
 });
+
+test("WSL kube connections open in Windows Terminal with the distribution's profile", () => {
+  const settings = { terminal: "auto", shell: "wsl", wsl_distro: "", environments: [] };
+  const profiles = [{ name: "Windows PowerShell" }, { name: "Ubuntu-22.04", source: "Windows.Terminal.Wsl" },
+    { name: "Ubuntu 24.04 LTS", source: "CanonicalGroupLimited.Ubuntu24.04LTS_79rhkp1fndgsc" }, { name: "My Deb", commandline: "wsl.exe -d Debian" }];
+  const wt = { defaultDistro: () => "Ubuntu-22.04", profiles: () => profiles };
+  const have = finder({ wt: "C:\\wt.exe" });
+  assert.deepEqual(w.windowFor(settings, "kube", "win32", have, wt), { choice: "windows-terminal", options: { profile: "Ubuntu-22.04" } });
+  assert.equal(w.windowFor({ ...settings, wsl_distro: "Ubuntu-24.04" }, "kube", "win32", have, wt).options.profile, "Ubuntu 24.04 LTS");
+  assert.equal(w.windowFor({ ...settings, wsl_distro: "Debian" }, "kube", "win32", have, wt).options.profile, "My Deb");
+  assert.equal(w.windowFor({ ...settings, wsl_distro: "Alpine" }, "kube", "win32", have, wt).options.profile, "");
+  assert.equal(w.windowFor({ ...settings, wsl_distro: "Alpine" }, "kube", "win32", have, { ...wt, profiles: () => [] }).options.profile, "Alpine");
+  // Other connections, other shells, or no Windows Terminal: the chosen window.
+  assert.deepEqual(w.windowFor(settings, "ssh", "win32", have, wt), { choice: "auto", options: {} });
+  assert.deepEqual(w.windowFor({ ...settings, shell: "pwsh" }, "kube", "win32", have, wt), { choice: "auto", options: {} });
+  assert.deepEqual(w.windowFor(settings, "kube", "win32", finder({}), wt), { choice: "auto", options: {} });
+  const plan = w.planTerminal("win32", "windows-terminal", "C:\\node.exe", "C:\\wf.cjs", ["kube", "a", "b"], "C:\\h", have, { profile: "Ubuntu 24.04 LTS" });
+  assert.deepEqual(plan.args.slice(0, 7), ["-w", "new", "new-tab", "--profile", "Ubuntu 24.04 LTS", "--title", "Wayfinder"]);
+  assert.equal(w.planTerminal("win32", "windows-terminal", "n", "s", ["kube"], "h", have, { profile: 'x";calc' }).args.includes("--profile"), false);
+  assert.equal(JSON.parse(w.stripJsonComments('{ // c\n "u": "http://x/*y*/", /* b */ "l": [1,2,],\n}')).u, "http://x/*y*/");
+});

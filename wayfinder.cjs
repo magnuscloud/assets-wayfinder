@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.14.0";
+const VERSION = "0.14.1";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -2275,7 +2275,9 @@ function planShell(platform, choice, label, find, getenv = (k) => process.env[k]
 
 // Works out how to open a new terminal window running Wayfinder with args.
 // Returns { file, args, verbatim } for child_process.spawn.
-function planTerminal(platform, choice, node, script, args, home, find) {
+// options.profile (Windows Terminal only) opens the tab with that profile,
+// so it gets the profile's font and colours.
+function planTerminal(platform, choice, node, script, args, home, find, options = {}) {
   const key = platformKey(platform);
   if (key === "win32") {
     if (choice === "windows-terminal") {
@@ -2284,7 +2286,8 @@ function planTerminal(platform, choice, node, script, args, home, find) {
       // Windows Terminal may reuse a running instance that does not see this
       // process's environment, so the Wayfinder folder goes on the command line.
       if (/[;"]/.test(home)) throw new Error("the Wayfinder folder path has characters Windows Terminal cannot pass on");
-      return { file: wt, args: ["-w", "new", "new-tab", "--title", "Wayfinder", node, script, "--home", home, ...args], verbatim: false };
+      const profile = options.profile && !/[;"]/.test(options.profile) ? ["--profile", options.profile] : [];
+      return { file: wt, args: ["-w", "new", "new-tab", ...profile, "--title", "Wayfinder", node, script, "--home", home, ...args], verbatim: false };
     }
     const q = (s) => `"${s}"`;
     return { file: "cmd.exe", args: ["/d", "/s", "/c", `"start "Wayfinder" ${q(node)} ${q(script)} ${args.map(q).join(" ")}"`], verbatim: true, comspec: true };
@@ -2358,6 +2361,97 @@ function parseWslList(buf) {
     .filter((n) => n && WSL_DISTRO.test(n) && !/^docker-desktop/i.test(n));
 }
 
+// The window the UI opens for a connection. A Kubernetes connection with
+// the WSL shell opens in Windows Terminal with the distribution's own
+// profile when Windows Terminal is installed, so it looks like the
+// engineer's usual WSL terminal (font, colours). The default console
+// window (conhost) would use the small legacy console font instead.
+function windowFor(settings, action, platform = process.platform, find = findProgram, wt = { defaultDistro: defaultWslDistro, profiles: wtProfiles }) {
+  if (platformKey(platform) !== "win32" || action !== "kube" || settings.shell !== "wsl" || !find("wt")) return { choice: settings.terminal, options: {} };
+  const distro = settings.wsl_distro || wt.defaultDistro() || "";
+  return { choice: "windows-terminal", options: { profile: wslProfileName(distro, wt.profiles()) } };
+}
+
+// The Windows Terminal profile for a distribution: the one Windows Terminal
+// made for it (named after it), else a profile whose name or command line
+// mentions it.
+function wslProfileName(distro, profiles) {
+  if (!distro) return "";
+  const shown = (profiles || []).filter((p) => isObj(p) && typeof p.name === "string" && !p.hidden);
+  const lc = distro.toLowerCase();
+  const exact = shown.find((p) => p.name.toLowerCase() === lc);
+  if (exact) return exact.name;
+  const wsl = shown.find((p) => typeof p.commandline === "string" && new RegExp(`wsl(\\.exe)?\\s.*(-d|--distribution)\\s+"?${lc.replace(/[.]/g, "\\.")}"?(\\s|$)`, "i").test(p.commandline));
+  if (wsl) return wsl.name;
+  const norm = (x) => x.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const named = shown.find((p) => typeof p.source === "string" && /wsl|canonical/i.test(p.source) && norm(p.name).startsWith(norm(distro)));
+  if (named) return named.name;
+  // Settings not readable: Windows Terminal names WSL profiles after the
+  // distribution. Readable but no match: use Windows Terminal's default.
+  return shown.length ? "" : distro;
+}
+
+// Windows Terminal's profiles, from its settings file (Store, preview or
+// unpackaged install). Comments in that file are allowed, so they are
+// removed before parsing.
+function wtProfiles(getenv = (k) => process.env[k]) {
+  const local = getenv("LOCALAPPDATA");
+  if (!local) return [];
+  const files = [
+    path.join(local, "Packages", "Microsoft.WindowsTerminal_8wekyb3d8bbwe", "LocalState", "settings.json"),
+    path.join(local, "Packages", "Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe", "LocalState", "settings.json"),
+    path.join(local, "Microsoft", "Windows Terminal", "settings.json"),
+  ];
+  for (const f of files) {
+    let text;
+    try { text = fs.readFileSync(f, "utf8"); } catch { continue; }
+    try {
+      const json = JSON.parse(stripJsonComments(text));
+      const list = Array.isArray(json.profiles) ? json.profiles : (isObj(json.profiles) && Array.isArray(json.profiles.list) ? json.profiles.list : []);
+      return list;
+    } catch { return []; }
+  }
+  return [];
+}
+
+// Removes // and /* */ comments and trailing commas outside strings.
+function stripJsonComments(text) {
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j;
+    } else if (c === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      out += "\n";
+    } else if (c === "/" && text[i + 1] === "*") {
+      i = text.indexOf("*/", i + 2);
+      if (i === -1) break;
+      i++;
+    } else {
+      out += c;
+    }
+  }
+  return out.replace(/,(\s*[}\]])/g, "$1");
+}
+
+// The default WSL distribution's name, from the registry.
+function defaultWslDistro() {
+  const key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss";
+  try {
+    const q = (k, v) => childProcess.execFileSync("reg", ["query", k, "/v", v], { timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }).toString();
+    const guid = (q(key, "DefaultDistribution").match(/\{[0-9a-fA-F-]+\}/) || [])[0];
+    if (!guid) return "";
+    const name = (q(`${key}\\${guid}`, "DistributionName").match(/DistributionName\s+REG_SZ\s+(.+)/) || [])[1];
+    return name && WSL_DISTRO.test(name.trim()) ? name.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
 // Cached for a minute: the UI asks for settings on every page load.
 let wslListCache = { at: 0, list: [] };
 function listWslDistros(wsl) {
@@ -2370,9 +2464,9 @@ function listWslDistros(wsl) {
   return list;
 }
 
-function launchTerminal(args, env, choice = "auto") {
+function launchTerminal(args, env, choice = "auto", options = {}) {
   for (const a of args) if (!SAFE_ARG.test(a)) throw new Error(`refusing to launch with argument ${JSON.stringify(a)}`);
-  const plan = planTerminal(process.platform, choice, process.execPath, __filename, args, env.WAYFINDER_HOME, findProgram);
+  const plan = planTerminal(process.platform, choice, process.execPath, __filename, args, env.WAYFINDER_HOME, findProgram, options);
   const file = plan.comspec ? (process.env.ComSpec || "cmd.exe") : plan.file;
   const child = childProcess.spawn(file, plan.args, { windowsVerbatimArguments: !!plan.verbatim, detached: true, stdio: "ignore", env });
   child.on("error", () => {});
@@ -2593,7 +2687,10 @@ function createUIHandler(opts) {
           const { client, account } = found;
           const deps = opts.deps;
           const launchFn = deps.launchTerminal || launchTerminal;
-          const launch = (args, env) => launchFn(args, env, loadSettings(opts.home).terminal);
+          const launch = (args, env) => {
+            const win = (deps.windowFor || windowFor)(loadSettings(opts.home), args[0]);
+            return launchFn(args, env, win.choice, win.options);
+          };
           const termEnv = { ...process.env, WAYFINDER_HOME: opts.home };
 
           if (route === "POST /api/whoami") return json(res, 200, await whoAmI(deps, client, account));
@@ -3356,7 +3453,8 @@ function uiBrowserApp() {
     const distroOptions = [["", "Default distribution"]].concat(distros.map((d) => [d, d + ((view.wslDistros || []).includes(d) ? "" : " (not found)")]));
     const wslHelp = el("p", { class: "help" }, "WSL: Kubernetes connections open bash in the chosen Linux distribution. Inside it, kubectl, helm, k9s, kubelogin, aws, az and gcloud run the Windows tools " +
       "(through WSL interop), because those are the ones Wayfinder signed in and they can reach its tunnels on localhost. Your Linux tools stay available with: command kubectl. " +
-      "Connect and Sign in still open a Windows window: Session Manager, Remote Desktop and database tunnels are Windows programs. Needs WSL with bash and Windows interop turned on (the default).");
+      "Kubernetes connections open in Windows Terminal with the distribution's own profile (its font and colours) when Windows Terminal is installed; without it they open in the plain console window. " +
+      "Other connections and Sign in still open the terminal window chosen here: Session Manager, Remote Desktop and database tunnels are Windows programs. Needs WSL with bash and Windows interop turned on (the default).");
     const distroField = field("WSL distribution", pick.wsl_distro, (v) => { pick.wsl_distro = v; }, { options: distroOptions });
     const showWsl = () => { const on = pick.shell === "wsl"; distroField.style.display = on ? "" : "none"; wslHelp.style.display = on ? "" : "none"; };
     const options = (list) => list.map((c) => [c.value, c.label + (c.found ? "" : " (not found)")]);
@@ -4758,7 +4856,7 @@ module.exports = {
   findAccount, findResource, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, isPrivateIP,
   doctor, formatReport, createUIHandler, startUI, saveFavorites, loadFavorites, main, UI_SCRIPT, UI_HTML,
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
-  kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
+  kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, windowFor, wslProfileName, stripJsonComments, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
   parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,
 };
 

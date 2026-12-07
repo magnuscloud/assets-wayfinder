@@ -324,9 +324,15 @@ node wayfinder.cjs kube acme-prod eks-main --shell cmd   # just this once
     usually will not work against Wayfinder clusters.
   - Needs bash in the distribution and Windows interop turned on (both
     default). Docker Desktop's internal distributions are not offered.
-  - Only the Kubernetes shell uses WSL. Connect and Sign in still open a
-    Windows window, because Session Manager, Remote Desktop and database
-    tunnels are Windows programs.
+  - The UI opens WSL Kubernetes connections in Windows Terminal with the
+    distribution's own profile, so they get the same font and colours as
+    your usual WSL terminal (0.14.1). Wayfinder finds the profile in Windows
+    Terminal's settings; your default distribution comes from the registry.
+    Without Windows Terminal they open in the plain console window, which
+    uses the small legacy console font.
+  - Only the Kubernetes shell uses WSL. Other connections and Sign in still
+    open the window chosen in `terminal`, because Session Manager, Remote
+    Desktop and database tunnels are Windows programs.
 - **Wayfinder inside WSL**: you can also run Wayfinder itself in WSL
   (`node wayfinder.cjs ui` there). It then works as on Linux, with WSL's own
   cloud tools and sign-ins, and the UI still opens in your Windows browser.
