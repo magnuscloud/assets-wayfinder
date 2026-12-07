@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.23.0";
+const VERSION = "0.24.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -2224,6 +2224,54 @@ function toResourceName(raw, taken) {
   return name;
 }
 
+// SSM reachability for the UI's status flags, read-only. For an AWS account
+// it checks the instances its resources connect through (EC2 instances, and
+// the via/bastion instance of SSM forward databases and clusters): the EC2
+// state and the SSM agent's ping status. Nothing else is called.
+function ssmTargets(client, account) {
+  const ids = new Set();
+  for (const r of resourcesIn(client, account.name)) {
+    if (r.type === "ec2" && r.instance_id) ids.add(r.instance_id);
+    else if ((r.type === "rds" || r.type === "eks") && modeOf(r) === MODE_SSM_FORWARD && r.via) ids.add(r.via);
+  }
+  return [...ids];
+}
+
+async function reachability(deps, client, account) {
+  const out = { account: account.name, signedIn: false, reason: "", instances: {}, problems: [], checked: new Date().toISOString() };
+  if (cloudOf(account) !== "aws") { out.reason = "only AWS SSM is checked"; return out; }
+  const ids = ssmTargets(client, account);
+  const who = await whoAmI(deps, client, account);
+  if (!who.ok) { out.reason = who.reason; return out; }
+  out.signedIn = true;
+  if (!ids.length) return out;
+  const env = awsEnv(writeAwsConfig(deps.home, client), account);
+  const call = async (label, args) => {
+    let r;
+    try { r = await deps.runner.run(env, "aws", [...args, "--output", "json"], { timeoutMs: 60000 }); } catch (e) { out.problems.push(`${label}: ${e.message}`); return null; }
+    if (r.code !== 0) { out.problems.push(`${label}: ${firstLine(r.stderr)}`); return null; }
+    try { return JSON.parse(r.stdout || "{}"); } catch { out.problems.push(`${label}: could not read the response`); return null; }
+  };
+  for (const id of ids) out.instances[id] = { state: "", ping: "", lastPing: "" };
+  const chunks = [];
+  for (let i = 0; i < ids.length; i += 40) chunks.push(ids.slice(i, i + 40));
+  await Promise.all(chunks.map(async (part) => {
+    const [ssm, ec2] = await Promise.all([
+      call("SSM", ["ssm", "describe-instance-information", "--filters", `Key=InstanceIds,Values=${part.join(",")}`]),
+      // A filter, not --instance-ids, so one unknown ID does not fail the rest.
+      call("EC2", ["ec2", "describe-instances", "--filters", `Name=instance-id,Values=${part.join(",")}`]),
+    ]);
+    for (const i of (ssm && ssm.InstanceInformationList) || []) {
+      if (out.instances[i.InstanceId]) Object.assign(out.instances[i.InstanceId], { ping: i.PingStatus || "", lastPing: i.LastPingDateTime ? String(i.LastPingDateTime) : "" });
+    }
+    for (const rsv of (ec2 && ec2.Reservations) || []) {
+      for (const i of rsv.Instances || []) if (out.instances[i.InstanceId]) out.instances[i.InstanceId].state = (i.State && i.State.Name) || "";
+    }
+    if (ssm) for (const id of part) if (!out.instances[id].ping) out.instances[id].ping = "NotRegistered";
+  }));
+  return out;
+}
+
 async function discover(deps, client, account) {
   if (cloudOf(account) !== "aws") return discoverCloud(deps, client, account);
   const who = await whoAmI(deps, client, account);
@@ -3043,6 +3091,7 @@ function createUIHandler(opts) {
           }
         }
         case "POST /api/whoami":
+        case "POST /api/reachability":
         case "POST /api/discover":
         case "POST /api/login":
         case "POST /api/credentials":
@@ -3064,6 +3113,7 @@ function createUIHandler(opts) {
           const termEnv = { ...process.env, WAYFINDER_HOME: opts.home };
 
           if (route === "POST /api/whoami") return json(res, 200, await whoAmI(deps, client, account));
+          if (route === "POST /api/reachability") return json(res, 200, await reachability(deps, client, account));
 
           if (route === "POST /api/discover") {
             try { return json(res, 200, await discover(deps, client, account)); } catch (e) { return json(res, 400, { error: e.message }); }
@@ -3373,6 +3423,14 @@ body.demo .topbar { border-bottom: 3px solid #8b6cf0; }
 .list-tools { display: flex; justify-content: flex-end; margin: -4px 0 -10px; }
 .form-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .conn-banner { position: fixed; top: 0; left: 0; right: 0; z-index: 30; background: #c27c0e; color: #fff; font-weight: 600; padding: 8px 16px; text-align: center; }
+.ssm-flag { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em;
+  padding: 1px 6px; border-radius: 8px; vertical-align: 2px; background: #eef0f4; color: var(--muted); cursor: help; }
+.ssm-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--skip); }
+.ssm-flag.pass { background: #e3f5ea; color: var(--pass); } .ssm-flag.pass .ssm-dot { background: var(--pass); }
+.ssm-flag.warn { background: #fff3dc; color: var(--warn); } .ssm-flag.warn .ssm-dot { background: var(--warn); }
+.ssm-flag.fail { background: #fdecec; color: var(--fail); } .ssm-flag.fail .ssm-dot { background: var(--fail); }
+.list-tools { gap: 8px; align-items: center; }
+.head-tools { display: flex; gap: 8px; align-items: center; }
 .via-note { align-self: center; margin-top: 18px; }
 .manage-bar { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; max-width: 1100px; align-items: flex-end; }
 .manage-bar .spacer { flex: 1; }
@@ -3577,7 +3635,8 @@ function uiBrowserApp() {
       if (groups.childNodes.length) { groups.append(el("p", { class: "empty" }, $("empty").textContent)); $("empty").hidden = true; }
       return;
     }
-    groups.append(el("div", { class: "list-tools" }, groupToggle()));
+    groups.append(el("div", { class: "list-tools" }, ssmRefreshButton(rows), groupToggle()));
+    ensureReach(rows);
     for (const g of groupKeys(rows.map((r) => groupKeyOf(r.res)))) {
       const inGroup = rows.filter((r) => groupKeyOf(r.res) === g)
         .sort((x, y) => typeRank(x.res.type) - typeRank(y.res.type) || x.res.name.localeCompare(y.res.name));
@@ -3595,7 +3654,7 @@ function uiBrowserApp() {
     const health = state.health[k] || "";
     return el("div", { class: "row" },
       el("span", { class: "dot " + health, title: health ? "Last doctor result: " + health : "Not checked yet" }),
-      el("div", { class: "name" }, r.res.name, el("small", null, [r.account, state.groupBy === "group" ? TYPE_SHORT[r.res.type] : r.res.group].filter(Boolean).join(" \u00b7 "))),
+      el("div", { class: "name" }, r.res.name, ssmFlag(r), el("small", null, [r.account, state.groupBy === "group" ? TYPE_SHORT[r.res.type] : r.res.group].filter(Boolean).join(" \u00b7 "))),
       el("span", { class: "badge" + (isProd(acct) ? " prod" : "") }, acct.env || "-"),
       el("span", { class: "detail", title: describe(r.res) }, describe(r.res)),
       el("div", { class: "actions" },
@@ -4000,6 +4059,74 @@ function uiBrowserApp() {
       el("button", { class: "seg-btn" + (state.groupBy === "type" ? " on" : ""), "aria-pressed": state.groupBy === "type" ? "true" : "false", onclick: pick("type") }, "Type"));
   }
 
+  // ---- SSM status flags ----
+  // A small flag on each server, and on each database or cluster reached
+  // through an SSM forward, saying whether its instance (or the via/bastion
+  // instance) is running with the SSM agent online. Read-only checks, kept
+  // for a minute per account.
+  const reach = {};
+  const SSM_STOPPED = ["stopped", "stopping", "terminated", "shutting-down"];
+  const ssmTargetOf = (res) => (res.type === "ec2" ? res.instance_id
+    : (res.type === "rds" || res.type === "eks") && res.mode === "ssm-forward" ? res.via : "");
+
+  function ensureReach(rows, force) {
+    const accounts = [...new Set(rows.filter((r) => ssmTargetOf(r.res)).map((r) => r.account))];
+    for (const name of accounts) {
+      const cur = reach[name];
+      if (!force && cur && (cur.pending || Date.now() - cur.at < 60000)) continue;
+      reach[name] = { ...(cur || {}), pending: true, at: Date.now() };
+      (async () => {
+        let data;
+        if (state.demo) {
+          await new Promise((ok) => setTimeout(ok, 300));
+          data = { signedIn: true, instances: {} };
+          for (const r of state.resources.filter((x) => x.account === name)) {
+            const id = ssmTargetOf(r.res);
+            if (!id) continue;
+            const h = state.health[key(r)];
+            data.instances[id] = h === "fail" ? { state: "stopped", ping: "ConnectionLost" } : h === "warn" ? { state: "running", ping: "ConnectionLost", lastPing: new Date(Date.now() - 3 * 3600e3).toISOString() } : { state: "running", ping: "Online" };
+          }
+        } else {
+          try { data = await api("/api/reachability", { method: "POST", body: { account: name } }); } catch (e) { data = { signedIn: false, reason: e.message, instances: {} }; }
+        }
+        reach[name] = { pending: false, at: Date.now(), data };
+        if (!["clients", "edit", "terminal", "environments", "accounts", "resources", "overview"].includes(state.view)) render();
+      })();
+    }
+  }
+
+  function ssmStatus(r) {
+    const id = ssmTargetOf(r.res);
+    if (!id) return null;
+    const via = r.res.type !== "ec2";
+    const what = via ? "Via instance " + id : "Instance " + id;
+    const rc = reach[r.account];
+    if (!rc || !rc.data) return { cls: "unknown", text: rc && rc.pending ? "Checking SSM\u2026" : "SSM not checked yet" };
+    const d = rc.data;
+    if (!d.signedIn) return { cls: "unknown", text: "Not signed in to " + r.account + (d.reason ? " (" + d.reason + ")" : "") + ", so SSM was not checked" };
+    const i = (d.instances || {})[id];
+    if (!i || (!i.state && !i.ping)) return { cls: "unknown", text: "Could not check " + what + ((d.problems || []).length ? ": " + d.problems.join("; ") : "") };
+    if (SSM_STOPPED.includes(i.state)) return { cls: "fail", text: what + " is " + i.state };
+    if (i.ping === "Online") return { cls: "pass", text: what + " is " + (i.state || "up") + " and its SSM agent is online" };
+    if (i.ping === "NotRegistered") return { cls: "warn", text: what + " is " + (i.state || "not found") + " but not registered with SSM (agent not running, or no instance role)" };
+    return { cls: "warn", text: what + " is " + (i.state || "up") + " but its SSM agent is " + (i.ping || "unknown").replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase() +
+      (i.lastPing ? " (last seen " + minutesAgo(Date.parse(i.lastPing)) + " ago)" : "") };
+  }
+
+  function ssmFlag(r) {
+    const st = ssmStatus(r);
+    if (!st) return null;
+    return el("span", { class: "ssm-flag " + st.cls, title: st.text, "aria-label": "SSM: " + st.text }, el("span", { class: "ssm-dot" }), r.res.type === "ec2" ? "SSM" : "via");
+  }
+
+  function ssmRefreshButton(rows) {
+    if (!rows.some((r) => ssmTargetOf(r.res))) return null;
+    return el("button", { class: "btn small", title: "Check again whether these instances are running with the SSM agent online", onclick: () => {
+      ensureReach(rows, true);
+      render();
+    } }, "Check SSM");
+  }
+
   const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
   const accountIdOf = (a) => ({ aws: a.id, azure: a.subscription, gcp: a.project }[cloudOf(a)] || "");
 
@@ -4203,7 +4330,10 @@ function uiBrowserApp() {
     groups.append(acc);
 
     // Resources
-    const res = el("div", { class: "form" }, el("div", { class: "form-head" }, el("h2", null, "Resources"), groupToggle()));
+    const clientRows = c.resources.map((r) => ({ client: c.client, account: r.account, res: r }));
+    const res = el("div", { class: "form" }, el("div", { class: "form-head" }, el("h2", null, "Resources"),
+      el("div", { class: "head-tools" }, ssmRefreshButton(clientRows), groupToggle())));
+    ensureReach(clientRows);
     const rt = el("table", { class: "table" }, el("thead", null, el("tr", null,
       ...["", "Name", "Type", "Account", "Connection", "Target", ""].map((h) => el("th", null, h)))));
     const rtb = el("tbody");
@@ -4223,7 +4353,7 @@ function uiBrowserApp() {
       const fav = state.favorites.has(k);
       rtb.append(el("tr", null,
         el("td", null, el("span", { class: "dot " + (state.health[k] || ""), title: state.health[k] ? "Last doctor result: " + state.health[k] : "Not checked yet" })),
-        el("td", { class: "strong nowrap" }, r.name, r.group ? el("small", null, r.group) : null),
+        el("td", { class: "strong nowrap" }, r.name, ssmFlag(row), r.group ? el("small", null, r.group) : null),
         el("td", { class: "nowrap" }, TYPE_SHORT[r.type] || r.type),
         el("td", { class: "nowrap" }, r.account, " ", el("span", { class: "badge" + (a && isProd(a) ? " prod" : "") }, (a && a.env) || "-")),
         el("td", null, connectionOf(r, a)),
@@ -5127,6 +5257,7 @@ function uiBrowserApp() {
 
   function setDemo(on) {
     for (const n of Object.keys(signinState)) delete signinState[n];
+    for (const n of Object.keys(reach)) delete reach[n];
     state.manageKey = null;
     state.manageAccount = "";
     state.clientPick = "";
@@ -5632,7 +5763,7 @@ async function main(argv, io) {
 module.exports = {
   VERSION, parseYaml, YamlError, parseClient, validateClient, ValidationError, loadClientFile, loadClientDir,
   findAccount, findResource, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, isPrivateIP,
-  startSession, listSessions, endSession, readAudit, loadUiSessionKey,
+  startSession, listSessions, endSession, readAudit, loadUiSessionKey, reachability, ssmTargets,
   doctor, formatReport, createUIHandler, startUI, saveFavorites, loadFavorites, main, UI_SCRIPT, UI_HTML,
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
   kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, windowTitle, cleanTitle, KUBE_BASHRC, wslBrowser, WSL_BROWSER_SH, windowFor, wslProfileName, stripJsonComments, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,

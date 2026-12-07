@@ -66,6 +66,7 @@ Wayfinder works out the right account, role and path, then checks each step.
 | Accounts and resources pages | Settings > **Cloud accounts** (pick a client) and **Resources** (pick a client and account) edit just those parts of a client; resources grouped by type (0.20) | 0.19 |
 | Overview and active sessions | **Overview** page (counts, sign-in by client, active sessions, recent audit log) and **Active sessions** on Favorites, with Disconnect | 0.21 |
 | Resource groups | Resource lists (Servers, Databases, Kubernetes, All, client page, Settings > Resources) are grouped by each resource's **Group**, with Ungrouped last; **Group by: Type** switches to type headings | 0.22 |
+| SSM status flags | Each server (and SSM forward database or cluster, via its bastion) shows whether its instance is running with the SSM agent online; **Check SSM** refreshes | 0.24 |
 
 Windows is the main target today; macOS and Linux work for the CLI and UI
 and will get more polish later.
@@ -278,6 +279,17 @@ a count. **Group by: Type** at the top right switches to EC2 instances, RDS
 databases, EKS clusters and so on; the choice is kept in your browser.
 
 ![Resources grouped by Group](docs/ui-groups.png)
+
+Each EC2 server shows a small **SSM** flag, and each database or cluster
+that connects through an SSM forward shows a **via** flag for its via
+(bastion) instance: green when the instance is running and its SSM agent is
+online, amber when it is running but the agent is offline or not
+registered, red when the instance is stopped, grey when the account isn't
+signed in or it couldn't be checked. Hover for details. Flags are checked
+when a list opens (kept for a minute) and with **Check SSM**; the checks
+only read (`ec2:DescribeInstances`, `ssm:DescribeInstanceInformation`).
+
+![SSM status flags](docs/ui-ssm-flags.png)
 
 The sidebar shows **Overview**, **Favorites**, then **Servers**, **Databases** and
 **Kubernetes** across all clouds, **All**, and **Clients**. The top bar has

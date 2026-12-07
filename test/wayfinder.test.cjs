@@ -1761,3 +1761,29 @@ test("ui link sets the persistent session cookie", async () => {
     assert.equal(JSON.parse((await req("/api/ping", { Cookie: `wayfinder_session=${"s".repeat(64)}` })).body).instance, "i1");
   } finally { server.close(); }
 });
+
+// ---------- SSM status flags ----------
+
+test("reachability: EC2 state and SSM ping for the account's instances, read-only", async () => {
+  const c = w.loadClientFile(EXAMPLE);
+  const prod = c.accounts.find((a) => a.name === "acme-prod");
+  const ids = w.ssmTargets(c, prod);
+  assert.ok(ids.includes("i-0abc1234def567890"));
+  const runner = fakeRunner([
+    ["aws sts", { stdout: CALLER_PROD }],
+    ["aws ssm describe-instance-information", { stdout: SSM_ONLINE }],
+    ["aws ec2 describe-instances", { stdout: JSON.stringify({ Reservations: [{ Instances: [{ InstanceId: "i-0abc1234def567890", State: { Name: "running" } }] }] }) }],
+  ]);
+  const r = await w.reachability({ home: tmp(), runner, net: fakeNet(), getenv: () => undefined }, c, prod);
+  assert.equal(r.signedIn, true);
+  assert.deepEqual(r.instances["i-0abc1234def567890"], { state: "running", ping: "Online", lastPing: "" });
+  // Only describe calls: nothing that changes anything.
+  for (const call of runner.calls) assert.match(call.line, /^aws (sts get-caller-identity|ssm describe-instance-information|ec2 describe-instances) /);
+  // Not signed in: nothing else is called.
+  const off = fakeRunner([["aws sts", { code: 255, stderr: "The SSO session has expired" }]]);
+  const r2 = await w.reachability({ home: tmp(), runner: off, net: fakeNet(), getenv: () => undefined }, c, prod);
+  assert.equal(r2.signedIn, false);
+  assert.equal(off.calls.length, 1);
+  // The UI shows a flag per server.
+  assert.match(w.UI_SCRIPT, /el\("div", \{ class: "name" \}, r\.res\.name, ssmFlag\(r\)/);
+});

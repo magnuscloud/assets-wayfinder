@@ -54,6 +54,8 @@ only by them):
 - AWS: `ssm:StartSession` on the instances and port-forward documents,
   `ssm:DescribeInstanceInformation`, `eks:DescribeCluster`, `rds-db:connect`
   for IAM auth, `secretsmanager:GetSecretValue` only if secrets are used.
+  Optional: `ec2:DescribeInstances` lets the UI's SSM flags show stopped
+  instances (without it they show the SSM agent status only).
 - Azure: Reader on the Bastion and VMs, Virtual Machine User Login (or
   Administrator Login), Azure Kubernetes Service Cluster User Role.
 - Google Cloud: IAP-secured Tunnel User, Compute Viewer (plus OS Login roles
