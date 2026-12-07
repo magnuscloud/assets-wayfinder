@@ -290,7 +290,7 @@ UI under **Settings**, **Terminal**, or from the CLI:
 
 | Setting | What it controls | Windows | macOS | Linux |
 |---|---|---|---|---|
-| `terminal` | The window the UI's Connect and Sign in buttons open | `auto` (default console window), `windows-terminal` | `auto` (Terminal), `iterm` | `auto`, `gnome-terminal`, `konsole`, `xterm` |
+| `terminal` | The window the UI's Connect and Sign in buttons open | `auto` (default console window), `windows-terminal` | `auto` (Terminal), `iterm` | `auto` (Windows Terminal when in WSL), `windows-terminal` (WSL only), `gnome-terminal`, `konsole`, `xterm` |
 | `shell` | The shell `kube` opens with `KUBECONFIG` set | `auto` (PowerShell 7, else Windows PowerShell), `pwsh`, `powershell`, `cmd`, `git-bash`, `wsl` | `auto` (your login shell), `zsh`, `bash` | `auto`, `bash`, `zsh` |
 | `wsl_distro` | Windows only: the WSL distribution the `wsl` shell opens | empty = your default distribution, or a name from `wsl -l` | | |
 
@@ -339,8 +339,16 @@ node wayfinder.cjs kube acme-prod eks-main --shell cmd   # just this once
 - **Wayfinder inside WSL**: you can also run Wayfinder itself in WSL
   (`node wayfinder.cjs ui` there). It then works as on Linux, with WSL's own
   cloud tools and sign-ins, and the UI still opens in your Windows browser.
-  The UI's Connect needs a Linux terminal program in WSL; otherwise it shows
-  the command to run.
+  From 0.15, Connect and Sign in then open a **Windows Terminal** tab running
+  `wsl.exe` in the same distribution, with that distribution's Windows
+  Terminal profile (so your usual font and colours), instead of an X
+  terminal window through WSLg with its small bitmap font. This is what
+  `terminal: auto` (or `windows-terminal`) does in WSL; pick `xterm`,
+  `gnome-terminal` or `konsole` to get a Linux window instead. Wayfinder
+  passes your PATH and Wayfinder folder to the new tab through a one-use
+  script under `<home>/state/` that deletes itself. It needs Windows interop
+  with the Windows PATH appended (the WSL defaults) so `wt.exe` can be found;
+  without it a Linux terminal opens and the Connect message says why.
 
 ![Terminal settings](docs/ui-terminal-settings.png)
 

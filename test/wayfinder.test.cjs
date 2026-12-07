@@ -1448,3 +1448,43 @@ test("WSL kube connections open in Windows Terminal with the distribution's prof
   assert.equal(w.planTerminal("win32", "windows-terminal", "n", "s", ["kube"], "h", have, { profile: 'x";calc' }).args.includes("--profile"), false);
   assert.equal(JSON.parse(w.stripJsonComments('{ // c\n "u": "http://x/*y*/", /* b */ "l": [1,2,],\n}')).u, "http://x/*y*/");
 });
+
+test("Wayfinder inside WSL: windows open as Windows Terminal tabs running wsl.exe, not an X terminal", () => {
+  const settings = { terminal: "auto", shell: "auto", wsl_distro: "", environments: [] };
+  const wt = { inWsl: () => true, wslDistro: () => "Ubuntu", profiles: () => [{ name: "Ubuntu", source: "Windows.Terminal.Wsl" }], defaultDistro: () => "" };
+  const have = finder({ wt: "/mnt/c/Users/ariv/AppData/Local/Microsoft/WindowsApps/wt.exe" });
+  const win = w.windowFor(settings, "ssh", "linux", have, wt);
+  assert.equal(win.choice, "wsl-wt");
+  assert.equal(win.note, 'Windows Terminal, profile "Ubuntu"');
+  assert.equal(w.windowFor(settings, "login", "linux", have, wt).choice, "wsl-wt");
+  // A Linux terminal picked by name is kept; no wt.exe falls back with a note.
+  assert.equal(w.windowFor({ ...settings, terminal: "xterm" }, "kube", "linux", have, wt).choice, "xterm");
+  const none = w.windowFor(settings, "kube", "linux", finder({}), wt);
+  assert.equal(none.choice, "auto");
+  assert.match(none.note, /not found from WSL/);
+  assert.throws(() => w.windowFor({ ...settings, terminal: "windows-terminal" }, "kube", "linux", finder({}), wt), /not found from WSL/);
+  // Not WSL: unchanged.
+  assert.deepEqual(w.windowFor(settings, "kube", "linux", have, { ...wt, inWsl: () => false }), { choice: "auto", options: {}, note: "" });
+
+  const plan = w.planTerminal("linux", "wsl-wt", "/home/ariv/.asdf/installs/nodejs/22/bin/node", "/home/ariv/wf/wayfinder.cjs", ["kube", "acme-dev", "eks-main", "--audited", "--pause"],
+    "/home/ariv/.wayfinder", have, { ...win.options, path: "/home/ariv/.asdf/shims:/usr/bin:/mnt/c/Program Files/Amazon", cwd: "/home/ariv/wf", launcher: "/home/ariv/.wayfinder/state/launch-abc.sh" });
+  assert.equal(plan.file, "/mnt/c/Users/ariv/AppData/Local/Microsoft/WindowsApps/wt.exe");
+  assert.deepEqual(plan.args, ["-w", "new", "new-tab", "--profile", "Ubuntu", "--title", "Wayfinder", "wsl.exe", "--distribution", "Ubuntu", "--exec", "/bin/sh", "/home/ariv/.wayfinder/state/launch-abc.sh"]);
+  const body = plan.files["/home/ariv/.wayfinder/state/launch-abc.sh"];
+  assert.match(body, /^#!\/bin\/sh\nrm -f "\$0"\n/);
+  assert.match(body, /export PATH='\/home\/ariv\/.asdf\/shims:\/usr\/bin:\/mnt\/c\/Program Files\/Amazon' WAYFINDER_HOME='\/home\/ariv\/.wayfinder'/);
+  assert.match(body, /exec '\/home\/ariv\/.asdf\/installs\/nodejs\/22\/bin\/node' '\/home\/ariv\/wf\/wayfinder.cjs' --home '\/home\/ariv\/.wayfinder' 'kube' 'acme-dev' 'eks-main' '--audited' '--pause'\n$/);
+  assert.throws(() => w.planTerminal("linux", "wsl-wt", "n", "s", ["kube"], "/h", have, { ...win.options, launcher: "/my home/x.sh" }), /cannot pass on/);
+  // Run the generated script with a fake node: it deletes itself and passes the arguments.
+  const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "wf-launch-"));
+  const fakeNode = path.join(dir, "node");
+  fs.writeFileSync(fakeNode, '#!/bin/sh\necho "$WAYFINDER_HOME|$*"\n', { mode: 0o755 });
+  const launcher = path.join(dir, "launch.sh");
+  const p2 = w.planTerminal("linux", "wsl-wt", fakeNode, "/wf.cjs", ["ssh", "a", "b"], dir, have, { ...win.options, path: "/usr/bin:/bin", cwd: dir, launcher });
+  fs.writeFileSync(launcher, p2.files[launcher], { mode: 0o700 });
+  if (process.platform !== "win32") {
+    const out = require("node:child_process").execFileSync("/bin/sh", [launcher]).toString();
+    assert.equal(out, `${dir}|/wf.cjs --home ${dir} ssh a b\n`);
+    assert.equal(fs.existsSync(launcher), false);
+  }
+});

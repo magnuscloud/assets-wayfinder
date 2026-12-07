@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.14.2";
+const VERSION = "0.15.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -2124,7 +2124,8 @@ async function discover(deps, client, account) {
 const TERMINAL_CHOICES = {
   win32: [["auto", "Default console window"], ["windows-terminal", "Windows Terminal"]],
   darwin: [["auto", "Terminal"], ["iterm", "iTerm2"]],
-  linux: [["auto", "System default"], ["gnome-terminal", "GNOME Terminal"], ["konsole", "Konsole"], ["xterm", "xterm"]],
+  linux: [["auto", "System default (Windows Terminal when running in WSL)"], ["windows-terminal", "Windows Terminal (when running in WSL)"],
+    ["gnome-terminal", "GNOME Terminal"], ["konsole", "Konsole"], ["xterm", "xterm"]],
 };
 const SHELL_CHOICES = {
   win32: [["auto", "PowerShell 7 if installed, else Windows PowerShell"], ["pwsh", "PowerShell 7"], ["powershell", "Windows PowerShell 5.1"],
@@ -2293,6 +2294,19 @@ function planTerminal(platform, choice, node, script, args, home, find, options 
     return { file: "cmd.exe", args: ["/d", "/s", "/c", `"start "Wayfinder" ${q(node)} ${q(script)} ${args.map(q).join(" ")}"`], verbatim: true, comspec: true };
   }
   const sh = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+  if (choice === "wsl-wt") {
+    // Windows Terminal starts the tab with wsl.exe, which does not carry
+    // this process's environment, so a one-use script (it deletes itself)
+    // sets PATH and the Wayfinder folder and runs the command.
+    const launcher = options.launcher;
+    if (!launcher || /[\s;"']/.test(launcher)) throw new Error("the Wayfinder folder path has characters Windows Terminal cannot pass on");
+    if (!WSL_DISTRO.test(options.distro || "")) throw new Error("unknown WSL distribution");
+    const body = ["#!/bin/sh", 'rm -f "$0"', `export PATH=${sh(options.path || "/usr/local/bin:/usr/bin:/bin")} WAYFINDER_HOME=${sh(home)}`,
+      `cd ${sh(options.cwd || home)} 2>/dev/null`, `exec ${sh(node)} ${sh(script)} --home ${sh(home)} ${args.map(sh).join(" ")}`, ""].join("\n");
+    const profile = options.profile && !/[;"]/.test(options.profile) ? ["--profile", options.profile] : [];
+    return { file: options.wt, args: ["-w", "new", "new-tab", ...profile, "--title", "Wayfinder", "wsl.exe", "--distribution", options.distro, "--exec", "/bin/sh", launcher],
+      verbatim: false, files: { [launcher]: body } };
+  }
   const line = `WAYFINDER_HOME=${sh(home)} ${sh(node)} ${sh(script)} ${args.join(" ")}`;
   if (key === "darwin") {
     if (choice === "iterm") {
@@ -2302,6 +2316,7 @@ function planTerminal(platform, choice, node, script, args, home, find, options 
     }
     return { file: "osascript", args: ["-e", `tell application "Terminal" to do script ${JSON.stringify(line)}`, "-e", 'tell application "Terminal" to activate'], verbatim: false };
   }
+  if (choice === "windows-terminal") choice = "auto"; // outside WSL: no Windows Terminal
   const named = { "gnome-terminal": ["--", node, script, ...args], konsole: ["-e", node, script, ...args], xterm: ["-e", node, script, ...args] };
   if (named[choice]) {
     const f = find(choice);
@@ -2328,12 +2343,32 @@ function findProgram(name) {
     }
     try { if (fs.readdirSync(apps).some((n) => n.toLowerCase() === "wt.exe")) return path.join(apps, "wt.exe"); } catch { /* no folder */ }
   }
+  // Wayfinder running inside WSL: Windows Terminal through WSL interop. The
+  // Windows folders are on PATH; the Store alias is a reparse point that
+  // stat() cannot follow, so lstat() it.
+  if (!IS_WINDOWS && name === "wt" && inWsl()) {
+    for (const d of (process.env.PATH || "").split(":").filter((x) => x.startsWith("/mnt/"))) {
+      const f = path.join(d, "wt.exe");
+      try { fs.lstatSync(f); return f; } catch { /* keep looking */ }
+    }
+  }
   if (IS_WINDOWS && name === "pwsh") {
     const p7 = path.join(process.env.ProgramFiles || "C:\\Program Files", "PowerShell", "7", "pwsh.exe");
     if (fs.existsSync(p7)) return p7;
   }
   return null;
 }
+// True when this Linux is WSL (Wayfinder run with node inside WSL).
+let wslCache;
+function inWsl() {
+  if (wslCache === undefined) {
+    let v = "";
+    try { v = fs.readFileSync("/proc/version", "utf8"); } catch { /* not Linux */ }
+    wslCache = process.platform === "linux" && (!!process.env.WSL_DISTRO_NAME || /microsoft/i.test(v));
+  }
+  return wslCache;
+}
+
 findProgram.exists = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
 
 // Opens a new terminal window running a Wayfinder command, for the UI's
@@ -2356,7 +2391,10 @@ function settingsView(home, platform = process.platform, find = findProgram, dis
   const list = (kind, choices) => choices[key].map(([value, label]) => ({ value, label, found: have(kind, value) }));
   const settings = loadSettings(home);
   // Which window a WSL Kubernetes connection opens, so it can be checked.
-  const wslWindow = key === "win32" && settings.shell === "wsl" ? windowFor(settings, "kube", platform, find).note : "";
+  let wslWindow = "";
+  if ((key === "win32" && settings.shell === "wsl") || (key === "linux" && inWsl())) {
+    try { wslWindow = windowFor(settings, "kube", platform, find).note; } catch (e) { wslWindow = e.message; }
+  }
   return { platform: key, settings, terminal: list("terminal", TERMINAL_CHOICES), shell: list("shell", SHELL_CHOICES), wslDistros, wslWindow };
 }
 
@@ -2377,8 +2415,22 @@ function parseWslList(buf) {
 // window (conhost) would use the small legacy console font instead.
 // note says in words which window it is, for the Connect message and
 // `settings`, so a wrong-looking window can be explained.
-function windowFor(settings, action, platform = process.platform, find = findProgram, wt = { defaultDistro: defaultWslDistro, profiles: wtProfiles }) {
+function windowFor(settings, action, platform = process.platform, find = findProgram, wt = realWt) {
   const plain = (note) => ({ choice: settings.terminal, options: {}, note });
+  // Wayfinder itself running inside WSL: every window (Connect, Sign in)
+  // opens as a Windows Terminal tab running wsl.exe in this distribution,
+  // with its profile, instead of an X terminal through WSLg (bitmap font).
+  if (platformKey(platform) === "linux" && wt.inWsl() && (settings.terminal === "auto" || settings.terminal === "windows-terminal")) {
+    const wtPath = find("wt");
+    const distro = wt.wslDistro();
+    if (!wtPath || !distro) {
+      if (settings.terminal === "windows-terminal") throw new Error("Windows Terminal (wt.exe) was not found from WSL; check that Windows interop and appendWindowsPath are on, or pick another terminal in Settings");
+      return { choice: "auto", options: {}, note: "Windows Terminal (wt.exe) was not found from WSL, so a Linux terminal window opened through WSLg" };
+    }
+    const profile = wslProfileName(distro, wt.profiles());
+    return { choice: "wsl-wt", options: { wt: wtPath, distro, profile }, wt: wtPath, distro, profile,
+      note: profile ? `Windows Terminal, profile "${profile}"` : `Windows Terminal, default profile (no profile found for WSL distribution ${distro})` };
+  }
   if (platformKey(platform) !== "win32" || action !== "kube" || settings.shell !== "wsl") return plain("");
   const wtPath = find("wt");
   if (!wtPath) {
@@ -2416,7 +2468,7 @@ function wslProfileName(distro, profiles) {
 // unpackaged install). Comments in that file are allowed, so they are
 // removed before parsing.
 function wtProfiles(getenv = (k) => process.env[k]) {
-  const local = getenv("LOCALAPPDATA");
+  const local = getenv("LOCALAPPDATA") || (inWsl() ? wslWindowsLocalAppData() : "");
   if (!local) return [];
   const files = [
     path.join(local, "Packages", "Microsoft.WindowsTerminal_8wekyb3d8bbwe", "LocalState", "settings.json"),
@@ -2459,6 +2511,20 @@ function stripJsonComments(text) {
   return out.replace(/,(\s*[}\]])/g, "$1");
 }
 
+// Inside WSL: Windows' %LOCALAPPDATA% as a /mnt/... path, or "".
+let localAppDataCache;
+function wslWindowsLocalAppData() {
+  if (localAppDataCache !== undefined) return localAppDataCache;
+  localAppDataCache = "";
+  try {
+    const win = childProcess.execFileSync("cmd.exe", ["/d", "/c", "echo %LOCALAPPDATA%"], { cwd: "/mnt/c", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
+    if (/^[A-Za-z]:\\/.test(win)) localAppDataCache = childProcess.execFileSync("wslpath", ["-u", win], { timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
+  } catch { /* interop off */ }
+  return localAppDataCache;
+}
+
+const realWt = { defaultDistro: () => defaultWslDistro(), profiles: () => wtProfiles(), inWsl: () => inWsl(), wslDistro: () => process.env.WSL_DISTRO_NAME || "" };
+
 // The default WSL distribution's name, from the registry.
 function defaultWslDistro() {
   const key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss";
@@ -2487,7 +2553,13 @@ function listWslDistros(wsl) {
 
 function launchTerminal(args, env, choice = "auto", options = {}) {
   for (const a of args) if (!SAFE_ARG.test(a)) throw new Error(`refusing to launch with argument ${JSON.stringify(a)}`);
-  const plan = planTerminal(process.platform, choice, process.execPath, __filename, args, env.WAYFINDER_HOME, findProgram, options);
+  const opts = choice === "wsl-wt" ? { ...options, path: env.PATH || process.env.PATH, cwd: process.cwd(),
+    launcher: path.join(env.WAYFINDER_HOME, "state", `launch-${crypto.randomBytes(6).toString("hex")}.sh`) } : options;
+  const plan = planTerminal(process.platform, choice, process.execPath, __filename, args, env.WAYFINDER_HOME, findProgram, opts);
+  for (const [f, text] of Object.entries(plan.files || {})) {
+    fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(f, text, { mode: 0o700 });
+  }
   const file = plan.comspec ? (process.env.ComSpec || "cmd.exe") : plan.file;
   const child = childProcess.spawn(file, plan.args, { windowsVerbatimArguments: !!plan.verbatim, detached: true, stdio: "ignore", env });
   child.on("error", () => {});
@@ -2730,11 +2802,11 @@ function createUIHandler(opts) {
             }
             if (cloudOf(account) !== "aws") {
               try { launch(["login", account.name, "--pause"], termEnv); } catch (e) { return json(res, 500, { error: e.message }); }
-              return json(res, 200, { ok: true, message: `A terminal window opened to sign in to ${CLOUD_NAME[cloudOf(account)]}. Finish in your browser, then check again.` });
+              return json(res, 200, { ok: true, message: `A terminal window opened${windowNote ? " (" + windowNote.replace(/\.$/, "") + ")" : ""} to sign in to ${CLOUD_NAME[cloudOf(account)]}. Finish in your browser, then check again.` });
             }
             if (signinOf(client, account) !== AUTH_SSO) return json(res, 400, { error: "this account signs in with pasted credentials", paste: true });
             try { launch(["login", account.name, "--pause"], termEnv); } catch (e) { return json(res, 500, { error: e.message }); }
-            return json(res, 200, { ok: true, message: `A terminal window opened for ${client.client}'s SSO sign-in. Approve the request in your browser; it covers all ${ssoAccounts(client).length} SSO account(s).` });
+            return json(res, 200, { ok: true, message: `A terminal window opened${windowNote ? " (" + windowNote.replace(/\.$/, "") + ")" : ""} for ${client.client}'s SSO sign-in. Approve the request in your browser; it covers all ${ssoAccounts(client).length} SSO account(s).` });
           }
 
           if (route === "POST /api/credentials") {
@@ -2758,8 +2830,9 @@ function createUIHandler(opts) {
           if (isProd(account, prodEnvs(opts.home)) && !reason) return json(res, 400, { error: "a reason is required for production", needsReason: true });
           auditLog(opts.home, { client: client.client, account: account.name, resource: target.name, action, reason: reason || undefined, via: "ui" });
           try { launch([action, account.name, target.name, "--audited", "--pause"], termEnv); } catch (e) { return json(res, 500, { error: e.message }); }
-          return json(res, 200, { ok: true, action,
-            message: action === "ssh" ? (target.os === "windows" ? `Opened a terminal window that starts Remote Desktop to ${target.name}.` : `Opened a terminal window with a shell on ${target.name}.`)
+          const shown = windowNote && action !== "kube" ? ` (${windowNote.replace(/\.$/, "")})` : "";
+          return json(res, 200, { ok: true, action, window: windowNote,
+            message: shown ? (action === "ssh" ? `Opened a terminal window for ${target.name}${shown}.` : `Opened a terminal window for ${target.name}${shown}. It shows the host, port and password${target.type === "rds" ? ", and keeps any tunnel open" : ""}.`) : action === "ssh" ? (target.os === "windows" ? `Opened a terminal window that starts Remote Desktop to ${target.name}.` : `Opened a terminal window with a shell on ${target.name}.`)
               : action === "kube" ? `Opened a terminal window with kubectl set up for ${target.name}.${windowNote ? " " + windowNote + (/\.$/.test(windowNote) ? "" : ".") : ""}`
                 : `Opened a terminal window for ${target.name}. It shows the host, port and password${target.type === "rds" ? ", and keeps any tunnel open" : ""}.` });
         }
@@ -3478,9 +3551,9 @@ function uiBrowserApp() {
       "(through WSL interop), because those are the ones Wayfinder signed in and they can reach its tunnels on localhost. Your Linux tools stay available with: command kubectl. " +
       "Kubernetes connections open in Windows Terminal with the distribution's own profile (its font and colours) when Windows Terminal is installed; without it they open in the plain console window. " +
       "Other connections and Sign in still open the terminal window chosen here: Session Manager, Remote Desktop and database tunnels are Windows programs. Needs WSL with bash and Windows interop turned on (the default).");
-    const wslWindowNote = view.wslWindow ? el("p", { class: "help" }, "Right now Kubernetes Connect opens: " + view.wslWindow) : null;
+    const wslWindowNote = view.wslWindow ? el("p", { class: "help" }, (view.platform === "win32" ? "Right now Kubernetes Connect opens: " : "Wayfinder is running inside WSL. Connect and Sign in open: ") + view.wslWindow) : null;
     const distroField = field("WSL distribution", pick.wsl_distro, (v) => { pick.wsl_distro = v; }, { options: distroOptions });
-    const showWsl = () => { const on = pick.shell === "wsl"; distroField.style.display = on ? "" : "none"; wslHelp.style.display = on ? "" : "none"; if (wslWindowNote) wslWindowNote.style.display = on ? "" : "none"; };
+    const showWsl = () => { const on = pick.shell === "wsl"; distroField.style.display = on ? "" : "none"; wslHelp.style.display = on ? "" : "none"; if (wslWindowNote && view.platform === "win32") wslWindowNote.style.display = on ? "" : "none"; };
     const options = (list) => list.map((c) => [c.value, c.label + (c.found ? "" : " (not found)")]);
     const os = { win32: "Windows", darwin: "macOS", linux: "Linux" }[view.platform];
     groups.replaceChildren(el("div", { class: "form" },
@@ -4762,8 +4835,8 @@ async function main(argv, io) {
         }
         if (view.platform === "win32") {
           io.out(`wsl-distro: ${view.settings.wsl_distro || "default"}${view.wslDistros.length ? "   (installed: " + view.wslDistros.join(", ") + ")" : "   (no WSL distribution found)"}\n`);
-          if (view.wslWindow) io.out(`UI Connect for Kubernetes opens: ${view.wslWindow}\n`);
         }
+        if (view.wslWindow) io.out(`${view.platform === "win32" ? "UI Connect for Kubernetes opens" : "UI Connect and Sign in open (WSL)"}: ${view.wslWindow}\n`);
         io.out("\nChange with: node wayfinder.cjs settings terminal <choice>   or   settings shell <choice>" +
           (view.platform === "win32" ? "   or   settings wsl-distro <name|default>" : "") + "\n");
         return 0;
