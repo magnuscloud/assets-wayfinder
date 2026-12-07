@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.14.1";
+const VERSION = "0.14.2";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -2319,8 +2319,14 @@ function findProgram(name) {
   const p = lookPath(name);
   if (p) return p;
   if (IS_WINDOWS && name === "wt" && process.env.LOCALAPPDATA) {
-    const alias = path.join(process.env.LOCALAPPDATA, "Microsoft", "WindowsApps", "wt.exe");
-    try { fs.lstatSync(alias); return alias; } catch { /* not installed */ }
+    // Store installs only leave app execution aliases, which stat() cannot
+    // read; look for the alias itself (lstat, or the folder listing).
+    const apps = path.join(process.env.LOCALAPPDATA, "Microsoft", "WindowsApps");
+    for (const alias of [path.join(apps, "wt.exe"), path.join(apps, "Microsoft.WindowsTerminal_8wekyb3d8bbwe", "wt.exe"),
+      path.join(apps, "Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe", "wt.exe")]) {
+      try { fs.lstatSync(alias); return alias; } catch { /* keep looking */ }
+    }
+    try { if (fs.readdirSync(apps).some((n) => n.toLowerCase() === "wt.exe")) return path.join(apps, "wt.exe"); } catch { /* no folder */ }
   }
   if (IS_WINDOWS && name === "pwsh") {
     const p7 = path.join(process.env.ProgramFiles || "C:\\Program Files", "PowerShell", "7", "pwsh.exe");
@@ -2348,7 +2354,10 @@ function settingsView(home, platform = process.platform, find = findProgram, dis
     return !!find(v);
   };
   const list = (kind, choices) => choices[key].map(([value, label]) => ({ value, label, found: have(kind, value) }));
-  return { platform: key, settings: loadSettings(home), terminal: list("terminal", TERMINAL_CHOICES), shell: list("shell", SHELL_CHOICES), wslDistros };
+  const settings = loadSettings(home);
+  // Which window a WSL Kubernetes connection opens, so it can be checked.
+  const wslWindow = key === "win32" && settings.shell === "wsl" ? windowFor(settings, "kube", platform, find).note : "";
+  return { platform: key, settings, terminal: list("terminal", TERMINAL_CHOICES), shell: list("shell", SHELL_CHOICES), wslDistros, wslWindow };
 }
 
 // Installed WSL distributions, by name. Docker Desktop's internal ones
@@ -2366,10 +2375,22 @@ function parseWslList(buf) {
 // profile when Windows Terminal is installed, so it looks like the
 // engineer's usual WSL terminal (font, colours). The default console
 // window (conhost) would use the small legacy console font instead.
+// note says in words which window it is, for the Connect message and
+// `settings`, so a wrong-looking window can be explained.
 function windowFor(settings, action, platform = process.platform, find = findProgram, wt = { defaultDistro: defaultWslDistro, profiles: wtProfiles }) {
-  if (platformKey(platform) !== "win32" || action !== "kube" || settings.shell !== "wsl" || !find("wt")) return { choice: settings.terminal, options: {} };
+  const plain = (note) => ({ choice: settings.terminal, options: {}, note });
+  if (platformKey(platform) !== "win32" || action !== "kube" || settings.shell !== "wsl") return plain("");
+  const wtPath = find("wt");
+  if (!wtPath) {
+    return plain("Windows Terminal (wt.exe) was not found, so WSL opened in the plain console window, which uses the small console font. " +
+      "Install Windows Terminal (Microsoft Store or winget install Microsoft.WindowsTerminal) to get your WSL profile's font.");
+  }
   const distro = settings.wsl_distro || wt.defaultDistro() || "";
-  return { choice: "windows-terminal", options: { profile: wslProfileName(distro, wt.profiles()) } };
+  const profiles = wt.profiles();
+  const profile = wslProfileName(distro, profiles);
+  return { choice: "windows-terminal", options: { profile }, wt: wtPath, distro, profile,
+    note: profile ? `Windows Terminal, profile "${profile}"` :
+      `Windows Terminal, default profile (no Windows Terminal profile found for ${distro ? "WSL distribution " + distro : "your default WSL distribution"})` };
 }
 
 // The Windows Terminal profile for a distribution: the one Windows Terminal
@@ -2687,8 +2708,10 @@ function createUIHandler(opts) {
           const { client, account } = found;
           const deps = opts.deps;
           const launchFn = deps.launchTerminal || launchTerminal;
+          let windowNote = "";
           const launch = (args, env) => {
             const win = (deps.windowFor || windowFor)(loadSettings(opts.home), args[0]);
+            windowNote = win.note || "";
             return launchFn(args, env, win.choice, win.options);
           };
           const termEnv = { ...process.env, WAYFINDER_HOME: opts.home };
@@ -2737,7 +2760,7 @@ function createUIHandler(opts) {
           try { launch([action, account.name, target.name, "--audited", "--pause"], termEnv); } catch (e) { return json(res, 500, { error: e.message }); }
           return json(res, 200, { ok: true, action,
             message: action === "ssh" ? (target.os === "windows" ? `Opened a terminal window that starts Remote Desktop to ${target.name}.` : `Opened a terminal window with a shell on ${target.name}.`)
-              : action === "kube" ? `Opened a terminal window with kubectl set up for ${target.name}.`
+              : action === "kube" ? `Opened a terminal window with kubectl set up for ${target.name}.${windowNote ? " " + windowNote + (/\.$/.test(windowNote) ? "" : ".") : ""}`
                 : `Opened a terminal window for ${target.name}. It shows the host, port and password${target.type === "rds" ? ", and keeps any tunnel open" : ""}.` });
         }
         default:
@@ -3455,8 +3478,9 @@ function uiBrowserApp() {
       "(through WSL interop), because those are the ones Wayfinder signed in and they can reach its tunnels on localhost. Your Linux tools stay available with: command kubectl. " +
       "Kubernetes connections open in Windows Terminal with the distribution's own profile (its font and colours) when Windows Terminal is installed; without it they open in the plain console window. " +
       "Other connections and Sign in still open the terminal window chosen here: Session Manager, Remote Desktop and database tunnels are Windows programs. Needs WSL with bash and Windows interop turned on (the default).");
+    const wslWindowNote = view.wslWindow ? el("p", { class: "help" }, "Right now Kubernetes Connect opens: " + view.wslWindow) : null;
     const distroField = field("WSL distribution", pick.wsl_distro, (v) => { pick.wsl_distro = v; }, { options: distroOptions });
-    const showWsl = () => { const on = pick.shell === "wsl"; distroField.style.display = on ? "" : "none"; wslHelp.style.display = on ? "" : "none"; };
+    const showWsl = () => { const on = pick.shell === "wsl"; distroField.style.display = on ? "" : "none"; wslHelp.style.display = on ? "" : "none"; if (wslWindowNote) wslWindowNote.style.display = on ? "" : "none"; };
     const options = (list) => list.map((c) => [c.value, c.label + (c.found ? "" : " (not found)")]);
     const os = { win32: "Windows", darwin: "macOS", linux: "Linux" }[view.platform];
     groups.replaceChildren(el("div", { class: "form" },
@@ -3468,6 +3492,7 @@ function uiBrowserApp() {
         field("Shell for Kubernetes", pick.shell, (v) => { pick.shell = v; showWsl(); }, { options: options(view.shell) }),
         view.platform === "win32" ? distroField : null),
       view.platform === "win32" ? wslHelp : null,
+      wslWindowNote,
       view.platform === "win32" ? el("p", { class: "help" }, "Git Bash's own window is not offered for Connect because interactive cloud sessions can misbehave in it; pick Git Bash as the shell and Windows Terminal as the window instead.") : null,
       el("div", { class: "form-actions" },
         el("button", { class: "btn primary", onclick: async () => {
@@ -4737,6 +4762,7 @@ async function main(argv, io) {
         }
         if (view.platform === "win32") {
           io.out(`wsl-distro: ${view.settings.wsl_distro || "default"}${view.wslDistros.length ? "   (installed: " + view.wslDistros.join(", ") + ")" : "   (no WSL distribution found)"}\n`);
+          if (view.wslWindow) io.out(`UI Connect for Kubernetes opens: ${view.wslWindow}\n`);
         }
         io.out("\nChange with: node wayfinder.cjs settings terminal <choice>   or   settings shell <choice>" +
           (view.platform === "win32" ? "   or   settings wsl-distro <name|default>" : "") + "\n");

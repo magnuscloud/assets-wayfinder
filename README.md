@@ -329,7 +329,10 @@ node wayfinder.cjs kube acme-prod eks-main --shell cmd   # just this once
     your usual WSL terminal (0.14.1). Wayfinder finds the profile in Windows
     Terminal's settings; your default distribution comes from the registry.
     Without Windows Terminal they open in the plain console window, which
-    uses the small legacy console font.
+    uses the small legacy console font. `node wayfinder.cjs settings`, the
+    Settings page and the Connect message say which window and profile are
+    used (0.14.2). After updating `wayfinder.cjs`, restart
+    `node wayfinder.cjs ui`: a running UI keeps the old code.
   - Only the Kubernetes shell uses WSL. Other connections and Sign in still
     open the window chosen in `terminal`, because Session Manager, Remote
     Desktop and database tunnels are Windows programs.
