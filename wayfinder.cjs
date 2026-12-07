@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.8.0";
+const VERSION = "0.9.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -179,14 +179,43 @@ const AUTH_STS = "sts"; // temporary STS credentials pasted by the engineer
 const MODE_DIRECT = "direct"; // laptop routes to the VPC over the private network
 const MODE_SSM_FORWARD = "ssm-forward"; // tunnel through an SSM-managed instance
 
+// Clouds and the resource types each one offers. An account is AWS unless
+// it says cloud: azure or cloud: gcp.
+const CLOUDS = ["aws", "azure", "gcp"];
+const cloudOf = (account) => account.cloud || "aws";
+const TYPES_BY_CLOUD = {
+  aws: ["ec2", "rds", "eks"],
+  azure: ["azure-vm", "azure-db", "aks"],
+  gcp: ["gcp-vm", "gcp-db", "gke"],
+};
+// What Connect does for each resource type.
+const ACTION_BY_TYPE = { ec2: "ssh", "azure-vm": "ssh", "gcp-vm": "ssh", rds: "db", "azure-db": "db", "gcp-db": "db", eks: "kube", aks: "kube", gke: "kube" };
+
 const KEYS = {
   client: ["version", "client", "auth", "accounts", "resources"],
   auth: ["method", "sso"],
   sso: ["start_url", "region"],
-  account: ["name", "id", "region", "role", "env", "bastion"],
-  resource: ["name", "type", "account", "group", "instance_id", "endpoint", "port", "engine", "db_user",
-    "db_auth", "secret_id", "cluster", "mode", "via", "local_port"],
+  account: ["name", "cloud", "id", "region", "role", "subscription", "tenant", "project", "env", "bastion", "bastion_group"],
+  resource: ["name", "type", "account", "group", "instance_id", "resource_id", "instance", "zone", "os", "endpoint", "port", "engine", "db_user",
+    "db_auth", "secret_id", "cluster", "resource_group", "location", "mode", "via", "local_port"],
 };
+// Keys each cloud's accounts may use, and keys each non-AWS resource type
+// may use (AWS types keep their own checks below).
+const ACCOUNT_KEYS = {
+  aws: ["name", "cloud", "id", "region", "role", "env", "bastion"],
+  azure: ["name", "cloud", "subscription", "tenant", "env", "bastion", "bastion_group"],
+  gcp: ["name", "cloud", "project", "env"],
+};
+const COMMON_RESOURCE_KEYS = ["name", "type", "account", "group"];
+const TYPE_KEYS = {
+  "azure-vm": ["resource_id", "os"],
+  "gcp-vm": ["instance", "zone", "os"],
+  "azure-db": ["endpoint", "port", "engine", "db_user", "db_auth"],
+  "gcp-db": ["endpoint", "port", "engine", "db_user", "db_auth"],
+  aks: ["cluster", "resource_group"],
+  gke: ["cluster", "location"],
+};
+const AWS_ONLY_RESOURCE_KEYS = ["resource_id", "instance", "zone", "os", "resource_group", "location"];
 
 const RE = {
   name: /^[a-z0-9][a-z0-9-]{0,62}$/,
@@ -195,6 +224,14 @@ const RE = {
   instance: /^(i|mi)-[0-9a-f]{8,17}$/,
   role: /^[A-Za-z0-9+=,.@_-]{1,64}$/,
   host: /^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/,
+  guid: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+  tenant: /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+)$/i,
+  azureName: /^[A-Za-z0-9][A-Za-z0-9._()-]{0,89}$/,
+  azureVmId: /^\/subscriptions\/([0-9a-f-]{36})\/resourceGroups\/[A-Za-z0-9._()-]{1,90}\/providers\/Microsoft\.Compute\/virtualMachines\/[A-Za-z0-9._-]{1,64}$/i,
+  gcpProject: /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/,
+  gcpName: /^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$/,
+  gcpZone: /^[a-z]+-[a-z]+[0-9]+-[a-z]$/,
+  gcpLocation: /^[a-z]+-[a-z]+[0-9]+(-[a-z])?$/,
 };
 
 class ValidationError extends Error {
@@ -224,9 +261,12 @@ function validateClient(c) {
   if (c.version !== SCHEMA_VERSION) add(`version must be ${SCHEMA_VERSION}, got ${JSON.stringify(c.version)}`);
   if (!RE.name.test(str(c.client))) add(`client "${str(c.client)}" must be lowercase letters, digits and dashes`);
 
+  const accountList = Array.isArray(c.accounts) ? c.accounts : [];
+  const hasAws = accountList.some((a) => isObj(a) && (a.cloud === undefined || a.cloud === "aws"));
   const auth = isObj(c.auth) ? c.auth : {};
-  if (!isObj(c.auth)) add("auth is required");
-  else unknown(auth, KEYS.auth, "auth");
+  if (!isObj(c.auth)) {
+    if (c.auth !== undefined || hasAws) add("auth is required (it says how you sign in to AWS)");
+  } else unknown(auth, KEYS.auth, "auth");
   if (auth.method === AUTH_SSO) {
     if (!isObj(auth.sso)) {
       add("auth.sso is required when auth.method is sso");
@@ -250,18 +290,39 @@ function validateClient(c) {
   if (!accounts.length) add("at least one account is required");
   const accountNames = new Set();
   const bastions = new Map();
+  const cloudOfAccount = new Map();
   accounts.forEach((a, i) => {
     if (!isObj(a)) return add(`accounts[${i}]: must be a map`);
     const where = `accounts[${i}] (${str(a.name)})`;
-    unknown(a, KEYS.account, where);
     if (!RE.name.test(str(a.name))) add(`${where}: name must be lowercase letters, digits and dashes`);
     if (accountNames.has(a.name)) add(`${where}: duplicate account name`);
     accountNames.add(a.name);
+    const cloud = a.cloud === undefined ? "aws" : a.cloud;
+    if (!CLOUDS.includes(cloud)) {
+      add(`${where}: cloud must be aws, azure or gcp, got "${str(a.cloud)}"`);
+      return;
+    }
+    cloudOfAccount.set(a.name, cloud);
+    for (const k of Object.keys(a)) {
+      if (!ACCOUNT_KEYS[cloud].includes(k)) add(`${where}: ${KEYS.account.includes(k) ? `${k} does not apply to ${cloud} accounts` : `unknown key "${k}"`}`);
+    }
+    if (a.env !== undefined && typeof a.env !== "string") add(`${where}: env must be text such as dev or prod`);
+    if (cloud === "azure") {
+      if (!RE.guid.test(str(a.subscription))) add(`${where}: subscription must be an Azure subscription ID (a GUID)`);
+      if (!RE.tenant.test(str(a.tenant))) add(`${where}: tenant must be the client's Entra tenant ID or domain, like contoso.onmicrosoft.com`);
+      if (a.bastion !== undefined && !RE.azureName.test(str(a.bastion))) add(`${where}: bastion "${str(a.bastion)}" is not an Azure Bastion name`);
+      if (a.bastion !== undefined && !RE.azureName.test(str(a.bastion_group))) add(`${where}: bastion_group (the Bastion's resource group) is required with bastion`);
+      if (a.bastion === undefined && a.bastion_group !== undefined) add(`${where}: bastion_group needs bastion`);
+      return;
+    }
+    if (cloud === "gcp") {
+      if (!RE.gcpProject.test(str(a.project))) add(`${where}: project must be a Google Cloud project ID, like acme-prod-123`);
+      return;
+    }
     if (typeof a.id !== "string" || !RE.accountId.test(a.id)) add(`${where}: id must be a 12-digit AWS account ID in quotes, like "123456789012"`);
     if (!RE.region.test(str(a.region))) add(`${where}: region "${str(a.region)}" is not an AWS region`);
     if (auth.method === AUTH_SSO && !a.role) add(`${where}: role (the SSO permission set) is required with sso sign-in`);
     if (a.role && !RE.role.test(str(a.role))) add(`${where}: role "${str(a.role)}" has characters AWS does not allow`);
-    if (a.env !== undefined && typeof a.env !== "string") add(`${where}: env must be text such as dev or prod`);
     if (a.bastion !== undefined) {
       if (!RE.instance.test(str(a.bastion))) add(`${where}: bastion "${str(a.bastion)}" is not an EC2 or managed instance ID`);
       else bastions.set(a.name, a.bastion);
@@ -275,6 +336,17 @@ function validateClient(c) {
     if (!isObj(r)) return add(`resources[${i}]: must be a map`);
     const where = `resources[${i}] (${str(r.name)})`;
     unknown(r, KEYS.resource, where);
+    const cloud = cloudOfAccount.get(r.account);
+    if (cloud && TYPES_BY_CLOUD[cloud].includes(r.type) === false && Object.values(TYPES_BY_CLOUD).some((t) => t.includes(r.type))) {
+      add(`${where}: type ${r.type} does not belong in ${cloud} account ${r.account}; use ${TYPES_BY_CLOUD[cloud].join(", ")}`);
+    }
+    if (TYPE_KEYS[r.type]) {
+      for (const k of Object.keys(r)) {
+        if (KEYS.resource.includes(k) && !COMMON_RESOURCE_KEYS.includes(k) && !TYPE_KEYS[r.type].includes(k)) add(`${where}: ${k} does not apply to ${r.type}`);
+      }
+    } else {
+      for (const k of AWS_ONLY_RESOURCE_KEYS) if (r[k] !== undefined && TYPES_BY_CLOUD.aws.includes(r.type)) add(`${where}: ${k} does not apply to ${r.type}`);
+    }
     if (!RE.name.test(str(r.name))) add(`${where}: name must be lowercase letters, digits and dashes`);
     if (!accountNames.has(r.account)) add(`${where}: account "${str(r.account)}" is not listed under accounts`);
     const k = `${r.account}/${r.name}`;
@@ -314,8 +386,36 @@ function validateClient(c) {
         if (!r.cluster) add(`${where}: cluster is required for eks`);
         checkMode();
         break;
+      case "azure-vm": {
+        const m = RE.azureVmId.exec(str(r.resource_id));
+        if (!m) add(`${where}: resource_id must be the VM's full Azure resource ID (/subscriptions/.../virtualMachines/<name>)`);
+        const acct = accounts.find((a) => isObj(a) && a.name === r.account);
+        if (m && acct && acct.subscription && m[1].toLowerCase() !== String(acct.subscription).toLowerCase()) add(`${where}: resource_id is in subscription ${m[1]}, not the account's ${acct.subscription}`);
+        if (acct && acct.bastion === undefined) add(`${where}: account ${r.account} needs bastion and bastion_group (the Azure Bastion used to reach VMs)`);
+        if (r.os !== undefined && r.os !== "linux" && r.os !== "windows") add(`${where}: os must be linux or windows`);
+        break;
+      }
+      case "gcp-vm":
+        if (!RE.gcpName.test(str(r.instance))) add(`${where}: instance must be the VM's name, like web-01`);
+        if (!RE.gcpZone.test(str(r.zone))) add(`${where}: zone must be a Google Cloud zone, like europe-west2-a`);
+        if (r.os !== undefined && r.os !== "linux" && r.os !== "windows") add(`${where}: os must be linux or windows`);
+        break;
+      case "azure-db":
+      case "gcp-db":
+        if (r.endpoint === undefined) add(`${where}: endpoint (the private host name or IP) is required`);
+        if (r.port === undefined) add(`${where}: port is required`);
+        if (r.db_auth !== undefined && r.db_auth !== "token" && r.db_auth !== "password") add(`${where}: db_auth must be "token" (sign in with your ${r.type === "azure-db" ? "Entra ID" : "Google"} identity) or "password"`);
+        break;
+      case "aks":
+        if (!RE.azureName.test(str(r.cluster))) add(`${where}: cluster is required for aks`);
+        if (!RE.azureName.test(str(r.resource_group))) add(`${where}: resource_group is required for aks`);
+        break;
+      case "gke":
+        if (!RE.gcpName.test(str(r.cluster))) add(`${where}: cluster is required for gke`);
+        if (!RE.gcpLocation.test(str(r.location))) add(`${where}: location (the cluster's region or zone) is required for gke`);
+        break;
       default:
-        add(`${where}: type must be ec2, rds or eks, got "${str(r.type)}"`);
+        add(`${where}: type must be ${Object.values(TYPES_BY_CLOUD).flat().join(", ")}; got "${str(r.type)}"`);
     }
   });
 
@@ -389,8 +489,9 @@ const findResource = (client, account, name) => client.resources.find((r) => r.a
 // double-quoted, so nothing in it can change the file's structure.
 function clientToYaml(c) {
   const q = (v) => (typeof v === "number" || typeof v === "boolean" ? String(v) : JSON.stringify(String(v)));
-  const lines = ["# Wayfinder client profile. Edit it in the Wayfinder UI (Clients), or by hand.", `version: ${SCHEMA_VERSION}`, `client: ${q(c.client)}`, "auth:", `  method: ${q(c.auth.method)}`];
-  if (c.auth.method === AUTH_SSO) lines.push("  sso:", `    start_url: ${q(c.auth.sso.start_url)}`, `    region: ${q(c.auth.sso.region)}`);
+  const lines = ["# Wayfinder client profile. Edit it in the Wayfinder UI (Clients), or by hand.", `version: ${SCHEMA_VERSION}`, `client: ${q(c.client)}`];
+  if (c.auth) lines.push("auth:", `  method: ${q(c.auth.method)}`);
+  if (c.auth && c.auth.method === AUTH_SSO) lines.push("  sso:", `    start_url: ${q(c.auth.sso.start_url)}`, `    region: ${q(c.auth.sso.region)}`);
   const list = (name, items, keys) => {
     lines.push(`${name}:`);
     if (!items.length) {
@@ -519,8 +620,8 @@ const ssoSessionName = (client) => `wayfinder-${client.client}`;
 
 function renderAwsConfig(client) {
   const out = [`# Generated by Wayfinder from ${client.path ? path.basename(client.path) : "the client file"}. Do not edit; changes are overwritten.`];
-  const sso = client.auth.method === AUTH_SSO;
-  for (const a of client.accounts) {
+  const sso = !!client.auth && client.auth.method === AUTH_SSO;
+  for (const a of client.accounts.filter((x) => cloudOf(x) === "aws")) {
     out.push("", `[profile ${a.name}]`, `region = ${a.region}`);
     if (sso) out.push(`sso_session = ${ssoSessionName(client)}`, `sso_account_id = ${a.id}`, `sso_role_name = ${a.role}`);
   }
@@ -753,11 +854,38 @@ function redactProxy(v) {
   }
 }
 
+// Returns checkHost(section, host, port, opts), which resolves a host and
+// opens a TCP connection. soft: failures are warnings (a proxy will carry
+// the traffic). wantPrivate: a public IP is a warning, because client
+// networks allow no internet traffic.
+function hostChecker(deps, add) {
+  return async function checkHost(section, host, port, { soft = false, wantPrivate = false, hint = "" } = {}) {
+    const failStatus = soft ? WARN : FAIL;
+    let ips;
+    try { ips = await deps.net.lookup(host); } catch { ips = []; }
+    if (!ips.length) return add({ section, name: host, status: failStatus, detail: "DNS lookup failed", hint });
+    const kind = ips.every(isPrivateIP) ? "private IP" : "public IP";
+    try {
+      await deps.net.dial(host, port);
+    } catch {
+      return add({ section, name: host, status: failStatus,
+        detail: `resolves to ${kind} ${ips[0]}, but port ${port} is not reachable`,
+        hint: "Check the route from your network and the security group or firewall on the endpoint" });
+    }
+    if (wantPrivate && kind === "public IP") {
+      return add({ section, name: host, status: WARN, detail: `reachable, but resolves to public IP ${ips[0]}`,
+        hint: "Traffic would leave the private network. " + hint });
+    }
+    add({ section, name: host, status: PASS, detail: `${kind} ${ips[0]}, port ${port} reachable` });
+  };
+}
+
 /**
  * Runs every check for an account, or for one resource in it.
  * deps: { home, runner, net, getenv }
  */
 async function doctor(deps, client, account, resource) {
+  if (cloudOf(account) !== "aws") return doctorCloud(deps, client, account, resource);
   const report = { client: client.client, account: account.name, results: [] };
   const add = (r) => report.results.push(r);
   const resources = resource ? [resource] : resourcesIn(client, account.name);
@@ -801,28 +929,7 @@ async function doctor(deps, client, account, resource) {
   }
   const env = awsEnv(paths, account);
 
-  // checkHost resolves a host and opens a TCP connection. soft: failures
-  // are warnings (a proxy will carry the traffic). wantPrivate: a public IP
-  // is a warning, because client networks allow no internet traffic.
-  async function checkHost(section, host, port, { soft = false, wantPrivate = false, hint = "" } = {}) {
-    const failStatus = soft ? WARN : FAIL;
-    let ips;
-    try { ips = await deps.net.lookup(host); } catch { ips = []; }
-    if (!ips.length) return add({ section, name: host, status: failStatus, detail: "DNS lookup failed", hint });
-    const kind = ips.every(isPrivateIP) ? "private IP" : "public IP";
-    try {
-      await deps.net.dial(host, port);
-    } catch {
-      return add({ section, name: host, status: failStatus,
-        detail: `resolves to ${kind} ${ips[0]}, but port ${port} is not reachable`,
-        hint: "Check the route from your network and the security group on the endpoint" });
-    }
-    if (wantPrivate && kind === "public IP") {
-      return add({ section, name: host, status: WARN, detail: `reachable, but resolves to public IP ${ips[0]}`,
-        hint: "Traffic would leave the private network. " + hint });
-    }
-    add({ section, name: host, status: PASS, detail: `${kind} ${ips[0]}, port ${port} reachable` });
-  }
+  const checkHost = hostChecker(deps, add);
 
   // Private network path to the AWS APIs.
   if (proxy) add({ section: SEC_NETWORK, name: "HTTPS proxy", status: PASS, detail: `set; the AWS CLI sends API calls through ${redactProxy(proxy)}` });
@@ -1062,6 +1169,7 @@ function removeStsCredentials(home, client, account) {
 // Checks who the account's profile is signed in as.
 // Resolves { ok, arn, reason }.
 async function whoAmI(deps, client, account) {
+  if (cloudOf(account) !== "aws") return whoAmICloud(deps, client, account);
   const env = awsEnv(writeAwsConfig(deps.home, client), account);
   let out;
   try {
@@ -1190,15 +1298,16 @@ async function confirmAndAudit(deps, io, opts, client, account, res, action) {
 async function ensureSignedIn(deps, io, client, account) {
   const who = await whoAmI(deps, client, account);
   if (who.ok) return true;
-  if (client.auth.method === AUTH_SSO) {
-    io.out(`Not signed in to ${account.name} (${who.reason}). Starting SSO sign-in...\n`);
+  if (cloudOf(account) !== "aws" || client.auth.method === AUTH_SSO) {
+    io.out(`Not signed in to ${account.name} (${who.reason}). Starting sign-in...\n`);
     return (await login(deps, io, client, account)) === 0;
   }
   io.err(`Not signed in to ${account.name} (${who.reason}). Run: node wayfinder.cjs login ${account.name}\n`);
   return false;
 }
 
-async function login(deps, io, client, account) {
+async function login(deps, io, client, account, opts = {}) {
+  if (cloudOf(account) !== "aws") return loginCloud(deps, io, client, account, opts);
   if (client.auth.method === AUTH_SSO) {
     const env = awsEnv(writeAwsConfig(deps.home, client), account);
     io.out(`Signing in to ${client.client} through SSO. A browser window will open; approve the request there.\n`);
@@ -1230,10 +1339,11 @@ async function login(deps, io, client, account) {
 }
 
 async function sshCommand(deps, io, opts, client, account, res) {
-  if (res.type !== "ec2") {
-    io.err(`${res.name} is ${res.type.toUpperCase()}; ssh works with EC2 instances. Use db for databases.\n`);
+  if (ACTION_BY_TYPE[res.type] !== "ssh") {
+    io.err(`${res.name} is ${res.type.toUpperCase()}; ssh works with virtual machines (EC2, Azure and GCP VMs). Use ${ACTION_BY_TYPE[res.type]} instead.\n`);
     return 2;
   }
+  if (res.type !== "ec2") return sshCloud(deps, io, opts, client, account, res);
   if (!await confirmAndAudit(deps, io, opts, client, account, res, "ssh")) return 1;
   if (!await ensureSignedIn(deps, io, client, account)) return 1;
   const env = awsEnv(writeAwsConfig(deps.home, client), account);
@@ -1244,10 +1354,11 @@ async function sshCommand(deps, io, opts, client, account, res) {
 }
 
 async function dbCommand(deps, io, opts, client, account, res) {
-  if (res.type !== "rds") {
-    io.err(`${res.name} is ${res.type.toUpperCase()}; db works with RDS databases.\n`);
+  if (ACTION_BY_TYPE[res.type] !== "db") {
+    io.err(`${res.name} is ${res.type.toUpperCase()}; db works with databases (RDS, Azure and GCP). Use ${ACTION_BY_TYPE[res.type]} instead.\n`);
     return 2;
   }
+  if (res.type !== "rds") return dbCloud(deps, io, opts, client, account, res);
   if (!await confirmAndAudit(deps, io, opts, client, account, res, "db")) return 1;
   if (!await ensureSignedIn(deps, io, client, account)) return 1;
   const env = awsEnv(writeAwsConfig(deps.home, client), account);
@@ -1369,10 +1480,11 @@ function waitForPort(port, timeoutMs) {
 }
 
 async function kubeCommand(deps, io, opts, client, account, res) {
-  if (res.type !== "eks") {
-    io.err(`${res.name} is ${res.type.toUpperCase()}; kube works with EKS clusters.\n`);
+  if (ACTION_BY_TYPE[res.type] !== "kube") {
+    io.err(`${res.name} is ${res.type.toUpperCase()}; kube works with Kubernetes clusters (EKS, AKS, GKE). Use ${ACTION_BY_TYPE[res.type]} instead.\n`);
     return 2;
   }
+  if (res.type !== "eks") return kubeCloud(deps, io, opts, client, account, res);
   if (!await confirmAndAudit(deps, io, opts, client, account, res, "kube")) return 1;
   if (!await ensureSignedIn(deps, io, client, account)) return 1;
   const env = awsEnv(writeAwsConfig(deps.home, client), account);
@@ -1420,6 +1532,498 @@ async function kubeCommand(deps, io, opts, client, account, res) {
   return code === 0 ? 0 : 1;
 }
 
+// ---------------------------------------------------------------------------
+// 5c. Azure and Google Cloud
+//
+// Same ideas as AWS, with each cloud's own native tools:
+//  - Sign-in: `az login --tenant <tenant>` and `gcloud auth login`, in a
+//    config folder per client (AZURE_CONFIG_DIR, CLOUDSDK_CONFIG), so one
+//    client's sign-in is never used for another and the engineer's own
+//    az and gcloud settings are not touched.
+//  - VMs: Azure Bastion native client (`az network bastion ssh` or `rdp`)
+//    and Google IAP TCP forwarding (`gcloud compute ssh --tunnel-through-iap`,
+//    or `start-iap-tunnel` for RDP). VMs need no public IP and no open port.
+//  - Kubernetes: `az aks get-credentials` (with kubelogin for Entra ID
+//    clusters) and `gcloud container clusters get-credentials --internal-ip`,
+//    written to a separate kubeconfig per cluster.
+//  - Databases: reached directly on their private endpoint, with an Entra
+//    ID or Google sign-in token as the password when db_auth is token.
+// ---------------------------------------------------------------------------
+
+const CLOUD_TOOL = { azure: "az", gcp: "gcloud" };
+const CLOUD_NAME = { aws: "AWS", azure: "Azure", gcp: "Google Cloud" };
+
+function cloudStateDir(home, client, cloud) {
+  const dir = path.join(home, "state", client.client, cloud === "azure" ? "azure" : "gcloud");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return dir;
+}
+
+// Environment for az or gcloud for one account. Credentials from the
+// engineer's shell are removed so they never reach a client's cloud.
+function cloudEnv(deps, client, account) {
+  const cloud = cloudOf(account);
+  if (cloud === "aws") return awsEnv(writeAwsConfig(deps.home, client), account);
+  const getenv = deps.getenv || ((k) => process.env[k]);
+  const dir = cloudStateDir(deps.home, client, cloud);
+  if (cloud === "azure") {
+    return {
+      AZURE_CONFIG_DIR: dir,
+      // Keep using the az extensions (bastion, ssh) the engineer installed.
+      AZURE_EXTENSION_DIR: getenv("AZURE_EXTENSION_DIR") || path.join(os.homedir(), ".azure", "cliextensions"),
+      AZURE_CORE_OUTPUT: "json",
+      AZURE_CLIENT_ID: null, AZURE_CLIENT_SECRET: null, AZURE_TENANT_ID: null, AZURE_USERNAME: null, AZURE_PASSWORD: null,
+    };
+  }
+  return {
+    CLOUDSDK_CONFIG: dir,
+    CLOUDSDK_CORE_PROJECT: account.project,
+    CLOUDSDK_CORE_DISABLE_USAGE_REPORTING: "true",
+    GOOGLE_APPLICATION_CREDENTIALS: null,
+    CLOUDSDK_AUTH_ACCESS_TOKEN_FILE: null,
+    CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE: null,
+    CLOUDSDK_CORE_ACCOUNT: null,
+  };
+}
+
+const parseJSON = (s, fallback = null) => { try { return JSON.parse(s); } catch { return fallback; } };
+const azSub = (account) => ["--subscription", account.subscription];
+
+async function whoAmICloud(deps, client, account) {
+  const cloud = cloudOf(account);
+  const env = cloudEnv(deps, client, account);
+  const tool = CLOUD_TOOL[cloud];
+  let out;
+  try {
+    out = cloud === "azure"
+      ? await deps.runner.run(env, "az", ["account", "show", ...azSub(account), "--output", "json"])
+      : await deps.runner.run(env, "gcloud", ["auth", "print-access-token", "--quiet"]);
+  } catch (e) {
+    return { ok: false, reason: e.message === `${tool} not found` ? `${cloud === "azure" ? "Azure CLI" : "Google Cloud CLI"} not found` : e.message };
+  }
+  if (out.code !== 0) {
+    const msg = out.stderr.trim();
+    if (containsAny(msg, "az login", "You do not currently have an active account", "gcloud auth login", "credentialed accounts")) return { ok: false, reason: "not signed in" };
+    if (containsAny(msg, "expired", "AADSTS700082", "AADSTS50173", "Reauthentication", "invalid_grant")) return { ok: false, reason: "session expired" };
+    if (/subscription/i.test(msg) && containsAny(msg, "not found", "doesn't exist", "does not exist")) {
+      return { ok: false, reason: `subscription ${account.subscription} is not available to your account` };
+    }
+    return { ok: false, reason: firstLine(msg) };
+  }
+  if (cloud === "azure") {
+    const a = parseJSON(out.stdout, {}) || {};
+    if (RE.guid.test(account.tenant) && a.tenantId && a.tenantId.toLowerCase() !== account.tenant.toLowerCase()) {
+      return { ok: false, reason: `signed in to tenant ${a.tenantId}, not ${account.tenant}` };
+    }
+    return { ok: true, arn: (a.user && a.user.name) || "unknown identity" };
+  }
+  let who = "unknown identity";
+  try {
+    const o = await deps.runner.run(env, "gcloud", ["config", "get-value", "account", "--quiet"]);
+    if (o.code === 0 && o.stdout.trim()) who = o.stdout.trim();
+  } catch { /* keep unknown */ }
+  return { ok: true, arn: who };
+}
+
+async function loginCloud(deps, io, client, account, opts = {}) {
+  const cloud = cloudOf(account);
+  const env = cloudEnv(deps, client, account);
+  let code;
+  if (cloud === "azure") {
+    io.out(`Signing in to ${client.client} (Entra tenant ${account.tenant}). ${opts.deviceCode ? "Follow the device code steps below." : "A browser window or the Windows sign-in prompt will open."}\n`);
+    code = await deps.runner.interactive(env, "az", ["login", "--tenant", account.tenant, ...(opts.deviceCode ? ["--use-device-code"] : []), "--output", "none"]);
+  } else {
+    io.out(`Signing in to Google Cloud for ${client.client}. ${opts.deviceCode ? "Open the link below in any browser and paste the code back here." : "A browser window will open."}\n`);
+    code = await deps.runner.interactive(env, "gcloud", ["auth", "login", ...(opts.deviceCode ? ["--no-launch-browser"] : []), "--brief"]);
+  }
+  if (code !== 0) {
+    io.err(`Sign-in did not finish. If a browser cannot open on this laptop, run: node wayfinder.cjs login ${account.name} --device-code\n`);
+    return 1;
+  }
+  const who = await whoAmICloud(deps, client, account);
+  if (!who.ok) {
+    io.err(`Sign-in check failed: ${who.reason}\n`);
+    return 1;
+  }
+  io.out(`Signed in to ${account.name} as ${who.arn}\n`);
+  return 0;
+}
+
+async function sshCloud(deps, io, opts, client, account, res) {
+  if (!await confirmAndAudit(deps, io, opts, client, account, res, "ssh")) return 1;
+  if (!await ensureSignedIn(deps, io, client, account)) return 1;
+  const env = cloudEnv(deps, client, account);
+  const windows = res.os === "windows";
+  let code;
+  if (res.type === "azure-vm") {
+    const base = ["--name", account.bastion, "--resource-group", account.bastion_group, "--target-resource-id", res.resource_id, ...azSub(account)];
+    if (windows) {
+      if (!IS_WINDOWS) {
+        io.err("Remote Desktop through Azure Bastion's native client needs a Windows laptop.\n");
+        return 1;
+      }
+      io.out(`Opening Remote Desktop to ${res.name} through Azure Bastion ${account.bastion}. Close the Remote Desktop window to end the session.\n`);
+      code = await deps.runner.interactive(env, "az", ["network", "bastion", "rdp", ...base]);
+    } else {
+      io.out(`Opening a shell on ${res.name} through Azure Bastion ${account.bastion}, signed in with your Entra ID account. Type exit to close it.\n`);
+      code = await deps.runner.interactive(env, "az", ["network", "bastion", "ssh", ...base, "--auth-type", "AAD"]);
+    }
+  } else if (windows) {
+    const port = await pickLocalPort({ port: 3389 });
+    io.out(`Opening an IAP tunnel to ${res.instance} port 3389 on localhost:${port}.\n` +
+      `Connect Remote Desktop to localhost:${port}. Keep this window open; press Ctrl+C to close the tunnel.\n\n`);
+    code = await deps.runner.interactive(env, "gcloud", ["compute", "start-iap-tunnel", res.instance, "3389",
+      `--local-host-port=localhost:${port}`, "--zone", res.zone, "--project", account.project]);
+  } else {
+    io.out(`Opening a shell on ${res.name} through Identity-Aware Proxy. Type exit to close it.\n`);
+    code = await deps.runner.interactive(env, "gcloud", ["compute", "ssh", res.instance, "--zone", res.zone, "--project", account.project, "--tunnel-through-iap"]);
+  }
+  if (code !== 0) io.err(`The session ended with an error. Run: node wayfinder.cjs doctor ${account.name} ${res.name}\n`);
+  return code === 0 ? 0 : 1;
+}
+
+// A short-lived sign-in token to use as the database password.
+async function cloudDbToken(deps, env, account, res) {
+  let out;
+  if (res.type === "azure-db") {
+    const target = String(res.engine || "").toLowerCase() === "sqlserver"
+      ? ["--resource", "https://database.windows.net/"] : ["--resource-type", "oss-rdbms"];
+    out = await deps.runner.run(env, "az", ["account", "get-access-token", ...target, ...azSub(account), "--query", "accessToken", "--output", "tsv"]);
+  } else {
+    out = await deps.runner.run(env, "gcloud", ["sql", "generate-login-token"]);
+  }
+  if (out.code !== 0) throw new Error(`could not get a sign-in token: ${firstLine(out.stderr)}`);
+  return out.stdout.trim();
+}
+
+async function dbCloud(deps, io, opts, client, account, res) {
+  if (!await confirmAndAudit(deps, io, opts, client, account, res, "db")) return 1;
+  const token = res.db_auth === "token";
+  let password = "";
+  if (token) {
+    if (!await ensureSignedIn(deps, io, client, account)) return 1;
+    try {
+      password = await cloudDbToken(deps, cloudEnv(deps, client, account), account, res);
+    } catch (e) {
+      io.err(`Note: ${e.message}\n`);
+    }
+  }
+  const user = res.db_user || "<your database user>";
+  io.out(`\nDatabase ${res.name} (${res.engine || res.type})\n  Host: ${res.endpoint}\n  Port: ${res.port}\n  User: ${user}\n`);
+  if (password) {
+    const kind = res.type === "azure-db" ? "Entra ID token, valid for about an hour" : "Google sign-in token, valid for about an hour";
+    if (opts.showPassword) io.out(`  Password: ${password}\n`);
+    else if (await (deps.copyToClipboard || copyToClipboard)(password)) io.out(`  Password: copied to your clipboard (${kind})\n`);
+    else io.out(`  Password: run again with --show-password to print it (${kind})\n`);
+  } else if (!token) {
+    io.out("  Password: your database password (Wayfinder does not store it)\n");
+  }
+  for (const h of connectionHints(res, res.endpoint, res.port, res.db_user)) io.out(`  Example: ${h}\n`);
+  io.out("\nThis database is reached directly on its private endpoint; no tunnel is needed.\n");
+  return 0;
+}
+
+function kubeFile(home, client, account, res) {
+  const dir = path.join(home, "state", client.client, "kube");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return path.join(dir, `${account.name}-${res.name}.yaml`);
+}
+
+async function kubeCloud(deps, io, opts, client, account, res) {
+  if (!await confirmAndAudit(deps, io, opts, client, account, res, "kube")) return 1;
+  if (!await ensureSignedIn(deps, io, client, account)) return 1;
+  const env = cloudEnv(deps, client, account);
+  const file = kubeFile(deps.home, client, account, res);
+  let out;
+  if (res.type === "aks") {
+    out = await deps.runner.run(env, "az", ["aks", "get-credentials", "--resource-group", res.resource_group, "--name", res.cluster,
+      ...azSub(account), "--file", file, "--overwrite-existing", "--output", "none"], { timeoutMs: 120000 });
+    if (out.code === 0 && deps.runner.lookPath("kubelogin")) {
+      // Entra ID clusters: sign in to the API with the same az session.
+      const conv = await deps.runner.run(env, "kubelogin", ["convert-kubeconfig", "-l", "azurecli", "--kubeconfig", file]);
+      if (conv.code !== 0) io.err(`Note: kubelogin could not convert the kubeconfig: ${firstLine(conv.stderr)}\n`);
+    }
+  } else {
+    out = await deps.runner.run({ ...env, KUBECONFIG: file, USE_GKE_GCLOUD_AUTH_PLUGIN: "True" }, "gcloud", ["container", "clusters", "get-credentials", res.cluster,
+      "--location", res.location, "--project", account.project, "--internal-ip"], { timeoutMs: 120000 });
+  }
+  if (out.code !== 0) {
+    io.err(`Could not get credentials for ${res.cluster}: ${firstLine(out.stderr)}\nRun: node wayfinder.cjs doctor ${account.name} ${res.name}\n`);
+    return 1;
+  }
+  try { fs.chmodSync(file, 0o600); } catch { /* best effort */ }
+  const keep = res.type === "aks" ? ["AZURE_CONFIG_DIR", env.AZURE_CONFIG_DIR] : ["CLOUDSDK_CONFIG", env.CLOUDSDK_CONFIG];
+  if (opts.print) {
+    io.out(`Kubeconfig for ${res.cluster} written to:\n  ${file}\n\n`);
+    io.out(IS_WINDOWS ? `PowerShell:  $env:KUBECONFIG = "${file}"\n             $env:${keep[0]} = "${keep[1]}"\n`
+      : `Shell:  export KUBECONFIG="${file}" ${keep[0]}="${keep[1]}"\n`);
+    io.out(`(${keep[0]} makes kubectl sign in with this client's session.)\n`);
+    return 0;
+  }
+  const context = `${account.name}-${res.name}`;
+  io.out(`\nConnected to ${res.cluster} in ${account.name}${isProd(account) ? " [PRODUCTION]" : ""}.\n` +
+    `A new shell is starting with KUBECONFIG set for this cluster. Try: kubectl get nodes\nType exit to leave.\n\n`);
+  const shellEnv = { KUBECONFIG: file, WAYFINDER_CONTEXT: context };
+  for (const k of ["AZURE_CONFIG_DIR", "AZURE_EXTENSION_DIR", "CLOUDSDK_CONFIG", "CLOUDSDK_CORE_PROJECT"]) if (env[k]) shellEnv[k] = env[k];
+  if (res.type === "gke") shellEnv.USE_GKE_GCLOUD_AUTH_PLUGIN = "True";
+  const code = await deps.runner.shell(shellEnv, context);
+  io.out(`Left ${context}.\n`);
+  return code === 0 ? 0 : 1;
+}
+
+// Doctor for Azure and Google Cloud accounts: tools, the sign-in and
+// management hosts, sign-in, then each resource.
+async function doctorCloud(deps, client, account, resource) {
+  const cloud = cloudOf(account);
+  const report = { client: client.client, account: account.name, results: [] };
+  const add = (r) => report.results.push(r);
+  const checkHost = hostChecker(deps, add);
+  const resources = resource ? [resource] : resourcesIn(client, account.name);
+  const getenv = deps.getenv || ((k) => process.env[k]);
+  const proxy = getenv("HTTPS_PROXY") || getenv("https_proxy") || "";
+  const has = (t) => resources.some((r) => r.type === t);
+  const tool = CLOUD_TOOL[cloud];
+  const toolName = cloud === "azure" ? "Azure CLI" : "Google Cloud CLI";
+  let env;
+  try {
+    env = cloudEnv(deps, client, account);
+  } catch (e) {
+    add({ section: SEC_TOOLS, name: "Wayfinder state folder", status: FAIL, detail: e.message, hint: `Check that you can write to ${deps.home}` });
+    return report;
+  }
+
+  // Local tools.
+  let toolOk = false;
+  if (!deps.runner.lookPath(tool)) {
+    add({ section: SEC_TOOLS, name: toolName, status: FAIL, detail: "not found",
+      hint: cloud === "azure" ? "Install the Azure CLI (MSI installer on Windows) and open a new terminal" : "Install the Google Cloud CLI and open a new terminal" });
+  } else {
+    let o;
+    try { o = await deps.runner.run(env, tool, cloud === "azure" ? ["version", "--output", "json"] : ["version", "--format", "json"]); } catch { o = { code: 1, stdout: "", stderr: "" }; }
+    const v = parseJSON(o.stdout, {}) || {};
+    const ver = cloud === "azure" ? v["azure-cli"] : v["Google Cloud SDK"];
+    add({ section: SEC_TOOLS, name: toolName, status: o.code === 0 ? PASS : WARN, detail: o.code === 0 ? `version ${ver || "unknown"}` : `found, but \`${tool} version\` failed` });
+    toolOk = o.code === 0;
+  }
+  if (cloud === "azure" && has("azure-vm") && toolOk) {
+    let o;
+    try { o = await deps.runner.run(env, "az", ["extension", "list", "--output", "json"]); } catch { o = { code: 1, stdout: "" }; }
+    const names = (parseJSON(o.stdout, []) || []).map((e) => e.name);
+    const needed = resources.some((r) => r.type === "azure-vm" && r.os !== "windows") ? ["bastion", "ssh"] : ["bastion"];
+    for (const ext of needed) {
+      add(names.includes(ext)
+        ? { section: SEC_TOOLS, name: `az extension ${ext}`, status: PASS, detail: "installed" }
+        : { section: SEC_TOOLS, name: `az extension ${ext}`, status: FAIL, detail: "not installed",
+          hint: `Run: az extension add --name ${ext}  (offline: see docs/INSTALL-OFFLINE.md)` });
+    }
+  }
+  if (has("aks") || has("gke")) {
+    add(deps.runner.lookPath("kubectl")
+      ? { section: SEC_TOOLS, name: "kubectl", status: PASS, detail: "installed" }
+      : { section: SEC_TOOLS, name: "kubectl", status: FAIL, detail: "not found", hint: "Install kubectl within one minor version of your clusters" });
+  }
+  if (has("aks")) {
+    add(deps.runner.lookPath("kubelogin")
+      ? { section: SEC_TOOLS, name: "kubelogin", status: PASS, detail: "installed" }
+      : { section: SEC_TOOLS, name: "kubelogin", status: WARN, detail: "not found", hint: "Clusters that use Entra ID sign-in need kubelogin (az aks install-cli installs it)" });
+  }
+  if (has("gke")) {
+    add(deps.runner.lookPath("gke-gcloud-auth-plugin")
+      ? { section: SEC_TOOLS, name: "gke-gcloud-auth-plugin", status: PASS, detail: "installed" }
+      : { section: SEC_TOOLS, name: "gke-gcloud-auth-plugin", status: FAIL, detail: "not found", hint: "Run: gcloud components install gke-gcloud-auth-plugin" });
+  }
+
+  // Sign-in and management hosts. These are the cloud's own service
+  // endpoints (sign-in, management API, IAP), which are public by design,
+  // so only reachability is checked.
+  const section = `Path to ${CLOUD_NAME[cloud]} sign-in and management`;
+  if (proxy) add({ section, name: "HTTPS proxy", status: PASS, detail: `set; ${tool} sends requests through ${redactProxy(proxy)}` });
+  const hosts = cloud === "azure"
+    ? ["login.microsoftonline.com", "management.azure.com"]
+    : ["oauth2.googleapis.com", "compute.googleapis.com"].concat(has("gcp-vm") ? ["tunnel.cloudproxy.app"] : [], has("gke") ? ["container.googleapis.com"] : [],
+      resources.some((r) => r.type === "gcp-db" && r.db_auth === "token") ? ["sqladmin.googleapis.com"] : []);
+  for (const h of hosts) {
+    await checkHost(section, h, 443, { soft: !!proxy, hint: `${tool} needs this host. Ask the network team to allow it, or set HTTPS_PROXY` });
+  }
+
+  // Sign-in.
+  const who = toolOk ? await whoAmICloud(deps, client, account) : null;
+  if (!who) add({ section: SEC_SIGNIN, name: "Credentials", status: SKIP, detail: `${toolName} not available` });
+  else if (who.ok) add({ section: SEC_SIGNIN, name: "Credentials", status: PASS, detail: `signed in as ${who.arn}` });
+  else add({ section: SEC_SIGNIN, name: "Credentials", status: FAIL, detail: who.reason, hint: `Sign in with: node wayfinder.cjs login ${account.name}` });
+  const signedIn = !!(who && who.ok);
+
+  const query = async (sec, name, args, hint) => {
+    let o;
+    try { o = await deps.runner.run(env, tool, args, { timeoutMs: 120000 }); } catch (e) { o = { code: 1, stderr: e.message }; }
+    if (o.code !== 0) { add({ section: sec, name, status: FAIL, detail: firstLine(o.stderr), hint }); return null; }
+    const v = parseJSON(o.stdout, null);
+    if (!v) add({ section: sec, name, status: WARN, detail: "could not read the response" });
+    return v;
+  };
+
+  // Azure Bastion: must allow native client connections.
+  if (cloud === "azure" && account.bastion && has("azure-vm")) {
+    const sec = `Azure Bastion ${account.bastion}`;
+    if (!signedIn) {
+      add({ section: sec, name: "Bastion", status: SKIP, detail: "needs a working sign-in" });
+    } else {
+      const b = await query(sec, "Bastion", ["network", "bastion", "show", "--name", account.bastion, "--resource-group", account.bastion_group, ...azSub(account), "--output", "json"],
+        "Check bastion and bastion_group, and that your account can read the Bastion (Reader role)");
+      if (b) {
+        const sku = (b.sku && b.sku.name) || "unknown";
+        const tunneling = b.enableTunneling === true || (b.properties && b.properties.enableTunneling === true);
+        add({ section: sec, name: "Native client support", status: tunneling ? PASS : FAIL, detail: `SKU ${sku}, native client ${tunneling ? "on" : "off"}`,
+          hint: tunneling ? undefined : "Ask the client to use the Standard or Premium SKU and turn on Native Client Support" });
+        if (b.dnsName) await checkHost(sec, b.dnsName, 443, { soft: !!proxy, hint: "Your laptop must reach the Bastion host on port 443" });
+      }
+    }
+  }
+
+  for (const res of resources) {
+    const sec = `${res.type.toUpperCase()} ${res.name}`;
+    const needsSignIn = (name) => {
+      if (!signedIn) add({ section: sec, name, status: SKIP, detail: "needs a working sign-in" });
+      return signedIn;
+    };
+    if (res.type === "azure-vm") {
+      if (!needsSignIn("VM")) continue;
+      const v = await query(sec, "VM", ["vm", "get-instance-view", "--ids", res.resource_id, "--output", "json"], "Check resource_id and that your account can read the VM");
+      if (!v) continue;
+      const iv = v.instanceView || {};
+      const st = (iv.statuses || []).find((x) => String(x.code).startsWith("PowerState/"));
+      const running = !!st && st.code === "PowerState/running";
+      add({ section: sec, name: "Power state", status: running ? PASS : FAIL, detail: st ? st.displayStatus : "unknown", hint: running ? undefined : "Start the VM, or ask its owner to" });
+      if (res.os !== "windows") {
+        const exts = (v.resources || []).concat(iv.extensions || []);
+        const ext = exts.some((e) => /AADSSHLoginForLinux/i.test(`${e.name || ""} ${e.type || ""} ${e.typePropertiesType || ""}`));
+        add({ section: sec, name: "Entra ID SSH sign-in", status: ext ? PASS : WARN, detail: ext ? "AADSSHLoginForLinux extension present" : "AADSSHLoginForLinux extension not found",
+          hint: "Ask the VM owner to install the AADSSHLoginForLinux extension and give you the Virtual Machine User Login role" });
+      }
+    } else if (res.type === "gcp-vm") {
+      if (!needsSignIn("VM")) continue;
+      const v = await query(sec, "VM", ["compute", "instances", "describe", res.instance, "--zone", res.zone, "--project", account.project, "--format", "json"],
+        "Check instance and zone, and that your account can view the VM");
+      if (!v) continue;
+      add({ section: sec, name: "Status", status: v.status === "RUNNING" ? PASS : FAIL, detail: v.status || "unknown", hint: v.status === "RUNNING" ? undefined : "Start the VM, or ask its owner to" });
+      add({ section: sec, name: "IAP access", status: SKIP, detail: "checked when you connect",
+        hint: "Needs the IAP-secured Tunnel User role, and a firewall rule allowing 35.235.240.0/20 to port 22 (or 3389)" });
+    } else if (res.type === "aks") {
+      if (!needsSignIn("Cluster lookup")) continue;
+      const c = await query(sec, "Cluster lookup", ["aks", "show", "--resource-group", res.resource_group, "--name", res.cluster, ...azSub(account), "--output", "json"],
+        "Check cluster and resource_group, and that your account can read the cluster");
+      if (!c) continue;
+      const power = (c.powerState && c.powerState.code) || "unknown";
+      add({ section: sec, name: "Cluster lookup", status: power === "Running" ? PASS : WARN, detail: `${power}, Kubernetes ${c.kubernetesVersion || "?"}` });
+      const priv = !!(c.apiServerAccessProfile && c.apiServerAccessProfile.enablePrivateCluster);
+      if (!priv) add({ section: sec, name: "Private cluster", status: WARN, detail: "the API server is public; Wayfinder connects to it as configured" });
+      const host = priv ? (c.privateFqdn || "") : (c.fqdn || "");
+      if (host) await checkHost(sec, host, 443, { wantPrivate: priv, hint: "Ask for DNS forwarding to the cluster's private DNS zone and a route to its VNet" });
+    } else if (res.type === "gke") {
+      if (!needsSignIn("Cluster lookup")) continue;
+      const c = await query(sec, "Cluster lookup", ["container", "clusters", "describe", res.cluster, "--location", res.location, "--project", account.project, "--format", "json"],
+        "Check cluster and location, and that your account can view the cluster");
+      if (!c) continue;
+      add({ section: sec, name: "Cluster lookup", status: c.status === "RUNNING" ? PASS : WARN, detail: `${c.status || "unknown"}, Kubernetes ${c.currentMasterVersion || "?"}` });
+      const ep = gkePrivateEndpoint(c);
+      if (!ep) {
+        add({ section: sec, name: "Private endpoint", status: FAIL, detail: "the cluster has no private endpoint", hint: "Ask the cluster owner for a private endpoint" });
+      } else {
+        await checkHost(sec, ep, 443, { wantPrivate: true, hint: "Ask for a route to the cluster's VPC and an authorized network entry for your range" });
+      }
+    } else if (res.type === "azure-db" || res.type === "gcp-db") {
+      await checkHost(sec, res.endpoint, res.port, { wantPrivate: true,
+        hint: res.type === "azure-db" ? "Ask for DNS forwarding to the private DNS zone and a route to the private endpoint" : "Ask for a route to the Cloud SQL private IP" });
+    }
+  }
+  return report;
+}
+
+function gkePrivateEndpoint(c) {
+  return (c.privateClusterConfig && c.privateClusterConfig.privateEndpoint)
+    || (c.controlPlaneEndpointsConfig && c.controlPlaneEndpointsConfig.ipEndpointsConfig && c.controlPlaneEndpointsConfig.ipEndpointsConfig.privateEndpoint) || "";
+}
+
+// Lists an Azure subscription's or GCP project's VMs, databases and
+// clusters. Read-only list calls only.
+async function discoverCloud(deps, client, account) {
+  const cloud = cloudOf(account);
+  const who = await whoAmICloud(deps, client, account);
+  if (!who.ok) throw new Error(`sign in to ${account.name} first (${who.reason})`);
+  const env = cloudEnv(deps, client, account);
+  const tool = CLOUD_TOOL[cloud];
+  const out = { account: account.name, cloud, servers: [], databases: [], clusters: [], problems: [] };
+  const call = async (label, args) => {
+    let r;
+    try { r = await deps.runner.run(env, tool, args, { timeoutMs: 120000 }); } catch (e) { out.problems.push(`${label}: ${e.message}`); return null; }
+    if (r.code !== 0) { out.problems.push(`${label}: ${firstLine(r.stderr)}`); return null; }
+    const v = parseJSON(r.stdout || "[]", null);
+    if (!v) out.problems.push(`${label}: could not read the response`);
+    return v;
+  };
+  const existing = resourcesIn(client, account.name);
+  const taken = new Set(existing.map((r) => r.name));
+  const push = (list, resource, detail, note) => {
+    for (const k of Object.keys(resource)) if (resource[k] === undefined) delete resource[k];
+    const added = existing.some((r) => r.type === resource.type && ["resource_id", "instance", "endpoint", "cluster"].some((k) => resource[k] && r[k] === resource[k]));
+    resource.name = toResourceName(resource.name, taken);
+    list.push({ type: resource.type, name: resource.name, detail, note: note || "", added, resource: { ...resource, account: account.name } });
+  };
+  const last = (u) => String(u || "").split("/").pop();
+  if (cloud === "azure") {
+    const sub = azSub(account);
+    const [vms, aks, pg, my, sql] = await Promise.all([
+      call("VMs", ["vm", "list", ...sub, "--output", "json"]),
+      call("AKS", ["aks", "list", ...sub, "--output", "json"]),
+      call("PostgreSQL", ["postgres", "flexible-server", "list", ...sub, "--output", "json"]),
+      call("MySQL", ["mysql", "flexible-server", "list", ...sub, "--output", "json"]),
+      call("SQL", ["sql", "server", "list", ...sub, "--output", "json"]),
+    ]);
+    for (const v of vms || []) {
+      const osType = String((v.storageProfile && v.storageProfile.osDisk && v.storageProfile.osDisk.osType) || "").toLowerCase();
+      push(out.servers, { type: "azure-vm", name: v.name, resource_id: v.id, os: osType === "windows" ? "windows" : undefined },
+        [v.resourceGroup, osType].filter(Boolean).join("  "), account.bastion ? "" : "set a Bastion on the account to connect");
+    }
+    const db = (list, engine, port) => {
+      for (const d of list || []) {
+        if (!d.fullyQualifiedDomainName) continue;
+        push(out.databases, { type: "azure-db", name: d.name, endpoint: d.fullyQualifiedDomainName, port, engine }, `${d.fullyQualifiedDomainName}:${port}  ${engine}`);
+      }
+    };
+    db(pg, "postgres", 5432);
+    db(my, "mysql", 3306);
+    db(sql, "sqlserver", 1433);
+    for (const c of aks || []) {
+      const priv = !!(c.apiServerAccessProfile && c.apiServerAccessProfile.enablePrivateCluster);
+      push(out.clusters, { type: "aks", name: c.name, cluster: c.name, resource_group: c.resourceGroup }, `${c.resourceGroup}`, priv ? "" : "public API server");
+    }
+  } else {
+    const p = ["--project", account.project, "--format", "json"];
+    const [vms, sqls, gke] = await Promise.all([
+      call("VMs", ["compute", "instances", "list", ...p]),
+      call("Cloud SQL", ["sql", "instances", "list", ...p]),
+      call("GKE", ["container", "clusters", "list", ...p]),
+    ]);
+    for (const v of vms || []) {
+      const win = (v.disks || []).some((d) => (d.licenses || []).some((l) => /windows/i.test(l)));
+      push(out.servers, { type: "gcp-vm", name: v.name, instance: v.name, zone: last(v.zone), os: win ? "windows" : undefined },
+        last(v.zone), v.status === "RUNNING" ? "" : `status ${v.status}`);
+    }
+    for (const d of sqls || []) {
+      const ip = (d.ipAddresses || []).find((a) => a.type === "PRIVATE");
+      const ver = String(d.databaseVersion || "");
+      const engine = /^POSTGRES/.test(ver) ? "postgres" : /^MYSQL/.test(ver) ? "mysql" : /^SQLSERVER/.test(ver) ? "sqlserver" : undefined;
+      if (!ip) { out.problems.push(`Cloud SQL ${d.name}: no private IP, skipped`); continue; }
+      const port = { postgres: 5432, mysql: 3306, sqlserver: 1433 }[engine] || 5432;
+      push(out.databases, { type: "gcp-db", name: d.name, endpoint: ip.ipAddress, port, engine }, `${ip.ipAddress}:${port}  ${ver}`);
+    }
+    for (const c of gke || []) {
+      push(out.clusters, { type: "gke", name: c.name, cluster: c.name, location: c.location }, c.location, gkePrivateEndpoint(c) ? "" : "no private endpoint");
+    }
+  }
+  return out;
+}
+
 // discover: lists what an account has, so profiles need no hand-typed IDs.
 // Read-only calls only: ec2 describe-instances, ssm
 // describe-instance-information, rds describe-db-instances and
@@ -1436,18 +2040,23 @@ function toResourceName(raw, taken) {
 }
 
 async function discover(deps, client, account) {
+  if (cloudOf(account) !== "aws") return discoverCloud(deps, client, account);
   const who = await whoAmI(deps, client, account);
   if (!who.ok) throw new Error(`sign in to ${account.name} first (${who.reason})`);
   const env = awsEnv(writeAwsConfig(deps.home, client), account);
-  const out = { account: account.name, ec2: [], rds: [], eks: [], problems: [] };
+  const out = { account: account.name, cloud: "aws", servers: [], databases: [], clusters: [], problems: [] };
   const call = async (label, args) => {
     let r;
     try { r = await deps.runner.run(env, "aws", [...args, "--output", "json"], { timeoutMs: 120000 }); } catch (e) { out.problems.push(`${label}: ${e.message}`); return null; }
     if (r.code !== 0) { out.problems.push(`${label}: ${firstLine(r.stderr)}`); return null; }
     try { return JSON.parse(r.stdout || "{}"); } catch { out.problems.push(`${label}: could not read the response`); return null; }
   };
-  const taken = new Set(resourcesIn(client, account.name).map((r) => r.name));
-  const existing = (pred) => resourcesIn(client, account.name).some(pred);
+  const existing = resourcesIn(client, account.name);
+  const taken = new Set(existing.map((r) => r.name));
+  const push = (list, resource, detail, note, added) => {
+    resource.name = toResourceName(resource.name, taken);
+    list.push({ type: resource.type, name: resource.name, detail, note: note || "", added, resource: { ...resource, account: account.name } });
+  };
 
   const [ec2, ssm, dbs, dbClusters, eks] = await Promise.all([
     call("EC2", ["ec2", "describe-instances", "--filters", "Name=instance-state-name,Values=running"]),
@@ -1462,46 +2071,32 @@ async function discover(deps, client, account) {
   for (const resv of (ec2 && ec2.Reservations) || []) {
     for (const i of resv.Instances || []) {
       const tag = (i.Tags || []).find((t) => t.Key === "Name");
-      out.ec2.push({
-        type: "ec2", name: toResourceName(tag ? tag.Value : i.InstanceId, taken), label: tag ? tag.Value : "",
-        instance_id: i.InstanceId, private_ip: i.PrivateIpAddress || "", ssm: managed.get(i.InstanceId) || "not managed",
-        added: existing((r) => r.instance_id === i.InstanceId),
-      });
+      const status = managed.get(i.InstanceId) || "not managed";
+      push(out.servers, { type: "ec2", name: tag ? tag.Value : i.InstanceId, instance_id: i.InstanceId },
+        [i.InstanceId, tag ? tag.Value : "", i.PrivateIpAddress || ""].filter(Boolean).join("  "),
+        status === "Online" ? "" : `SSM: ${status}`, existing.some((r) => r.instance_id === i.InstanceId));
     }
   }
+  // Without IAM auth the password comes from Secrets Manager: the
+  // RDS-managed master secret when there is one, else the user fills it in.
+  const rds = (id, endpoint, port, engine, iam, secret) => {
+    const r = { type: "rds", name: id, endpoint, port, engine };
+    if (!iam) Object.assign(r, { db_auth: "secret", secret_id: secret || "" });
+    push(out.databases, r, `${endpoint}:${port}  ${engine}${iam ? "  IAM auth" : ""}`, iam || secret ? "" : "fill in secret_id",
+      existing.some((x) => x.endpoint === endpoint));
+  };
   for (const c of (dbClusters && dbClusters.DBClusters) || []) {
     if (!c.Endpoint) continue;
-    out.rds.push({
-      type: "rds", name: toResourceName(c.DBClusterIdentifier, taken), endpoint: c.Endpoint, port: c.Port, engine: c.Engine,
-      iam: !!c.IAMDatabaseAuthenticationEnabled, secret_id: (c.MasterUserSecret && c.MasterUserSecret.SecretArn) || "",
-      added: existing((r) => r.endpoint === c.Endpoint),
-    });
+    rds(c.DBClusterIdentifier, c.Endpoint, c.Port, c.Engine, !!c.IAMDatabaseAuthenticationEnabled, c.MasterUserSecret && c.MasterUserSecret.SecretArn);
   }
   for (const d of (dbs && dbs.DBInstances) || []) {
     if (d.DBClusterIdentifier || !d.Endpoint) continue; // Aurora members are reached through their cluster
-    out.rds.push({
-      type: "rds", name: toResourceName(d.DBInstanceIdentifier, taken), endpoint: d.Endpoint.Address, port: d.Endpoint.Port, engine: d.Engine,
-      iam: !!d.IAMDatabaseAuthenticationEnabled, public: !!d.PubliclyAccessible,
-      secret_id: (d.MasterUserSecret && d.MasterUserSecret.SecretArn) || "", added: existing((r) => r.endpoint === d.Endpoint.Address),
-    });
+    rds(d.DBInstanceIdentifier, d.Endpoint.Address, d.Endpoint.Port, d.Engine, !!d.IAMDatabaseAuthenticationEnabled, d.MasterUserSecret && d.MasterUserSecret.SecretArn);
   }
   for (const name of (eks && eks.clusters) || []) {
-    out.eks.push({ type: "eks", name: toResourceName(name, taken), cluster: name, added: existing((r) => r.type === "eks" && r.cluster === name) });
+    push(out.clusters, { type: "eks", name, cluster: name }, name, "", existing.some((r) => r.type === "eks" && r.cluster === name));
   }
   return out;
-}
-
-// Turns a discovered item into a client-file resource.
-function discoveredToResource(item, account) {
-  if (item.type === "ec2") return { name: item.name, type: "ec2", account, instance_id: item.instance_id };
-  if (item.type === "rds") {
-    const r = { name: item.name, type: "rds", account, endpoint: item.endpoint, port: item.port, engine: item.engine };
-    // Without IAM auth the password comes from Secrets Manager: the
-    // RDS-managed master secret when there is one, else the user fills it in.
-    if (!item.iam) Object.assign(r, { db_auth: "secret", secret_id: item.secret_id || "" });
-    return r;
-  }
-  return { name: item.name, type: "eks", account, cluster: item.cluster };
 }
 
 // Opens a new terminal window running a Wayfinder command, for the UI's
@@ -1671,7 +2266,7 @@ function createUIHandler(opts) {
           const { clients, problems } = loadClientDirLenient(clientsDir);
           return json(res, 200, {
             version: opts.version, folder: clientsDir, problems,
-            clients: clients.map((c) => ({ client: c.client, auth: c.auth.method, sso: c.auth.sso, file: path.basename(c.path),
+            clients: clients.map((c) => ({ client: c.client, auth: c.auth ? c.auth.method : "", sso: c.auth ? c.auth.sso : undefined, file: path.basename(c.path),
               accounts: c.accounts, resources: c.resources })),
           });
         }
@@ -1747,13 +2342,17 @@ function createUIHandler(opts) {
           }
 
           if (route === "POST /api/login") {
+            if (cloudOf(account) !== "aws") {
+              try { launch(["login", account.name, "--pause"], termEnv); } catch (e) { return json(res, 500, { error: e.message }); }
+              return json(res, 200, { ok: true, message: `A terminal window opened to sign in to ${CLOUD_NAME[cloudOf(account)]}. Finish in your browser, then check again.` });
+            }
             if (client.auth.method !== AUTH_SSO) return json(res, 400, { error: "this client signs in with pasted credentials", paste: true });
             try { launch(["login", account.name, "--pause"], termEnv); } catch (e) { return json(res, 500, { error: e.message }); }
             return json(res, 200, { ok: true, message: "A terminal window opened for SSO sign-in. Approve the request in your browser, then check again." });
           }
 
           if (route === "POST /api/credentials") {
-            if (client.auth.method !== AUTH_STS) return json(res, 400, { error: "this client signs in with SSO" });
+            if (cloudOf(account) !== "aws" || client.auth.method !== AUTH_STS) return json(res, 400, { error: "this account does not sign in with pasted credentials" });
             let creds;
             try { creds = parseStsCredentials(body.text); } catch (e) { return json(res, 400, { error: e.message }); }
             writeStsCredentials(opts.home, client, account, creds);
@@ -1768,15 +2367,15 @@ function createUIHandler(opts) {
           // POST /api/connect
           const target = findResource(client, account.name, String(body.resource || ""));
           if (!target) return json(res, 404, { error: `no resource named "${body.resource}" in account ${account.name}` });
-          const action = { ec2: "ssh", rds: "db", eks: "kube" }[target.type];
+          const action = ACTION_BY_TYPE[target.type];
           const reason = cleanReason(body.reason);
           if (isProd(account) && !reason) return json(res, 400, { error: "a reason is required for production", needsReason: true });
           auditLog(opts.home, { client: client.client, account: account.name, resource: target.name, action, reason: reason || undefined, via: "ui" });
           try { launch([action, account.name, target.name, "--audited", "--pause"], termEnv); } catch (e) { return json(res, 500, { error: e.message }); }
           return json(res, 200, { ok: true, action,
-            message: action === "ssh" ? `Opened a terminal window with a shell on ${target.name}.`
+            message: action === "ssh" ? (target.os === "windows" ? `Opened a terminal window that starts Remote Desktop to ${target.name}.` : `Opened a terminal window with a shell on ${target.name}.`)
               : action === "kube" ? `Opened a terminal window with kubectl set up for ${target.name}.`
-                : `Opened a terminal window for ${target.name}. It shows the host, port and password, and keeps any tunnel open.` });
+                : `Opened a terminal window for ${target.name}. It shows the host, port and password${target.type === "rds" ? ", and keeps any tunnel open" : ""}.` });
         }
         default:
           return text(res, 404, "not found");
@@ -1848,16 +2447,16 @@ const UI_HTML = `<!DOCTYPE html>
     <div class="modal-actions"><button id="modal-cancel" class="btn">Cancel</button><button id="modal-ok" class="btn primary">OK</button></div>
   </div>
 </div>
-<div id="demo-banner" class="demo-banner" hidden>SAMPLE DATA: demo mode. These clients, resources and sessions are examples; nothing connects to AWS. <button id="demo-exit" class="btn small">Exit sample demo</button></div>
+<div id="demo-banner" class="demo-banner" hidden>SAMPLE DATA: demo mode. These clients, resources and sessions are examples; nothing connects to any cloud. <button id="demo-exit" class="btn small">Exit sample demo</button></div>
 <div id="prod-banner" class="prod-banner" hidden>Production account. Connections will ask for a reason before they start.</div>
 <div class="layout">
   <nav class="rail" aria-label="Views">
     <button class="nav" id="nav-overview" data-view="overview" hidden>Overview</button>
     <button class="nav active" data-view="favorites">Favorites <span class="count" data-count="favorites"></span></button>
     <div class="nav-head">Resources</div>
-    <button class="nav" data-view="ec2">EC2 instances <span class="count" data-count="ec2"></span></button>
-    <button class="nav" data-view="rds">RDS databases <span class="count" data-count="rds"></span></button>
-    <button class="nav" data-view="eks">EKS clusters <span class="count" data-count="eks"></span></button>
+    <button class="nav" data-view="servers">Servers <span class="count" data-count="servers"></span></button>
+    <button class="nav" data-view="databases">Databases <span class="count" data-count="databases"></span></button>
+    <button class="nav" data-view="kubernetes">Kubernetes <span class="count" data-count="kubernetes"></span></button>
     <button class="nav" data-view="all">All <span class="count" data-count="all"></span></button>
     <div class="nav-head">Settings</div>
     <button class="nav" data-view="clients">Clients <span class="count" data-count="clients"></span></button>
@@ -1976,7 +2575,7 @@ body.demo .topbar { border-bottom: 3px solid #8b6cf0; }
 .tile.good .tile-value { color: var(--pass); }
 .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
 .kind { font-size: 10px; font-weight: 700; text-transform: uppercase; padding: 2px 6px; border-radius: 4px; color: #fff; background: var(--accent); vertical-align: 2px; }
-.kind-tunnel { background: #0f8a7e; } .kind-kubernetes { background: #6a4fd6; }
+.kind-tunnel { background: #0f8a7e; } .kind-kubernetes { background: #6a4fd6; } .kind-desktop { background: #b4561b; }
 .welcome { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 28px; max-width: 640px; }
 .welcome h2 { margin: 0 0 8px; font-size: 18px; }
 .welcome p { color: var(--muted); margin: 0 0 18px; }
@@ -2006,11 +2605,23 @@ function uiBrowserApp() {
     accounts: [], resources: [], favorites: new Set(),
     account: "", view: "favorites", search: "", health: {},
   };
-  const TYPE_LABEL = { ec2: "EC2 instances", rds: "RDS databases", eks: "EKS clusters" };
-  const VIEW_TITLE = { favorites: "Favorites", ec2: "EC2 instances", rds: "RDS databases", eks: "EKS clusters", all: "All resources",
+  // Headings in list order: servers, then databases, then clusters.
+  const TYPE_LABEL = { ec2: "EC2 instances", "azure-vm": "Azure VMs", "gcp-vm": "Google Cloud VMs",
+    rds: "RDS databases", "azure-db": "Azure databases", "gcp-db": "Google Cloud databases",
+    eks: "EKS clusters", aks: "AKS clusters", gke: "GKE clusters" };
+  const KINDS = { servers: ["ec2", "azure-vm", "gcp-vm"], databases: ["rds", "azure-db", "gcp-db"], kubernetes: ["eks", "aks", "gke"] };
+  const VIEW_TITLE = { favorites: "Favorites", servers: "Servers", databases: "Databases", kubernetes: "Kubernetes clusters", all: "All resources",
     clients: "Clients", edit: "Client profile", overview: "Overview" };
   const ENVS = ["dev", "test", "uat", "staging", "prod"];
-  const CONNECT_LABEL = { ec2: "Connect", rds: "Open tunnel", eks: "Connect" };
+  const CLOUD_LABEL = { aws: "AWS", azure: "Azure", gcp: "Google Cloud" };
+  const TYPES_BY_CLOUD = { aws: ["ec2", "rds", "eks"], azure: ["azure-vm", "azure-db", "aks"], gcp: ["gcp-vm", "gcp-db", "gke"] };
+  const TYPE_OPTION = { ec2: "EC2 instance", rds: "RDS database", eks: "EKS cluster", "azure-vm": "Azure VM", "azure-db": "Azure database (private endpoint)",
+    aks: "AKS cluster", "gcp-vm": "Google Cloud VM", "gcp-db": "Cloud SQL / database (private IP)", gke: "GKE cluster" };
+  const ACTION = { ec2: "ssh", "azure-vm": "ssh", "gcp-vm": "ssh", rds: "db", "azure-db": "db", "gcp-db": "db", eks: "kube", aks: "kube", gke: "kube" };
+  const cloudOf = (a) => (a && a.cloud) || "aws";
+  const connectLabel = (res) => (ACTION[res.type] === "ssh" ? (res.os === "windows" ? "Remote Desktop" : "Connect")
+    : res.type === "rds" ? "Open tunnel" : ACTION[res.type] === "db" ? "Get details" : "Connect");
+  const whereOf = (a) => ({ aws: () => a.region, azure: () => "Azure", gcp: () => "GCP " + a.project }[cloudOf(a)]());
   const $ = (id) => document.getElementById(id);
 
   function el(tag, attrs, ...children) {
@@ -2044,9 +2655,15 @@ function uiBrowserApp() {
 
   function describe(res) {
     const via = res.mode === "ssm-forward" ? " via " + res.via : "";
+    const win = res.os === "windows" ? "  (Windows, RDP)" : "";
     if (res.type === "ec2") return res.instance_id;
     if (res.type === "rds") return res.endpoint + ":" + res.port + via;
     if (res.type === "eks") return "cluster " + res.cluster + via;
+    if (res.type === "azure-vm") return String(res.resource_id || "").split("/").pop() + " in " + (String(res.resource_id || "").split("/")[4] || "?") + " via Bastion" + win;
+    if (res.type === "gcp-vm") return res.instance + " in " + res.zone + " via IAP" + win;
+    if (res.type === "azure-db" || res.type === "gcp-db") return res.endpoint + ":" + res.port + (res.db_auth === "token" ? "  token sign-in" : "");
+    if (res.type === "aks") return "cluster " + res.cluster + " in " + res.resource_group;
+    if (res.type === "gke") return "cluster " + res.cluster + " in " + res.location;
     return "";
   }
 
@@ -2055,7 +2672,7 @@ function uiBrowserApp() {
     return state.resources.filter((r) => {
       if (state.account && r.account !== state.account) return false;
       if (state.view === "favorites" && !state.favorites.has(key(r))) return false;
-      if (TYPE_LABEL[state.view] && r.res.type !== state.view) return false;
+      if (KINDS[state.view] && !KINDS[state.view].includes(r.res.type)) return false;
       if (q && ![r.res.name, r.account, r.client, r.res.group, describe(r.res)].join(" ").toLowerCase().includes(q)) return false;
       return true;
     });
@@ -2064,7 +2681,7 @@ function uiBrowserApp() {
   function updateCounts() {
     const inAccount = state.resources.filter((r) => !state.account || r.account === state.account);
     const counts = { favorites: inAccount.filter((r) => state.favorites.has(key(r))).length, all: inAccount.length };
-    for (const t of Object.keys(TYPE_LABEL)) counts[t] = inAccount.filter((r) => r.res.type === t).length;
+    for (const k of Object.keys(KINDS)) counts[k] = inAccount.filter((r) => KINDS[k].includes(r.res.type)).length;
     counts.clients = state.clients.length;
     for (const c of document.querySelectorAll("[data-count]")) c.textContent = counts[c.dataset.count] || "";
   }
@@ -2138,7 +2755,7 @@ function uiBrowserApp() {
         el("button", { class: "star" + (fav ? " on" : ""), title: fav ? "Remove from favorites" : "Add to favorites",
           "aria-pressed": fav ? "true" : "false", onclick: () => toggleFavorite(k) }, fav ? "\u2605" : "\u2606"),
         el("button", { class: "btn", onclick: () => runDoctor(r.account, r.res.name) }, "Diagnose"),
-        el("button", { class: "btn primary", onclick: () => connect(r) }, CONNECT_LABEL[r.res.type])));
+        el("button", { class: "btn primary", onclick: () => connect(r) }, connectLabel(r.res))));
   }
 
   function toast(msg, bad) {
@@ -2195,7 +2812,7 @@ function uiBrowserApp() {
     modal({
       title: "Connect to production",
       text: r.res.name + " is in " + r.account + ", a production account. Enter the reason or ticket for this connection. It is saved in your local audit log.",
-      input: true, placeholder: "e.g. INC-1234 checking failed orders", okLabel: CONNECT_LABEL[r.res.type],
+      input: true, placeholder: "e.g. INC-1234 checking failed orders", okLabel: connectLabel(r.res),
       onOk: async (reason) => {
         if (!reason.trim()) throw new Error("A reason is required for production.");
         await go(reason.trim());
@@ -2212,7 +2829,7 @@ function uiBrowserApp() {
     if (!state.account) return;
     if (state.demo) {
       const a = accountOf({ account: state.account });
-      status.textContent = "Signed in: " + a.role + "/you@company.com";
+      status.textContent = "Signed in: " + (cloudOf(a) === "aws" ? a.role + "/" : "") + "you@company.com";
       status.className = "signin-status ok";
       btn.textContent = "Sign in again";
       return;
@@ -2236,11 +2853,11 @@ function uiBrowserApp() {
   }
 
   async function signIn() {
-    if (state.demo) return toast("Sample: in real use this opens SSO sign-in, or a box to paste STS credentials.");
+    if (state.demo) return toast("Sample: in real use this opens SSO, Azure or Google sign-in, or a box to paste STS credentials.");
     const entry = state.accounts.find((a) => a.account.name === state.account);
     if (!entry) return;
     const client = state.clients.find((c) => c.client === entry.client);
-    if (client && client.auth === "sts") {
+    if (client && client.auth === "sts" && cloudOf(entry.account) === "aws") {
       modal({
         title: "Sign in to " + state.account,
         text: "Paste the temporary credentials for this account from the client's SSO portal. Any format works: PowerShell, Command Prompt, macOS/Linux or the credentials-file block. They are saved only in Wayfinder's folder for this client and expire on their own.",
@@ -2315,7 +2932,8 @@ function uiBrowserApp() {
     }
     // Shared checks (tools, network, sign-in) count for every resource in
     // the account; resource sections only for that resource.
-    const shared = results.filter((r) => !/^(EC2|RDS|EKS) /.test(r.section));
+    const own = (r) => Object.keys(TYPE_LABEL).some((t) => r.section.startsWith(t.toUpperCase() + " "));
+    const shared = results.filter((r) => !own(r));
     const worst = (l) => (l.some((r) => r.status === "fail") ? "fail" : l.some((r) => r.status === "warn") ? "warn" : "pass");
     for (const t of state.resources.filter((r) => r.account === account && (!resource || r.res.name === resource))) {
       const own = results.filter((r) => r.section === t.res.type.toUpperCase() + " " + t.res.name);
@@ -2352,7 +2970,7 @@ function uiBrowserApp() {
     $("view-title").textContent = "Welcome to Wayfinder";
     $("groups").replaceChildren(el("div", { class: "welcome" },
       el("h2", null, "No client profiles yet"),
-      el("p", null, "A client profile says how you sign in to a client (org SSO or pasted STS credentials) and which AWS accounts, EC2 instances, RDS databases and EKS clusters you connect to. Add one here, or import the file your client's platform team gave you."),
+      el("p", null, "A client profile says which of a client's AWS accounts, Azure subscriptions and Google Cloud projects you work in, how you sign in, and which servers, databases and Kubernetes clusters you connect to. Add one here, or import the file your client's platform team gave you."),
       el("div", { class: "toolbar" },
         el("button", { class: "btn primary", onclick: () => editClient(null) }, "Add client"),
         el("button", { class: "btn", onclick: importClient }, "Import file"))));
@@ -2377,7 +2995,7 @@ function uiBrowserApp() {
         el("div", null,
           el("div", { class: "name" }, c.client),
           el("div", { class: "meta" }, [
-            c.auth === "sso" ? "Org SSO" : "Pasted STS credentials",
+            [...new Set(c.accounts.map(cloudOf))].map((cl) => cl === "aws" ? "AWS (" + (c.auth === "sso" ? "org SSO" : "pasted STS") + ")" : CLOUD_LABEL[cl]).join(", "),
             c.accounts.length + " account" + (c.accounts.length === 1 ? "" : "s"),
             c.resources.length + " resource" + (c.resources.length === 1 ? "" : "s"),
             c.file,
@@ -2395,12 +3013,23 @@ function uiBrowserApp() {
     const c = state.clients.find((x) => x.client === name);
     state.draftOriginal = c ? c.client : null;
     state.draft = c
-      ? JSON.parse(JSON.stringify({ client: c.client, auth: { method: c.auth, sso: c.sso || { start_url: "", region: "" } }, accounts: c.accounts, resources: c.resources }))
+      ? JSON.parse(JSON.stringify({ client: c.client, auth: { method: c.auth || "sso", sso: c.sso || { start_url: "", region: "" } }, accounts: c.accounts, resources: c.resources }))
       : { client: "", auth: { method: "sso", sso: { start_url: "", region: "" } },
-        accounts: [{ name: "", id: "", region: "", role: "", env: "dev" }], resources: [] };
+        accounts: [{ name: "", cloud: "aws", id: "", region: "", role: "", env: "dev" }], resources: [] };
     state.draftError = "";
     state.view = "edit";
     render();
+  }
+
+  const draftAccount = (name) => state.draft && state.draft.accounts.find((x) => x.name === name);
+
+  // Keeps a resource's type valid for its account's cloud.
+  function fitType(r) {
+    const types = TYPES_BY_CLOUD[cloudOf(draftAccount(r.account))];
+    if (!types.includes(r.type)) {
+      const kind = Object.keys(KINDS).find((k) => KINDS[k].includes(r.type));
+      r.type = types.find((t) => kind && KINDS[kind].includes(t)) || types[0];
+    }
   }
 
   function renderEditor() {
@@ -2408,52 +3037,84 @@ function uiBrowserApp() {
     const groups = $("groups");
     groups.replaceChildren();
     if (state.draftError) groups.append(el("div", { class: "error" }, state.draftError));
+    const hasAws = d.accounts.some((a) => cloudOf(a) === "aws");
 
     // Client and sign-in
     const sso = d.auth.method === "sso";
     groups.append(el("div", { class: "form" },
       el("h2", null, "Client and sign-in"),
-      el("p", { class: "help" }, "Org SSO uses the client's AWS IAM Identity Center. Pasted STS credentials are the temporary keys you copy from the client's SSO portal."),
+      el("p", { class: "help" }, (hasAws ? "AWS sign-in: org SSO uses the client's AWS IAM Identity Center; pasted STS credentials are the temporary keys you copy from the client's SSO portal. " : "") +
+        "Azure and Google Cloud accounts sign in with your client identity through az and gcloud; nothing to set here."),
       el("div", { class: "fields" },
         field("Client name", d.client, (v) => { d.client = v.toLowerCase(); }, { placeholder: "acme", width: "160px", hint: "Lowercase letters, digits and dashes" }),
-        field("Sign-in", d.auth.method, (v) => { d.auth.method = v; render(); }, { options: [["sso", "Org SSO (IAM Identity Center)"], ["sts", "Pasted STS credentials"]] }),
-        sso ? field("SSO start URL", d.auth.sso.start_url, (v) => { d.auth.sso.start_url = v; }, { placeholder: "https://acme.awsapps.com/start", width: "300px" }) : null,
-        sso ? field("SSO region", d.auth.sso.region, (v) => { d.auth.sso.region = v; }, { placeholder: "ap-south-1", width: "130px" }) : null)));
+        hasAws ? field("AWS sign-in", d.auth.method, (v) => { d.auth.method = v; render(); }, { options: [["sso", "Org SSO (IAM Identity Center)"], ["sts", "Pasted STS credentials"]] }) : null,
+        hasAws && sso ? field("SSO start URL", d.auth.sso.start_url, (v) => { d.auth.sso.start_url = v; }, { placeholder: "https://acme.awsapps.com/start", width: "300px" }) : null,
+        hasAws && sso ? field("SSO region", d.auth.sso.region, (v) => { d.auth.sso.region = v; }, { placeholder: "ap-south-1", width: "130px" }) : null)));
 
     // Accounts
     const accounts = el("div", { class: "form" },
-      el("h2", null, "AWS accounts"),
-      el("p", { class: "help" }, sso ? "Role is the SSO permission set you use in that account. Accounts marked prod ask for a reason before connecting."
-        : "Accounts marked prod ask for a reason before connecting."));
+      el("h2", null, "Cloud accounts"),
+      el("p", { class: "help" }, "One entry per AWS account, Azure subscription or Google Cloud project. Accounts marked prod ask for a reason before connecting."));
     d.accounts.forEach((a, i) => {
-      accounts.append(el("div", { class: "item" }, el("div", { class: "fields" },
+      const cloud = cloudOf(a);
+      const fields = [
+        field("Cloud", cloud, (v) => {
+          a.cloud = v;
+          for (const r of d.resources) if (r.account === a.name) fitType(r);
+          render();
+        }, { options: [["aws", "AWS account"], ["azure", "Azure subscription"], ["gcp", "Google Cloud project"]] }),
         // Re-render when the name is finished, so resource account lists update.
-        field("Name", a.name, (v) => { a.name = v.toLowerCase(); }, { placeholder: "acme-prod", width: "150px", onChange: render }),
-        field("Account ID", a.id, (v) => { a.id = v; }, { placeholder: "123456789012", width: "130px" }),
-        field("Region", a.region, (v) => { a.region = v; }, { placeholder: "ap-south-1", width: "120px" }),
-        field(sso ? "Role (permission set)" : "Role (optional)", a.role, (v) => { a.role = v; }, { placeholder: "ReadOnlyEngineer", width: "170px" }),
-        field("Environment", a.env, (v) => { a.env = v; }, { options: ENVS }),
-        field("Bastion host (optional)", a.bastion, (v) => { a.bastion = v; }, { placeholder: "i-0abc...", width: "190px",
-          onChange: () => { for (const r of d.resources) if (r.account === a.name && r.mode === "ssm-forward") prefillVia(r); render(); },
-          hint: "SSM-managed instance used for SSM forward connections in this account" }),
-        el("button", { class: "btn small", title: "Find this account's EC2, RDS and EKS resources in AWS", onclick: () => discoverInto(a) }, "Discover"),
-        el("button", { class: "btn small danger", onclick: () => { d.accounts.splice(i, 1); render(); } }, "Remove"))));
+        field("Name", a.name, (v) => { a.name = v.toLowerCase(); }, { placeholder: cloud === "aws" ? "acme-prod" : cloud === "azure" ? "acme-azure-prod" : "acme-gcp-dev", width: "150px", onChange: render }),
+      ];
+      if (cloud === "aws") {
+        fields.push(
+          field("Account ID", a.id, (v) => { a.id = v; }, { placeholder: "123456789012", width: "130px" }),
+          field("Region", a.region, (v) => { a.region = v; }, { placeholder: "ap-south-1", width: "120px" }),
+          field(sso ? "Role (permission set)" : "Role (optional)", a.role, (v) => { a.role = v; }, { placeholder: "ReadOnlyEngineer", width: "170px" }),
+          field("Environment", a.env, (v) => { a.env = v; }, { options: ENVS }),
+          field("Bastion host (optional)", a.bastion, (v) => { a.bastion = v; }, { placeholder: "i-0abc...", width: "190px",
+            onChange: () => { for (const r of d.resources) if (r.account === a.name && r.mode === "ssm-forward") prefillVia(r); render(); },
+            hint: "SSM-managed instance used for SSM forward connections in this account" }));
+      } else if (cloud === "azure") {
+        fields.push(
+          field("Subscription ID", a.subscription, (v) => { a.subscription = v; }, { placeholder: "0b1c2d3e-....", width: "290px" }),
+          field("Tenant (ID or domain)", a.tenant, (v) => { a.tenant = v; }, { placeholder: "contoso.onmicrosoft.com", width: "200px" }),
+          field("Environment", a.env, (v) => { a.env = v; }, { options: ENVS }),
+          field("Azure Bastion (optional)", a.bastion, (v) => { a.bastion = v; }, { placeholder: "bas-hub", width: "150px", hint: "Bastion used to reach VMs (Standard or Premium, native client on)" }),
+          field("Bastion resource group", a.bastion_group, (v) => { a.bastion_group = v; }, { placeholder: "rg-network-hub", width: "150px" }));
+      } else {
+        fields.push(
+          field("Project ID", a.project, (v) => { a.project = v; }, { placeholder: "acme-dev-123", width: "170px" }),
+          field("Environment", a.env, (v) => { a.env = v; }, { options: ENVS }));
+      }
+      fields.push(
+        el("button", { class: "btn small", title: "Find this account's servers, databases and clusters in " + CLOUD_LABEL[cloud], onclick: () => discoverInto(a) }, "Discover"),
+        el("button", { class: "btn small danger", onclick: () => { d.accounts.splice(i, 1); render(); } }, "Remove"));
+      accounts.append(el("div", { class: "item" }, el("div", { class: "fields" }, ...fields)));
     });
-    accounts.append(el("button", { class: "btn small", onclick: () => { d.accounts.push({ name: "", id: "", region: d.accounts[0] ? d.accounts[0].region : "", role: "", env: "dev" }); render(); } }, "Add account"));
+    accounts.append(el("button", { class: "btn small", onclick: () => {
+      const last = d.accounts[d.accounts.length - 1];
+      d.accounts.push(last && cloudOf(last) !== "aws" ? { name: "", cloud: cloudOf(last), env: "dev", tenant: last.tenant }
+        : { name: "", cloud: "aws", id: "", region: last ? last.region : "", role: "", env: "dev" });
+      render();
+    } }, "Add account"));
     groups.append(accounts);
 
     // Resources
-    const accountOptions = [["", "Choose…"]].concat(d.accounts.filter((a) => a.name).map((a) => [a.name, a.name]));
+    const accountOptions = [["", "Choose…"]].concat(d.accounts.filter((a) => a.name).map((a) => [a.name, a.name + " (" + CLOUD_LABEL[cloudOf(a)] + ")"]));
     const resources = el("div", { class: "form" },
       el("h2", null, "Resources"),
-      el("p", { class: "help" }, "Direct means your laptop reaches the database or cluster over the private network. SSM forward tunnels through an SSM-managed instance in the VPC (the via instance)."));
+      el("p", { class: "help" }, "Pick the account first; the types follow its cloud. AWS: direct means your laptop reaches the database or cluster over the private network, " +
+        "SSM forward tunnels through an SSM-managed instance (the via instance). Azure VMs connect through the account's Azure Bastion, Google Cloud VMs through IAP."));
     const named = d.accounts.filter((a) => a.name);
     d.resources.forEach((r, i) => {
       if (!r.account && named.length === 1) r.account = named[0].name;
+      fitType(r);
+      const types = TYPES_BY_CLOUD[cloudOf(draftAccount(r.account))];
       const common = el("div", { class: "fields" },
-        field("Type", r.type, (v) => { r.type = v; render(); }, { options: [["ec2", "EC2 instance"], ["rds", "RDS database"], ["eks", "EKS cluster"]] }),
+        field("Account", r.account, (v) => { r.account = v; fitType(r); if (r.mode === "ssm-forward") prefillVia(r); render(); }, { options: accountOptions }),
+        field("Type", r.type, (v) => { r.type = v; render(); }, { options: types.map((t) => [t, TYPE_OPTION[t]]) }),
         field("Name", r.name, (v) => { r.name = v.toLowerCase(); }, { placeholder: "web-01", width: "150px" }),
-        field("Account", r.account, (v) => { r.account = v; if (r.mode === "ssm-forward") { prefillVia(r); render(); } }, { options: accountOptions }),
         field("Group (optional)", r.group, (v) => { r.group = v; }, { placeholder: "Web tier", width: "140px" }),
         el("button", { class: "btn small danger", onclick: () => { d.resources.splice(i, 1); render(); } }, "Remove"));
       const specific = el("div", { class: "fields" });
@@ -2462,26 +3123,53 @@ function uiBrowserApp() {
         if (r.mode === "ssm-forward") specific.append(field("Via instance", r.via, (v) => { r.via = v; r.viaFromBastion = false; }, { placeholder: bastionOf(r.account) || "i-0abc...", width: "190px",
           hint: bastionOf(r.account) ? "Defaults to the account's bastion host" : "" }));
       };
+      const engines = [["", "Choose…"], ["postgres", "PostgreSQL"], ["mysql", "MySQL"], ["mariadb", "MariaDB"], ["aurora-postgresql", "Aurora PostgreSQL"], ["aurora-mysql", "Aurora MySQL"], ["sqlserver", "SQL Server"], ["oracle", "Oracle"]];
+      const osField = () => field("Operating system", r.os || "linux", (v) => { r.os = v === "linux" ? undefined : v; }, { options: [["linux", "Linux (shell)"], ["windows", "Windows (Remote Desktop)"]] });
       if (r.type === "ec2") {
         specific.append(field("Instance ID", r.instance_id, (v) => { r.instance_id = v; }, { placeholder: "i-0abc1234def567890", width: "210px" }));
       } else if (r.type === "rds") {
         specific.append(
           field("Endpoint", r.endpoint, (v) => { r.endpoint = v; }, { placeholder: "orders.xxxx.ap-south-1.rds.amazonaws.com", width: "320px" }),
           field("Port", r.port, (v) => { r.port = v; }, { placeholder: "5432", width: "80px" }),
-          field("Engine", r.engine, (v) => { r.engine = v; }, { options: [["", "Choose…"], ["postgres", "PostgreSQL"], ["mysql", "MySQL"], ["mariadb", "MariaDB"], ["aurora-postgresql", "Aurora PostgreSQL"], ["aurora-mysql", "Aurora MySQL"], ["sqlserver", "SQL Server"], ["oracle", "Oracle"]] }),
+          field("Engine", r.engine, (v) => { r.engine = v; }, { options: engines }),
           field("Database user", r.db_user, (v) => { r.db_user = v; }, { placeholder: "app_readonly", width: "140px" }),
           field("Password from", r.db_auth || "iam", (v) => { r.db_auth = v; render(); }, { options: [["iam", "IAM auth token"], ["secret", "Secrets Manager"]] }));
         if (r.db_auth === "secret") specific.append(field("Secret ID", r.secret_id, (v) => { r.secret_id = v; }, { placeholder: "prod/orders/readonly", width: "200px" }));
         modeFields();
         if (r.mode === "ssm-forward") specific.append(field("Local port (optional)", r.local_port, (v) => { r.local_port = v; }, { placeholder: "15432", width: "110px" }));
-      } else {
+      } else if (r.type === "eks") {
         specific.append(field("Cluster name", r.cluster, (v) => { r.cluster = v; }, { placeholder: "acme-prod-main", width: "200px" }));
         modeFields();
+      } else if (r.type === "azure-vm") {
+        specific.append(field("VM resource ID", r.resource_id, (v) => { r.resource_id = v; }, { placeholder: "/subscriptions/.../resourceGroups/rg-app/providers/Microsoft.Compute/virtualMachines/app-01", width: "520px" }), osField());
+        if (!(draftAccount(r.account) || {}).bastion) specific.append(el("span", { class: "note" }, "Set the Azure Bastion on this account to connect."));
+      } else if (r.type === "gcp-vm") {
+        specific.append(
+          field("Instance name", r.instance, (v) => { r.instance = v; }, { placeholder: "web-01", width: "160px" }),
+          field("Zone", r.zone, (v) => { r.zone = v; }, { placeholder: "europe-west2-a", width: "150px" }), osField());
+      } else if (r.type === "azure-db" || r.type === "gcp-db") {
+        specific.append(
+          field(r.type === "azure-db" ? "Private endpoint host" : "Private IP or host", r.endpoint, (v) => { r.endpoint = v; },
+            { placeholder: r.type === "azure-db" ? "orders.postgres.database.azure.com" : "10.20.0.5", width: "290px" }),
+          field("Port", r.port, (v) => { r.port = v; }, { placeholder: "5432", width: "80px" }),
+          field("Engine", r.engine, (v) => { r.engine = v; }, { options: engines.filter((e) => !/aurora|oracle/.test(e[0])) }),
+          field("Database user", r.db_user, (v) => { r.db_user = v; }, { placeholder: "you@client.com", width: "160px" }),
+          field("Password from", r.db_auth || "password", (v) => { r.db_auth = v; }, { options: [["password", "My own password"],
+            ["token", r.type === "azure-db" ? "Entra ID token" : "Google sign-in token (IAM auth)"]] }));
+      } else if (r.type === "aks") {
+        specific.append(
+          field("Cluster name", r.cluster, (v) => { r.cluster = v; }, { placeholder: "aks-prod", width: "180px" }),
+          field("Resource group", r.resource_group, (v) => { r.resource_group = v; }, { placeholder: "rg-aks", width: "160px" }));
+      } else if (r.type === "gke") {
+        specific.append(
+          field("Cluster name", r.cluster, (v) => { r.cluster = v; }, { placeholder: "gke-prod", width: "180px" }),
+          field("Location (region or zone)", r.location, (v) => { r.location = v; }, { placeholder: "europe-west2", width: "160px" }));
       }
       resources.append(el("div", { class: "item" }, common, specific));
     });
     resources.append(el("button", { class: "btn small", onclick: () => {
-      d.resources.push({ type: "ec2", name: "", account: d.accounts.length === 1 ? d.accounts[0].name : "" });
+      const acct = named.length === 1 ? named[0] : null;
+      d.resources.push({ type: TYPES_BY_CLOUD[cloudOf(acct)][0], name: "", account: acct ? acct.name : "" });
       render();
     } }, "Add resource"));
     groups.append(resources);
@@ -2496,7 +3184,7 @@ function uiBrowserApp() {
     if (!saved || !saved.accounts.some((x) => x.name === a.name)) {
       return toast("Save the client first, then sign in to " + (a.name || "the account") + " and use Discover.", true);
     }
-    toast("Looking up resources in " + a.name + "\u2026");
+    toast("Looking up resources in " + a.name + "…");
     let found;
     try {
       found = await api("/api/discover", { method: "POST", body: { account: a.name } });
@@ -2507,35 +3195,28 @@ function uiBrowserApp() {
     const draftNames = new Set(state.draft.resources.filter((r) => r.account === a.name).map((r) => r.name));
     const box = el("div", { class: "disc" });
     const picks = [];
-    const section = (title, items, line) => {
+    const section = (title, items) => {
       if (!items.length) return;
       box.append(el("h4", null, title + " (" + items.length + ")"));
       for (const it of items) {
         const already = it.added || draftNames.has(it.name);
         const cb = el("input", { type: "checkbox", disabled: already });
         if (!already) picks.push({ cb, it });
-        box.append(el("label", { class: already ? "added" : "" }, cb, el("span", null, it.name), el("span", { class: "mono", title: line(it) }, line(it)),
-          already ? el("span", { class: "note" }, "already added") : it.type === "ec2" && it.ssm !== "Online" ? el("span", { class: "note" }, "SSM: " + it.ssm)
-            : it.public ? el("span", { class: "note" }, "public endpoint") : el("span")));
+        box.append(el("label", { class: already ? "added" : "" }, cb, el("span", null, it.name), el("span", { class: "mono", title: it.detail }, it.detail),
+          el("span", { class: "note" }, already ? "already added" : it.note || "")));
       }
     };
-    section("EC2 instances", found.ec2, (i) => i.instance_id + (i.label ? "  " + i.label : "") + (i.private_ip ? "  " + i.private_ip : ""));
-    section("RDS databases", found.rds, (r) => r.endpoint + ":" + r.port + "  " + r.engine + (r.iam ? "  IAM auth" : ""));
-    section("EKS clusters", found.eks, (c) => c.cluster);
-    if (!found.ec2.length && !found.rds.length && !found.eks.length) box.append(el("p", { class: "empty" }, "Nothing found in this account and region."));
+    section("Servers", found.servers);
+    section("Databases", found.databases);
+    section("Kubernetes clusters", found.clusters);
+    if (!found.servers.length && !found.databases.length && !found.clusters.length) box.append(el("p", { class: "empty" }, "Nothing found in this account."));
     const text = "Tick the resources to add to " + a.name + ". You can rename them and set connection details after adding." +
       (found.problems.length ? " Skipped: " + found.problems.join("; ") : "");
     modal({
       title: "Discovered in " + a.name, text, body: box, wide: true, okLabel: "Add selected",
       onOk: async () => {
         const chosen = picks.filter((p) => p.cb.checked).map((p) => p.it);
-        for (const it of chosen) {
-          const r = { account: a.name, name: it.name, type: it.type };
-          if (it.type === "ec2") r.instance_id = it.instance_id;
-          if (it.type === "rds") Object.assign(r, { endpoint: it.endpoint, port: it.port, engine: it.engine, db_auth: it.iam ? "iam" : "secret", secret_id: it.iam ? "" : (it.secret_id || "") });
-          if (it.type === "eks") r.cluster = it.cluster;
-          state.draft.resources.push(r);
-        }
+        for (const it of chosen) state.draft.resources.push(JSON.parse(JSON.stringify(it.resource)));
         toast(chosen.length ? "Added " + chosen.length + " resource(s). Review them, then Save client." : "Nothing selected.");
         render();
       },
@@ -2544,8 +3225,8 @@ function uiBrowserApp() {
 
   // The account's bastion host, used to prefill SSM forward connections.
   function bastionOf(name) {
-    const a = state.draft && state.draft.accounts.find((x) => x.name === name);
-    return a && a.bastion ? String(a.bastion).trim() : "";
+    const a = draftAccount(name);
+    return a && cloudOf(a) === "aws" && a.bastion ? String(a.bastion).trim() : "";
   }
   function prefillVia(r) {
     const b = bastionOf(r.account);
@@ -2554,14 +3235,26 @@ function uiBrowserApp() {
 
   function draftForSave() {
     const d = JSON.parse(JSON.stringify(state.draft));
-    if (d.auth.method !== "sso") delete d.auth.sso;
+    const ACCOUNT_KEEP = { aws: ["id", "region", "role", "bastion"], azure: ["cloud", "subscription", "tenant", "bastion", "bastion_group"], gcp: ["cloud", "project"] };
+    for (const a of d.accounts) {
+      const keep = ["name", "env"].concat(ACCOUNT_KEEP[cloudOf(a)]);
+      for (const k of Object.keys(a)) if (!keep.includes(k)) delete a[k];
+    }
+    if (!d.accounts.some((a) => cloudOf(a) === "aws")) delete d.auth;
+    else if (d.auth.method !== "sso") delete d.auth.sso;
     for (const r of d.resources) {
       const keep = { ec2: ["instance_id"], rds: ["endpoint", "port", "engine", "db_user", "db_auth", "secret_id", "mode", "via", "local_port"],
-        eks: ["cluster", "endpoint", "mode", "via"] }[r.type] || [];
+        eks: ["cluster", "endpoint", "mode", "via"], "azure-vm": ["resource_id", "os"], "gcp-vm": ["instance", "zone", "os"],
+        "azure-db": ["endpoint", "port", "engine", "db_user", "db_auth"], "gcp-db": ["endpoint", "port", "engine", "db_user", "db_auth"],
+        aks: ["cluster", "resource_group"], gke: ["cluster", "location"] }[r.type] || [];
       for (const k of Object.keys(r)) if (!["name", "type", "account", "group"].includes(k) && !keep.includes(k)) delete r[k];
-      if (r.mode !== "ssm-forward") { delete r.via; delete r.local_port; }
-      if (r.mode === "direct") delete r.mode;
-      if (r.db_auth !== "secret") delete r.secret_id;
+      if (TYPES_BY_CLOUD.aws.includes(r.type)) {
+        if (r.mode !== "ssm-forward") { delete r.via; delete r.local_port; }
+        if (r.mode === "direct") delete r.mode;
+        if (r.db_auth !== "secret") delete r.secret_id;
+      } else if (r.db_auth === "password") {
+        delete r.db_auth;
+      }
     }
     return d;
   }
@@ -2661,6 +3354,12 @@ function uiBrowserApp() {
           { name: "initech-staging", id: "633344446666", region: "us-east-1", role: "EngineerAccess", env: "staging" },
           { name: "initech-prod", id: "633344447777", region: "us-east-1", role: "SupportReadOnly", env: "prod" },
         ], resources: [] },
+      { client: "stark-logistics", auth: "", file: "stark-logistics.yaml",
+        accounts: [
+          { name: "stark-azure-prod", cloud: "azure", subscription: "5d3c2b1a-0f9e-4d8c-b7a6-958473625140", tenant: "starklogistics.onmicrosoft.com", env: "prod",
+            bastion: "bas-stark-hub", bastion_group: "rg-hub" },
+          { name: "stark-gcp-dev", cloud: "gcp", project: "stark-dev-2207", env: "dev" },
+        ], resources: [] },
     ];
     const add = (client, r) => clients.find((c) => c.client === client).resources.push(r);
     const ec2 = (client, account, name, group) => add(client, { type: "ec2", name, account, group, instance_id: iid() });
@@ -2703,17 +3402,31 @@ function uiBrowserApp() {
     rds("initech-health", "initech-staging", "stg-claims-db", "postgres", 5432, "Claims", "direct");
     ec2("initech-health", "initech-dev", "dev-jumpbox", "Developer tools");
 
+    const azVm = (name, group, os) => add("stark-logistics", { type: "azure-vm", name, account: "stark-azure-prod", group, os,
+      resource_id: "/subscriptions/5d3c2b1a-0f9e-4d8c-b7a6-958473625140/resourceGroups/rg-" + group.toLowerCase().replace(/ /g, "-") + "/providers/Microsoft.Compute/virtualMachines/" + name });
+    azVm("route-planner-01", "Routing");
+    azVm("route-planner-02", "Routing");
+    azVm("ops-win-01", "Operations", "windows");
+    add("stark-logistics", { type: "azure-db", name: "shipments-pg", account: "stark-azure-prod", group: "Routing", engine: "postgres", port: 5432,
+      endpoint: "shipments-pg.postgres.database.azure.com", db_user: "you@starklogistics.com", db_auth: "token" });
+    add("stark-logistics", { type: "aks", name: "aks-stark-prod", account: "stark-azure-prod", cluster: "aks-stark-prod", resource_group: "rg-aks", group: "Kubernetes" });
+    add("stark-logistics", { type: "gcp-vm", name: "tracking-worker-01", account: "stark-gcp-dev", instance: "tracking-worker-01", zone: "europe-west2-a", group: "Tracking" });
+    add("stark-logistics", { type: "gcp-db", name: "tracking-sql", account: "stark-gcp-dev", engine: "postgres", port: 5432, endpoint: "10.62.0.5", db_user: "you@starklogistics.com", db_auth: "token", group: "Tracking" });
+    add("stark-logistics", { type: "gke", name: "gke-stark-dev", account: "stark-gcp-dev", cluster: "gke-stark-dev", location: "europe-west2", group: "Kubernetes" });
+
     const health = {};
     for (const c of clients) for (const r of c.resources) health[r.account + "/" + r.name] = "pass";
     health["acme-prod/batch-01"] = "fail";
     health["acme-prod/catalog-db"] = "warn";
     health["globex-nonprod/kyc-worker-01"] = "warn";
+    health["stark-gcp-dev/tracking-worker-01"] = "warn";
 
     const now = Date.now();
     const min = 60000;
     return {
       clients, health,
-      favorites: ["acme-prod/web-01", "acme-prod/api-01", "acme-prod/orders-db", "acme-prod/acme-prod-main", "globex-prod/ledger-db", "initech-prod/claims-01"],
+      favorites: ["acme-prod/web-01", "acme-prod/api-01", "acme-prod/orders-db", "acme-prod/acme-prod-main", "globex-prod/ledger-db", "initech-prod/claims-01",
+        "stark-azure-prod/route-planner-01", "stark-azure-prod/aks-stark-prod", "stark-gcp-dev/gke-stark-dev"],
       sessions: [
         { id: 1, kind: "Shell", account: "acme-prod", resource: "api-01", detail: "SSM shell", started: now - 12 * min },
         { id: 2, kind: "Tunnel", account: "acme-prod", resource: "orders-db", detail: "localhost:15432 → orders-db:5432", started: now - 41 * min },
@@ -2723,6 +3436,7 @@ function uiBrowserApp() {
         { time: now - 7 * min, user: "priya.n", action: "kube", account: "acme-uat", resource: "acme-uat-main" },
         { time: now - 12 * min, user: "priya.n", action: "ssh", account: "acme-prod", resource: "api-01", reason: "INC-20418 order API latency" },
         { time: now - 41 * min, user: "priya.n", action: "db", account: "acme-prod", resource: "orders-db", reason: "INC-20418 slow query check" },
+        { time: now - 64 * min, user: "arun.v", action: "ssh", account: "stark-azure-prod", resource: "route-planner-01", reason: "INC-881 routing job stuck" },
         { time: now - 95 * min, user: "rahul.k", action: "ssh", account: "globex-prod", resource: "payments-app-02", reason: "CHG-7731 patch verification" },
         { time: now - 180 * min, user: "rahul.k", action: "login", account: "globex-prod" },
         { time: now - 26 * 60 * min, user: "meera.s", action: "db", account: "initech-prod", resource: "claims-db", reason: "SR-5520 data fix review" },
@@ -2736,6 +3450,7 @@ function uiBrowserApp() {
     const acct = state.accounts.find((a) => a.account.name === account).account;
     const client = state.clients.find((c) => c.accounts.some((a) => a.name === account));
     const R = (section, name, status, detail, hint) => ({ section, name, status, detail, hint });
+    if (cloudOf(acct) !== "aws") return demoCloudReport(client, acct, resource, R);
     const results = [
       R("Local tools", "AWS CLI", "pass", "version 2.22.1"),
       R("Local tools", "Session Manager plugin", "pass", "installed"),
@@ -2771,6 +3486,38 @@ function uiBrowserApp() {
     return { client: client.client, account, results };
   }
 
+  function demoCloudReport(client, acct, resource, R) {
+    const az = cloudOf(acct) === "azure";
+    const net = "Path to " + CLOUD_LABEL[cloudOf(acct)] + " sign-in and management";
+    const results = [
+      az ? R("Local tools", "Azure CLI", "pass", "version 2.67.0") : R("Local tools", "Google Cloud CLI", "pass", "version 502.0.0"),
+      az ? R("Local tools", "az extension bastion", "pass", "installed") : R("Local tools", "gke-gcloud-auth-plugin", "pass", "installed"),
+      R("Local tools", "kubectl", "pass", "installed"),
+      R(net, "HTTPS proxy", "pass", "set; requests go through http://proxy.corp.local:8080"),
+    ];
+    for (const h of az ? ["login.microsoftonline.com", "management.azure.com"] : ["oauth2.googleapis.com", "compute.googleapis.com", "tunnel.cloudproxy.app"]) {
+      results.push(R(net, h, "pass", "reachable through the proxy"));
+    }
+    results.push(R("Sign-in", "Credentials", "pass", "signed in as you@starklogistics.com"));
+    if (az) results.push(R("Azure Bastion " + acct.bastion, "Native client support", "pass", "SKU Standard, native client on"));
+    for (const t of state.resources.filter((r) => r.account === acct.name && (!resource || r.res.name === resource))) {
+      const sec = t.res.type.toUpperCase() + " " + t.res.name;
+      const h = state.health[t.account + "/" + t.res.name];
+      if (t.res.type === "azure-vm") results.push(R(sec, "Power state", "pass", "VM running"));
+      else if (t.res.type === "gcp-vm") {
+        results.push(R(sec, "Status", "pass", "RUNNING"));
+        results.push(h === "warn" ? R(sec, "IAP access", "warn", "the firewall has no rule for 35.235.240.0/20 on port 22", "Ask the client to allow IAP's range to port 22")
+          : R(sec, "IAP access", "pass", "firewall allows IAP"));
+      } else if (t.res.type === "aks" || t.res.type === "gke") {
+        results.push(R(sec, "Cluster lookup", "pass", (t.res.type === "aks" ? "Running" : "RUNNING") + ", Kubernetes 1.31"));
+        results.push(R(sec, t.res.type === "aks" ? "aks-stark-prod-dns-1a2b.privatelink.uksouth.azmk8s.io" : "10.62.8.2", "pass", "private IP 10.62.8.2, port 443 reachable"));
+      } else {
+        results.push(R(sec, t.res.endpoint, "pass", "private IP 10.62.4.7, port " + t.res.port + " reachable"));
+      }
+    }
+    return { client: client.client, account: acct.name, results };
+  }
+
   function minutesAgo(t) {
     const m = Math.max(0, Math.round((Date.now() - t) / 60000));
     if (m < 1) return "under a minute";
@@ -2780,13 +3527,14 @@ function uiBrowserApp() {
   }
 
   function demoConnect(r, reason) {
-    const kind = { ec2: "Shell", rds: "Tunnel", eks: "Kubernetes" }[r.res.type];
+    const action = ACTION[r.res.type];
+    const kind = { ssh: r.res.os === "windows" ? "Desktop" : "Shell", db: "Tunnel", kube: "Kubernetes" }[action];
     const port = r.res.type === "rds" ? (r.res.port + 10000) : 0;
-    const detail = r.res.type === "ec2" ? "SSM shell" : r.res.type === "rds"
-      ? (r.res.mode === "ssm-forward" ? "localhost:" + port + " → " + r.res.name + ":" + r.res.port : r.res.endpoint + ":" + r.res.port + " (direct)")
-      : "kubectl context " + r.res.cluster;
+    const detail = action === "ssh" ? ({ ec2: "SSM shell", "azure-vm": "Azure Bastion", "gcp-vm": "IAP tunnel" }[r.res.type] + (r.res.os === "windows" ? " (Remote Desktop)" : ""))
+      : action === "db" ? (r.res.mode === "ssm-forward" ? "localhost:" + port + " → " + r.res.name + ":" + r.res.port : r.res.endpoint + ":" + r.res.port + " (direct)")
+        : "kubectl context " + r.res.cluster;
     state.demo.sessions.unshift({ id: state.demo.nextId++, kind, account: r.account, resource: r.res.name, detail, started: Date.now() });
-    state.demo.activity.unshift({ time: Date.now(), user: "you", action: { ec2: "ssh", rds: "db", eks: "kube" }[r.res.type], account: r.account, resource: r.res.name, reason: reason || undefined });
+    state.demo.activity.unshift({ time: Date.now(), user: "you", action, account: r.account, resource: r.res.name, reason: reason || undefined });
     toast("Sample: in real use this opens a terminal window. " + kind + " to " + r.res.name + " added to Active sessions.");
     render();
   }
@@ -2816,12 +3564,12 @@ function uiBrowserApp() {
     for (const r of all) counts[state.health[key(r)] || "pass"]++;
     const tile = (label, value, sub, cls) => el("div", { class: "tile " + (cls || "") }, el("div", { class: "tile-label" }, label), el("div", { class: "tile-value" }, String(value)), el("div", { class: "tile-sub" }, sub));
     groups.append(el("div", { class: "tiles" },
-      tile("Clients", state.clients.length, state.clients.filter((c) => c.auth === "sso").length + " SSO · " + state.clients.filter((c) => c.auth === "sts").length + " STS"),
-      tile("AWS accounts", state.accounts.length, state.accounts.filter((a) => isProd(a.account)).length + " production"),
-      tile("Resources", all.length, ["ec2", "rds", "eks"].map((t) => all.filter((r) => r.res.type === t).length + " " + t.toUpperCase()).join(" · ")),
+      tile("Clients", state.clients.length, state.clients.filter((c) => c.accounts.some((a) => cloudOf(a) !== "aws")).length + " multi-cloud · " + state.clients.filter((c) => c.auth === "sts").length + " on pasted STS"),
+      tile("Cloud accounts", state.accounts.length, ["aws", "azure", "gcp"].map((c) => state.accounts.filter((a) => cloudOf(a.account) === c).length + " " + (c === "gcp" ? "GCP" : CLOUD_LABEL[c])).join(" · ")),
+      tile("Resources", all.length, Object.keys(KINDS).map((k) => all.filter((r) => KINDS[k].includes(r.res.type)).length + " " + k).join(" · ")),
       tile("Healthy", Math.round((counts.pass / all.length) * 100) + "%", counts.warn + " warnings · " + counts.fail + " failing", counts.fail ? "bad" : ""),
       tile("Active sessions", state.demo.sessions.length, "shells, tunnels, clusters"),
-      tile("Static keys on laptops", 0, "SSO and short-lived STS only", "good")));
+      tile("Static keys on laptops", 0, "SSO, Entra ID, Google sign-in, short-lived STS", "good")));
 
     const attention = all.filter((r) => ["warn", "fail"].includes(state.health[key(r)]));
     groups.append(el("h3", null, "Needs attention"));
@@ -2888,7 +3636,7 @@ function uiBrowserApp() {
       const sel = $("account");
       sel.replaceChildren(el("option", { value: "" }, "All accounts"));
       for (const { client, account } of state.accounts) {
-        sel.append(el("option", { value: account.name }, client + " \u00b7 " + account.name + " (" + account.env + ", " + account.region + ")"));
+        sel.append(el("option", { value: account.name }, client + " \u00b7 " + account.name + " (" + account.env + ", " + whereOf(account) + ")"));
       }
       sel.value = state.account;
       showError("");
@@ -2916,7 +3664,7 @@ function uiBrowserApp() {
       const sel = $("account");
       sel.replaceChildren(el("option", { value: "" }, "All accounts"));
       for (const { client, account } of state.accounts) {
-        sel.append(el("option", { value: account.name }, client + " \u00b7 " + account.name + " (" + (account.env || "no env") + ", " + account.region + ")"));
+        sel.append(el("option", { value: account.name }, client + " \u00b7 " + account.name + " (" + (account.env || "no env") + ", " + whereOf(account) + ")"));
       }
       sel.value = state.account;
       render();
@@ -2950,22 +3698,24 @@ Usage:
   node wayfinder.cjs <command> [arguments]
 
 Commands:
-  login <account>                  Sign in (org SSO, or paste temporary STS credentials)
-  ssh <account> <resource>         Open a shell on an EC2 instance through SSM
-  db <account> <resource>          Reach an RDS database (tunnel if needed) and copy its password
-  kube <account> <resource>        Open a shell with kubectl set up for an EKS cluster (tunnel if needed)
-  discover <account>               List the account's EC2, RDS and EKS resources from AWS
+  login <account>                  Sign in: AWS org SSO or pasted STS credentials, Azure (az), Google Cloud (gcloud)
+  ssh <account> <resource>         Shell on a VM: EC2 through SSM, Azure through Bastion, GCP through IAP
+                                   (Windows VMs: Remote Desktop)
+  db <account> <resource>          Reach a database (tunnel if needed) and copy its password or token
+  kube <account> <resource>        Open a shell with kubectl set up for an EKS, AKS or GKE cluster
+  discover <account>               List the account's VMs, databases and clusters from the cloud
   list [account]                   Show accounts and resources from your client files
   doctor [--json] <account> [resource]
                                    Check every step of the connection path
   ui [--port ${DEFAULT_PORT}] [--no-browser]  Start the local web UI on 127.0.0.1
   validate <file>...               Check client files (for platform teams)
-  version                          Print the version
+  version                          Print the version and this file's SHA-256 checksum
 
 Options for ssh, db and kube:
   --reason "<ticket>"              Reason for production connections (asked if missing)
   --show-password                  db: print the password instead of copying it
   --print                          kube: only write the kubeconfig and print its path
+  --device-code                    login (Azure, GCP): sign in on another device when no browser opens here
 
 Global option (before the command):
   --home <dir>   Wayfinder folder (default: WAYFINDER_HOME, or .wayfinder in your user folder)
@@ -2985,6 +3735,11 @@ function describeResource(r) {
   if (r.type === "ec2") parts.push(r.instance_id);
   if (r.type === "rds") parts.push(`${r.endpoint}:${r.port}`, modeOf(r));
   if (r.type === "eks") parts.push(`cluster ${r.cluster}`, modeOf(r));
+  if (r.type === "azure-vm") parts.push(r.resource_id.split("/").slice(-1)[0] + ` (group ${r.resource_id.split("/")[4]})`, r.os === "windows" ? "windows" : "linux");
+  if (r.type === "gcp-vm") parts.push(`${r.instance} in ${r.zone}`, r.os === "windows" ? "windows" : "linux");
+  if (r.type === "azure-db" || r.type === "gcp-db") parts.push(`${r.endpoint}:${r.port}`);
+  if (r.type === "aks") parts.push(`cluster ${r.cluster} (group ${r.resource_group})`);
+  if (r.type === "gke") parts.push(`cluster ${r.cluster} in ${r.location}`);
   if (r.group) parts.push(`group: ${r.group}`);
   return parts.join(", ");
 }
@@ -3027,9 +3782,13 @@ async function main(argv, io) {
     launchTerminal: io.launchTerminal, copyToClipboard: io.copyToClipboard, waitForPort: io.waitForPort });
 
   switch (cmd) {
-    case "version":
-      io.out(`wayfinder ${VERSION}\n`);
+    case "version": {
+      // The checksum lets anyone compare this copy with the release's SHA256SUMS.txt.
+      let sum = "unknown";
+      try { sum = crypto.createHash("sha256").update(fs.readFileSync(__filename)).digest("hex"); } catch { /* keep unknown */ }
+      io.out(`wayfinder ${VERSION}\nsha256 ${sum}  wayfinder.cjs\n`);
       return 0;
+    }
 
     case "help":
     case "-h":
@@ -3061,8 +3820,9 @@ async function main(argv, io) {
       for (const c of clients) {
         for (const a of c.accounts) {
           if (args[0] && a.name !== args[0]) continue;
-          io.out(`${a.name}  (client ${c.client}, ${a.id}, ${a.region}, ${isProd(a) ? "PROD" : a.env || "no env"})\n`);
-          for (const t of ["ec2", "eks", "rds"]) {
+          const where = { aws: () => `${a.id}, ${a.region}`, azure: () => `Azure subscription ${a.subscription}`, gcp: () => `GCP project ${a.project}` }[cloudOf(a)]();
+          io.out(`${a.name}  (client ${c.client}, ${where}, ${isProd(a) ? "PROD" : a.env || "no env"})\n`);
+          for (const t of TYPES_BY_CLOUD[cloudOf(a)]) {
             const rs = resourcesIn(c, a.name).filter((r) => r.type === t);
             if (!rs.length) continue;
             io.out(`  ${t.toUpperCase()}\n`);
@@ -3133,21 +3893,22 @@ async function main(argv, io) {
         io.err(e.message + "\n");
         return 1;
       }
-      const items = [...found.ec2, ...found.rds, ...found.eks].filter((i) => !i.added);
-      io.out(`Found ${found.ec2.length} EC2, ${found.rds.length} RDS and ${found.eks.length} EKS in ${found.account}; ${items.length} not yet in your profile.\n`);
+      const all = [...found.servers, ...found.databases, ...found.clusters];
+      const items = all.filter((i) => !i.added);
+      io.out(`Found ${found.servers.length} servers, ${found.databases.length} databases and ${found.clusters.length} Kubernetes clusters in ${found.account}; ${items.length} not yet in your profile.\n`);
       for (const pr of found.problems) io.err(`  skipped ${pr}\n`);
-      const unmanaged = found.ec2.filter((i) => i.ssm !== "Online");
-      if (unmanaged.length) io.out(`  Note: ${unmanaged.length} EC2 instance(s) are not online in SSM, so ssh will not work for them yet.\n`);
+      const notes = all.filter((i) => i.note);
+      for (const i of notes) io.out(`  Note: ${i.name}: ${i.note}\n`);
       if (items.length) {
         io.out("\nAdd these under resources: in your client file (or use Discover in the UI):\n\n");
         const lines = [];
         for (const it of items) {
-          const r = discoveredToResource(it, found.account);
           let first = true;
           for (const k of KEYS.resource) {
-            if (r[k] === undefined) continue;
-            if (k === "secret_id" && !r[k]) { lines.push(`    secret_id: ""  # fill in the Secrets Manager secret holding the DB password`); continue; }
-            lines.push(`${first ? "  - " : "    "}${k}: ${JSON.stringify(r[k])}`);
+            const v = it.resource[k];
+            if (v === undefined) continue;
+            if (k === "secret_id" && !v) { lines.push(`    secret_id: ""  # fill in the Secrets Manager secret holding the DB password`); continue; }
+            lines.push(`${first ? "  - " : "    "}${k}: ${JSON.stringify(v)}`);
             first = false;
           }
         }
@@ -3160,7 +3921,7 @@ async function main(argv, io) {
     case "ssh":
     case "db":
     case "kube": {
-      const flags = { reason: "", showPassword: false, audited: false, pause: false, print: false };
+      const flags = { reason: "", showPassword: false, audited: false, pause: false, print: false, deviceCode: false };
       const pos = [];
       for (let i = 0; i < args.length; i++) {
         const a = args[i];
@@ -3168,6 +3929,7 @@ async function main(argv, io) {
         else if (a.startsWith("--reason=")) flags.reason = a.slice(9);
         else if (a === "--show-password" && cmd === "db") flags.showPassword = true;
         else if (a === "--print" && cmd === "kube") flags.print = true;
+        else if (a === "--device-code" && cmd === "login") flags.deviceCode = true;
         else if (a === "--audited") flags.audited = true;
         else if (a === "--pause") flags.pause = true;
         else if (a.startsWith("-")) { io.err(`unknown option ${a}\n`); return 2; }
@@ -3185,7 +3947,7 @@ async function main(argv, io) {
       try {
         const { client, account } = findAccount(clients, pos[0]);
         if (cmd === "login") {
-          code = await login(deps(), io, client, account);
+          code = await login(deps(), io, client, account, flags);
         } else {
           const res = findResource(client, account.name, pos[1]);
           if (!res) throw new Error(`no resource named "${pos[1]}" in account ${account.name}`);
@@ -3212,7 +3974,7 @@ module.exports = {
   findAccount, findResource, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, isPrivateIP,
   doctor, formatReport, createUIHandler, startUI, saveFavorites, loadFavorites, main, UI_SCRIPT,
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
-  kubeCommand, kubeconfigFor, discover, discoveredToResource, toResourceName,
+  kubeCommand, kubeconfigFor, discover, toResourceName, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
   parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,
 };
 

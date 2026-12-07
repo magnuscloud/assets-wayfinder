@@ -802,13 +802,13 @@ test("discover: lists EC2 with SSM status, RDS and Aurora, skips what the role c
   const clients = w.loadClientDir(path.join(home, "clients"));
   const { client, account } = w.findAccount(clients, "acme-prod");
   const found = await w.discover({ home, runner, net: fakeNet(), getenv: () => undefined }, client, account);
-  assert.deepEqual(found.ec2.map((i) => [i.name, i.ssm, i.added]), [
-    ["web-01-2", "Online", true], ["batch-worker", "Online", false], ["i-0ddd5555eee666777", "not managed", false]]);
-  assert.deepEqual(found.rds.map((i) => [i.name, i.iam, i.added]), [["ledger", false, false], ["orders", true, true], ["reports", false, false]]);
-  assert.equal(found.eks.length, 0);
+  assert.deepEqual(found.servers.map((i) => [i.name, i.note, i.added]), [
+    ["web-01-2", "", true], ["batch-worker", "", false], ["i-0ddd5555eee666777", "SSM: not managed", false]]);
+  assert.deepEqual(found.databases.map((i) => [i.name, i.resource.db_auth, i.added]), [["ledger", "secret", false], ["orders", undefined, true], ["reports", "secret", false]]);
+  assert.equal(found.clusters.length, 0);
   assert.match(found.problems.join(), /EKS: An error occurred \(AccessDeniedException\)/);
   for (const c of runner.calls.filter((c) => !c.line.startsWith("aws sts"))) assert.match(c.line, /--output json$/);
-  assert.deepEqual(w.discoveredToResource(found.rds[2], "acme-prod"),
+  assert.deepEqual(found.databases[2].resource,
     { name: "reports", type: "rds", account: "acme-prod", endpoint: "reports.abcdefghij.ap-south-1.rds.amazonaws.com", port: 3306, engine: "mysql",
       db_auth: "secret", secret_id: "arn:aws:secretsmanager:ap-south-1:222222222222:secret:rds!db-reports" });
 });
@@ -825,8 +825,8 @@ test("cli discover prints new resources ready to paste, and they validate", asyn
   const home = cliHome();
   const { code, out, err } = await cli(["discover", "acme-prod"], home, { runner: discoveryRunner() });
   assert.equal(code, 0, err);
-  assert.match(out, /Found 3 EC2, 3 RDS and 0 EKS in acme-prod; 4 not yet in your profile/);
-  assert.match(out, /1 EC2 instance\(s\) are not online in SSM/);
+  assert.match(out, /Found 3 servers, 3 databases and 0 Kubernetes clusters in acme-prod; 4 not yet in your profile/);
+  assert.match(out, /Note: i-0ddd5555eee666777: SSM: not managed/);
   assert.match(err, /skipped EKS/);
   assert.doesNotMatch(out, /i-0abc1234def567890/);
   // ledger has no IAM auth and no managed secret, so it asks to fill one in.
@@ -842,7 +842,7 @@ test("ui: POST /api/discover returns what the account has", async () => {
   const home = cliHome();
   const r = await api2(home, "POST", "/api/discover", { account: "acme-prod" }, discoveryRunner());
   assert.equal(r.status, 200);
-  assert.equal(r.body.ec2.length, 3);
+  assert.equal(r.body.servers.length, 3);
   const bad = await api2(home, "POST", "/api/discover", { account: "nope" }, discoveryRunner());
   assert.equal(bad.status, 404);
 });
@@ -886,4 +886,224 @@ test("bastion: saved from the UI and written to the client file", async () => {
   const r = await api2(home, "PUT", "/api/client", { client: body });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.match(fs.readFileSync(path.join(home, "clients", "globex.yaml"), "utf8"), /bastion: "i-0fed9876cba543210"/);
+});
+
+// ---------- Azure and Google Cloud ----------
+
+const MULTI = path.join(__dirname, "..", "examples", "globex-multicloud.yaml");
+function multiHome() {
+  const home = tmp();
+  fs.mkdirSync(path.join(home, "clients"));
+  fs.copyFileSync(MULTI, path.join(home, "clients", "globex.yaml"));
+  return home;
+}
+const AZ_ACCOUNT = JSON.stringify({ id: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", tenantId: "9f8e7d6c-5b4a-3928-1706-f5e4d3c2b1a0", user: { name: "dev@globex.com" } });
+const cloudRunner = (extra = []) => fakeRunner([
+  ...extra,
+  ["az account show", { stdout: AZ_ACCOUNT }],
+  ["az version", { stdout: JSON.stringify({ "azure-cli": "2.67.0" }) }],
+  ["az extension list", { stdout: JSON.stringify([{ name: "bastion" }, { name: "ssh" }]) }],
+  ["gcloud auth print-access-token", { stdout: "ya29.token\n" }],
+  ["gcloud config get-value account", { stdout: "dev@globex.com\n" }],
+  ["gcloud version", { stdout: JSON.stringify({ "Google Cloud SDK": "502.0.0" }) }],
+], ["az", "gcloud", "kubectl", "kubelogin", "gke-gcloud-auth-plugin"]);
+const parseMulti = (extra) => w.parseClient(fs.readFileSync(MULTI, "utf8") + (extra || ""));
+
+test("multicloud: Azure and GCP accounts validate without an auth block", () => {
+  const c = parseMulti();
+  assert.equal(c.accounts.length, 2);
+  assert.equal(c.auth, undefined);
+  assert.match(w.clientToYaml(c), /cloud: "azure"/);
+  assert.doesNotMatch(w.clientToYaml(c), /^auth:/m);
+  assert.deepEqual(w.parseClient(w.clientToYaml(c)).resources, c.resources);
+});
+
+test("multicloud: wrong types, keys and missing fields are reported", () => {
+  const bad = (extra, re) => assert.throws(() => parseMulti(extra), re);
+  bad(`  - name: x\n    type: ec2\n    account: globex-gcp-dev\n    instance_id: i-0abc1234def567890\n`, /type ec2 does not belong in gcp account globex-gcp-dev/);
+  bad(`  - name: x\n    type: gke\n    account: globex-gcp-dev\n    cluster: c1\n`, /location \(the cluster's region or zone\) is required/);
+  bad(`  - name: x\n    type: gcp-vm\n    account: globex-gcp-dev\n    instance: x\n    zone: europe-west2-a\n    mode: ssm-forward\n`, /mode does not apply to gcp-vm/);
+  bad(`  - name: x\n    type: azure-vm\n    account: globex-azure-prod\n    resource_id: /subscriptions/11111111-2222-3333-4444-555555555555/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/x\n`,
+    /resource_id is in subscription 11111111-2222-3333-4444-555555555555/);
+  assert.throws(() => w.parseClient(fs.readFileSync(MULTI, "utf8").replace("    bastion: bas-globex-hub            # Azure Bastion (Standard or Premium, native client on)\n    bastion_group: rg-network-hub      # its resource group\n", "    region: eu-west-1\n")),
+    /region does not apply to azure accounts[\s\S]*app-01\): account globex-azure-prod needs bastion and bastion_group/);
+  assert.throws(() => w.parseClient(MINIMAL.replace("auth:\n  method: sts\n", "")), /auth is required/);
+});
+
+test("login azure: az login for the client's tenant in an isolated config folder", async () => {
+  const home = multiHome();
+  const runner = cloudRunner();
+  const { code, out } = await cli(["login", "globex-azure-prod"], home, { runner });
+  assert.equal(code, 0);
+  assert.equal(runner.interactiveCalls[0].line, "az login --tenant globex.onmicrosoft.com --output none");
+  assert.equal(runner.interactiveCalls[0].env.AZURE_CONFIG_DIR, path.join(home, "state", "globex", "azure"));
+  assert.equal(runner.interactiveCalls[0].env.AZURE_CLIENT_SECRET, null);
+  assert.match(runner.calls.find((c) => c.line.startsWith("az account show")).line, /--subscription 0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0/);
+  assert.match(out, /Signed in to globex-azure-prod as dev@globex.com/);
+});
+
+test("login gcp --device-code: gcloud auth login without a browser, isolated config", async () => {
+  const home = multiHome();
+  const runner = cloudRunner();
+  const { code } = await cli(["login", "globex-gcp-dev", "--device-code"], home, { runner });
+  assert.equal(code, 0);
+  assert.equal(runner.interactiveCalls[0].line, "gcloud auth login --no-launch-browser --brief");
+  assert.equal(runner.interactiveCalls[0].env.CLOUDSDK_CONFIG, path.join(home, "state", "globex", "gcloud"));
+  assert.equal(runner.interactiveCalls[0].env.CLOUDSDK_CORE_PROJECT, "globex-dev-4821");
+});
+
+test("whoami azure: a different tenant or a missing sign-in is reported", async () => {
+  const home = multiHome();
+  const c = w.loadClientDir(path.join(home, "clients"))[0];
+  const acct = c.accounts[0];
+  const deps = (runner) => ({ home, runner, net: fakeNet(), getenv: () => undefined });
+  const notIn = await w.whoAmI(deps(fakeRunner([["az account show", { code: 1, stderr: "ERROR: Please run 'az login' to setup account." }]], ["az"])), c, acct);
+  assert.deepEqual(notIn, { ok: false, reason: "not signed in" });
+  const acct2 = { ...acct, tenant: "11111111-2222-3333-4444-555555555555" };
+  const other = await w.whoAmI(deps(cloudRunner()), c, acct2);
+  assert.match(other.reason, /signed in to tenant 9f8e7d6c/);
+});
+
+test("ssh azure-vm: Bastion native client with Entra ID, prod needs a reason", async () => {
+  const home = multiHome();
+  const runner = cloudRunner();
+  const none = await cli(["ssh", "globex-azure-prod", "app-01"], home, { runner });
+  assert.equal(none.code, 1);
+  assert.equal(runner.interactiveCalls.length, 0);
+  const { code } = await cli(["ssh", "globex-azure-prod", "app-01", "--reason", "CHG-7"], home, { runner });
+  assert.equal(code, 0);
+  assert.equal(runner.interactiveCalls[0].line, "az network bastion ssh --name bas-globex-hub --resource-group rg-network-hub --target-resource-id " +
+    "/subscriptions/0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0/resourceGroups/rg-app/providers/Microsoft.Compute/virtualMachines/app-01 " +
+    "--subscription 0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0 --auth-type AAD");
+  const audit = fs.readFileSync(path.join(home, "audit.log"), "utf8");
+  assert.match(audit, /"resource":"app-01","action":"ssh","reason":"CHG-7"/);
+});
+
+test("ssh gcp-vm: gcloud compute ssh through IAP", async () => {
+  const home = multiHome();
+  const runner = cloudRunner();
+  const { code } = await cli(["ssh", "globex-gcp-dev", "worker-01"], home, { runner });
+  assert.equal(code, 0);
+  assert.equal(runner.interactiveCalls[0].line, "gcloud compute ssh worker-01 --zone europe-west2-a --project globex-dev-4821 --tunnel-through-iap");
+});
+
+test("kube gke: internal-IP kubeconfig, shell keeps the client's gcloud config", async () => {
+  const home = multiHome();
+  const runner = cloudRunner([["gcloud container clusters get-credentials", {}]]);
+  const { code } = await cli(["kube", "globex-gcp-dev", "gke-dev"], home, { runner });
+  assert.equal(code, 0);
+  const call = runner.calls.find((c) => c.line.startsWith("gcloud container clusters get-credentials"));
+  assert.equal(call.line, "gcloud container clusters get-credentials gke-globex-dev --location europe-west2 --project globex-dev-4821 --internal-ip");
+  const file = path.join(home, "state", "globex", "kube", "globex-gcp-dev-gke-dev.yaml");
+  assert.equal(call.env.KUBECONFIG, file);
+  assert.equal(runner.shellCalls[0].env.KUBECONFIG, file);
+  assert.equal(runner.shellCalls[0].env.CLOUDSDK_CONFIG, path.join(home, "state", "globex", "gcloud"));
+  assert.equal(runner.shellCalls[0].env.USE_GKE_GCLOUD_AUTH_PLUGIN, "True");
+});
+
+test("kube aks --print: get-credentials to its own file, then kubelogin", async () => {
+  const home = multiHome();
+  const runner = cloudRunner([["az aks get-credentials", {}], ["kubelogin convert-kubeconfig", {}]]);
+  const { code, out } = await cli(["kube", "globex-azure-prod", "aks-prod", "--reason", "INC-1", "--print"], home, { runner });
+  assert.equal(code, 0);
+  const file = path.join(home, "state", "globex", "kube", "globex-azure-prod-aks-prod.yaml");
+  assert.ok(runner.calls.some((c) => c.line === `az aks get-credentials --resource-group rg-aks --name aks-globex-prod --subscription 0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0 --file ${file} --overwrite-existing --output none`));
+  assert.ok(runner.calls.some((c) => c.line === `kubelogin convert-kubeconfig -l azurecli --kubeconfig ${file}`));
+  assert.match(out, /AZURE_CONFIG_DIR/);
+  assert.equal(runner.shellCalls.length, 0);
+});
+
+test("db azure-db with token: Entra ID token copied, never printed", async () => {
+  const home = multiHome();
+  const runner = cloudRunner([["az account get-access-token", { stdout: "eyJ0eXAiOiJKV1Q.secret\n" }]]);
+  let copied = "";
+  const { code, out } = await cli(["db", "globex-azure-prod", "orders-pg", "--reason", "INC-2"], home,
+    { runner, copyToClipboard: async (t) => { copied = t; return true; } });
+  assert.equal(code, 0);
+  assert.equal(copied, "eyJ0eXAiOiJKV1Q.secret");
+  assert.doesNotMatch(out, /eyJ0eXAi/);
+  assert.match(out, /Host: orders-pg.postgres.database.azure.com/);
+  assert.match(runner.calls.find((c) => c.line.startsWith("az account get-access-token")).line, /--resource-type oss-rdbms/);
+});
+
+test("doctor azure: tools, extensions, Bastion native client, VM state", async () => {
+  const home = multiHome();
+  const runner = cloudRunner([
+    ["az network bastion show", { stdout: JSON.stringify({ sku: { name: "Basic" }, enableTunneling: false, dnsName: "bst-1.bastion.azure.com" }) }],
+    ["az vm get-instance-view", { stdout: JSON.stringify({ instanceView: { statuses: [{ code: "PowerState/running", displayStatus: "VM running" }] },
+      resources: [{ name: "AADSSHLoginForLinux" }] }) }],
+  ]);
+  const { code, out } = await cli(["doctor", "globex-azure-prod", "app-01"], home, { runner });
+  assert.equal(code, 1);
+  assert.match(out, /\[PASS\] Azure CLI: version 2.67.0/);
+  assert.match(out, /\[PASS\] az extension bastion/);
+  assert.match(out, /\[PASS\] Credentials: signed in as dev@globex.com/);
+  assert.match(out, /\[FAIL\] Native client support: SKU Basic, native client off/);
+  assert.match(out, /\[PASS\] Power state: VM running/);
+  assert.match(out, /\[PASS\] Entra ID SSH sign-in/);
+});
+
+test("doctor gcp: private GKE endpoint and a stopped VM", async () => {
+  const home = multiHome();
+  const runner = cloudRunner([
+    ["gcloud container clusters describe", { stdout: JSON.stringify({ status: "RUNNING", currentMasterVersion: "1.31.2", privateClusterConfig: { privateEndpoint: "10.30.0.2" } }) }],
+    ["gcloud compute instances describe", { stdout: JSON.stringify({ status: "TERMINATED" }) }],
+  ]);
+  const net = { async lookup(h) { return h === "10.30.0.2" ? ["10.30.0.2"] : h === "10.20.0.5" ? ["10.20.0.5"] : ["142.250.1.1"]; }, async dial() {} };
+  const { out } = await cli(["doctor", "globex-gcp-dev"], home, { runner, net });
+  assert.match(out, /\[PASS\] Google Cloud CLI: version 502.0.0/);
+  assert.match(out, /\[PASS\] gke-gcloud-auth-plugin/);
+  assert.match(out, /\[PASS\] tunnel.cloudproxy.app: public IP/);
+  assert.match(out, /\[FAIL\] Status: TERMINATED/);
+  assert.match(out, /\[PASS\] Cluster lookup: RUNNING, Kubernetes 1.31.2/);
+  assert.match(out, /\[PASS\] 10.30.0.2: private IP 10.30.0.2, port 443 reachable/);
+  assert.match(out, /\[PASS\] 10.20.0.5: private IP 10.20.0.5, port 5432 reachable/);
+});
+
+test("discover gcp: VMs, private Cloud SQL and GKE, ready to add", async () => {
+  const home = multiHome();
+  const runner = cloudRunner([
+    ["gcloud compute instances list", { stdout: JSON.stringify([
+      { name: "worker-01", zone: "https://www.googleapis.com/compute/v1/projects/p/zones/europe-west2-a", status: "RUNNING" },
+      { name: "win-01", zone: "projects/p/zones/europe-west2-b", status: "RUNNING", disks: [{ licenses: ["projects/windows-cloud/global/licenses/windows-server-2022-dc"] }] },
+    ]) }],
+    ["gcloud sql instances list", { stdout: JSON.stringify([
+      { name: "billing", databaseVersion: "MYSQL_8_0", ipAddresses: [{ type: "PRIVATE", ipAddress: "10.20.0.9" }] },
+      { name: "public-only", databaseVersion: "POSTGRES_15", ipAddresses: [{ type: "PRIMARY", ipAddress: "34.1.1.1" }] },
+    ]) }],
+    ["gcloud container clusters list", { code: 1, stderr: "ERROR: (gcloud.container.clusters.list) PERMISSION_DENIED" }],
+  ]);
+  const { code, out, err } = await cli(["discover", "globex-gcp-dev"], home, { runner });
+  assert.equal(code, 0, err);
+  assert.match(out, /Found 2 servers, 1 databases and 0 Kubernetes clusters in globex-gcp-dev; 2 not yet in your profile/);
+  assert.match(err, /skipped Cloud SQL public-only: no private IP/);
+  assert.match(err, /skipped GKE: ERROR/);
+  assert.match(out, /name: "win-01"\n    type: "gcp-vm"\n    account: "globex-gcp-dev"\n    instance: "win-01"\n    zone: "europe-west2-b"\n    os: "windows"/);
+  assert.match(out, /endpoint: "10.20.0.9"\n    port: 3306\n    engine: "mysql"/);
+  fs.appendFileSync(path.join(home, "clients", "globex.yaml"), out.slice(out.indexOf("  - name:")));
+  assert.equal(w.loadClientDir(path.join(home, "clients"))[0].resources.length, 9);
+});
+
+test("ui: Azure and GCP clients save without auth, sign in and connect through the UI", async () => {
+  const home = tmp();
+  const c = parseMulti();
+  const save = await api2(home, "PUT", "/api/client", { client: JSON.parse(JSON.stringify({ client: c.client, accounts: c.accounts, resources: c.resources })) });
+  assert.equal(save.status, 200, JSON.stringify(save.body));
+  const list = await api2(home, "GET", "/api/clients");
+  assert.equal(list.body.clients[0].auth, "");
+  await withUI2(home, async (post, launched) => {
+    const login = await post("/api/login", { account: "globex-gcp-dev" });
+    assert.equal(login.status, 200);
+    assert.deepEqual(launched[0].args, ["login", "globex-gcp-dev", "--pause"]);
+    const conn = await post("/api/connect", { account: "globex-gcp-dev", resource: "gke-dev" });
+    assert.equal(conn.body.action, "kube");
+    assert.deepEqual(launched[1].args, ["kube", "globex-gcp-dev", "gke-dev", "--audited", "--pause"]);
+  });
+});
+
+test("version prints the file's SHA-256 for comparing with release checksums", async () => {
+  const { code, out } = await cli(["version"], tmp());
+  assert.equal(code, 0);
+  const sum = require("node:crypto").createHash("sha256").update(fs.readFileSync(path.join(__dirname, "..", "wayfinder.cjs"))).digest("hex");
+  assert.equal(out, `wayfinder ${w.VERSION}\nsha256 ${sum}  wayfinder.cjs\n`);
 });

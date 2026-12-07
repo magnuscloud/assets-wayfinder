@@ -19,4 +19,4 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - run: node --test test/wayfinder.test.cjs
-      - run: node wayfinder.cjs validate examples/acme.yaml
+      - run: node wayfinder.cjs validate examples/acme.yaml examples/globex-multicloud.yaml

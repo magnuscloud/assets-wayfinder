@@ -1,0 +1,79 @@
+# Example client with Azure and Google Cloud accounts (AWS accounts can sit
+# alongside them). Put your copy in <home>/clients/, or build it in the UI.
+version: 1
+client: globex
+
+# No auth: block is needed when a client has no AWS accounts. Azure and GCP
+# sign in with the client's own identity: node wayfinder.cjs login <account>
+
+accounts:
+  # Azure: one entry per subscription.
+  - name: globex-azure-prod
+    cloud: azure
+    subscription: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0"
+    tenant: globex.onmicrosoft.com     # Entra tenant ID or domain
+    env: prod
+    bastion: bas-globex-hub            # Azure Bastion (Standard or Premium, native client on)
+    bastion_group: rg-network-hub      # its resource group
+
+  # Google Cloud: one entry per project.
+  - name: globex-gcp-dev
+    cloud: gcp
+    project: globex-dev-4821
+    env: dev
+
+resources:
+  # Azure VM, shell through Azure Bastion with your Entra ID sign-in.
+  - name: app-01
+    type: azure-vm
+    account: globex-azure-prod
+    resource_id: /subscriptions/0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0/resourceGroups/rg-app/providers/Microsoft.Compute/virtualMachines/app-01
+
+  # Windows VM: Remote Desktop through Azure Bastion (Windows laptops).
+  - name: jump-win
+    type: azure-vm
+    account: globex-azure-prod
+    os: windows
+    resource_id: /subscriptions/0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0/resourceGroups/rg-app/providers/Microsoft.Compute/virtualMachines/jump-win
+
+  # Azure Database for PostgreSQL on a private endpoint; the password is an
+  # Entra ID token.
+  - name: orders-pg
+    type: azure-db
+    account: globex-azure-prod
+    endpoint: orders-pg.postgres.database.azure.com
+    port: 5432
+    engine: postgres
+    db_user: dev@globex.com
+    db_auth: token
+
+  # Private AKS cluster.
+  - name: aks-prod
+    type: aks
+    account: globex-azure-prod
+    cluster: aks-globex-prod
+    resource_group: rg-aks
+
+  # GCP VM, shell through Identity-Aware Proxy (no public IP needed).
+  - name: worker-01
+    type: gcp-vm
+    account: globex-gcp-dev
+    instance: worker-01
+    zone: europe-west2-a
+
+  # Cloud SQL on a private IP.
+  - name: reports-sql
+    type: gcp-db
+    account: globex-gcp-dev
+    endpoint: 10.20.0.5
+    port: 5432
+    engine: postgres
+    db_user: dev@globex.com
+    db_auth: token
+
+  # Private GKE cluster.
+  - name: gke-dev
+    type: gke
+    account: globex-gcp-dev
+    cluster: gke-globex-dev
+    location: europe-west2

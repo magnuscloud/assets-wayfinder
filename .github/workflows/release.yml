@@ -1,0 +1,45 @@
+# Publishes a release when a version tag (v1.2.3) is pushed to main.
+# Assets: wayfinder.cjs, a zip with the examples and docs, and
+# SHA256SUMS.txt so engineers and client security teams can verify them.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check the tag matches the version in wayfinder.cjs
+        run: |
+          want="${GITHUB_REF_NAME#v}"
+          have="$(node wayfinder.cjs version | head -1 | cut -d' ' -f2)"
+          if [ "$want" != "$have" ]; then echo "tag $GITHUB_REF_NAME but wayfinder.cjs is $have"; exit 1; fi
+      - run: node --test test/wayfinder.test.cjs
+      - run: node wayfinder.cjs validate examples/*.yaml
+      - name: Build release files
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          mkdir -p dist "pkg/wayfinder-$v/docs"
+          cp wayfinder.cjs dist/
+          cp wayfinder.cjs README.md "pkg/wayfinder-$v/"
+          cp -r examples "pkg/wayfinder-$v/"
+          cp docs/*.md "pkg/wayfinder-$v/docs/"
+          (cd pkg && zip -qr "../dist/wayfinder-$v.zip" "wayfinder-$v")
+          (cd dist && sha256sum wayfinder.cjs "wayfinder-$v.zip" > SHA256SUMS.txt && cat SHA256SUMS.txt)
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" dist/wayfinder.cjs "dist/wayfinder-$v.zip" dist/SHA256SUMS.txt \
+            --title "Wayfinder $v" \
+            --notes "Download wayfinder.cjs (or the zip with examples and docs), check it against SHA256SUMS.txt, then run: node wayfinder.cjs ui. See docs/INSTALL-OFFLINE.md for locked-down laptops and docs/SECURITY.md for client security teams."
