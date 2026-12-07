@@ -153,8 +153,8 @@ function fakeRunner(responses, tools = ["aws", "session-manager-plugin", "kubect
       return { stop() { call.stopped = true; } };
     },
     shellCalls: [],
-    async shell(env, label) {
-      this.shellCalls.push({ env, label });
+    async shell(env, label, choice) {
+      this.shellCalls.push({ env, label, choice });
       return 0;
     },
     lookPath: (n) => (tools.includes(n) ? n : null),
@@ -520,7 +520,7 @@ test("launchTerminal refuses unsafe arguments", () => {
 async function withUI2(home, fn) {
   const launched = [];
   const handler = w.createUIHandler({ port: 9000, token: TOKEN, home, version: "test",
-    deps: { home, runner: healthy(), net: fakeNet(), getenv: () => undefined, launchTerminal: (args, env) => launched.push({ args, env }) } });
+    deps: { home, runner: healthy(), net: fakeNet(), getenv: () => undefined, launchTerminal: (args, env, choice) => launched.push({ args, env, choice }) } });
   const server = http.createServer(handler);
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const port = server.address().port;
@@ -1106,4 +1106,96 @@ test("version prints the file's SHA-256 for comparing with release checksums", a
   assert.equal(code, 0);
   const sum = require("node:crypto").createHash("sha256").update(fs.readFileSync(path.join(__dirname, "..", "wayfinder.cjs"))).digest("hex");
   assert.equal(out, `wayfinder ${w.VERSION}\nsha256 ${sum}  wayfinder.cjs\n`);
+});
+
+// ---------- terminal and shell choice ----------
+
+const finder = (have, files = []) => { const f = (n) => have[n] || null; f.exists = (p) => files.includes(p); return f; };
+const winEnv = (k) => ({ ProgramFiles: "C:\\Program Files", ComSpec: "C:\\Windows\\system32\\cmd.exe", LOCALAPPDATA: "C:\\Users\\dev\\AppData\\Local" })[k];
+
+test("planShell windows: auto prefers PowerShell 7, cmd and Git Bash work, missing ones are reported", () => {
+  const all = finder({ pwsh: "C:\\pwsh.exe", powershell: "C:\\ps.exe", git: "D:\\Tools\\Git\\cmd\\git.exe" }, ["D:\\Tools\\Git\\bin\\bash.exe"]);
+  assert.equal(w.planShell("win32", "auto", "acme-prod-eks", all, winEnv).file, "C:\\pwsh.exe");
+  assert.match(w.planShell("win32", "powershell", "x", all, winEnv).args.join(" "), /function global:prompt/);
+  assert.equal(w.planShell("win32", "auto", "x", finder({}), winEnv).file, "C:\\Windows\\system32\\cmd.exe");
+  assert.deepEqual(w.planShell("win32", "cmd", "acme-prod-eks", all, winEnv).args, ["/k", "title wayfinder: acme-prod-eks& prompt [acme-prod-eks] $P$G"]);
+  const gb = w.planShell("win32", "git-bash", "x", all, winEnv);
+  assert.equal(gb.file, "D:\\Tools\\Git\\bin\\bash.exe");
+  assert.equal(gb.env.CHERE_INVOKING, "1");
+  const gbDefault = w.planShell("win32", "git-bash", "x", finder({}, ["C:\\Program Files\\Git\\bin\\bash.exe"]), winEnv);
+  assert.equal(gbDefault.file, "C:\\Program Files\\Git\\bin\\bash.exe");
+  assert.throws(() => w.planShell("win32", "git-bash", "x", finder({}), winEnv), /Git Bash was not found/);
+  assert.throws(() => w.planShell("win32", "pwsh", "x", finder({}), winEnv), /PowerShell 7/);
+  assert.match(w.planShell("win32", "pwsh", "a'b;c", all, winEnv).args[3], /\[abc\]/);
+});
+
+test("planShell mac and linux: login shell by default, bash or zsh on request", () => {
+  assert.equal(w.planShell("linux", "auto", "x", finder({}), (k) => (k === "SHELL" ? "/usr/bin/fish" : undefined)).file, "/usr/bin/fish");
+  assert.deepEqual(w.planShell("darwin", "zsh", "x", finder({ zsh: "/bin/zsh" })), { file: "/bin/zsh", args: ["-i"], env: {} });
+  assert.throws(() => w.planShell("linux", "zsh", "x", finder({})), /zsh is not installed/);
+});
+
+test("planTerminal: default console, Windows Terminal, iTerm2 and Linux terminals", () => {
+  const args = ["ssh", "acme-prod", "web-01", "--audited", "--pause"];
+  const auto = w.planTerminal("win32", "auto", "C:\\node.exe", "C:\\wf\\wayfinder.cjs", args, "C:\\Users\\dev\\.wayfinder", finder({}));
+  assert.equal(auto.verbatim, true);
+  assert.equal(auto.args[3], '"start "Wayfinder" "C:\\node.exe" "C:\\wf\\wayfinder.cjs" "ssh" "acme-prod" "web-01" "--audited" "--pause""');
+  const wt = w.planTerminal("win32", "windows-terminal", "C:\\node.exe", "C:\\wf\\wayfinder.cjs", args, "C:\\Users\\dev\\.wayfinder", finder({ wt: "C:\\wt.exe" }));
+  assert.equal(wt.file, "C:\\wt.exe");
+  assert.deepEqual(wt.args, ["-w", "new", "new-tab", "--title", "Wayfinder", "C:\\node.exe", "C:\\wf\\wayfinder.cjs", "--home", "C:\\Users\\dev\\.wayfinder", ...args]);
+  assert.throws(() => w.planTerminal("win32", "windows-terminal", "n", "s", args, "h", finder({})), /Windows Terminal \(wt.exe\) was not found/);
+  const iterm = w.planTerminal("darwin", "iterm", "/usr/local/bin/node", "/Users/dev/wayfinder.cjs", args, "/Users/dev/.wayfinder", finder({}));
+  assert.match(iterm.args.join(" "), /iTerm[\s\S]*write text "WAYFINDER_HOME='\/Users\/dev\/.wayfinder' '\/usr\/local\/bin\/node' '\/Users\/dev\/wayfinder.cjs' ssh acme-prod/);
+  assert.match(w.planTerminal("darwin", "auto", "n", "s", args, "h", finder({})).args[1], /application "Terminal"/);
+  assert.deepEqual(w.planTerminal("linux", "gnome-terminal", "n", "s", args, "h", finder({ "gnome-terminal": "/usr/bin/gnome-terminal" })).args, ["--", "n", "s", ...args]);
+  assert.deepEqual(w.planTerminal("linux", "auto", "n", "s", args, "h", finder({ xterm: "/usr/bin/xterm" })), { file: "/usr/bin/xterm", args: ["-e", "n", "s", ...args], verbatim: false });
+  assert.throws(() => w.planTerminal("linux", "auto", "n", "s", args, "h", finder({})), /no terminal program found/);
+});
+
+test("settings: saved per laptop, only known choices accepted", async () => {
+  const home = cliHome();
+  assert.deepEqual(w.loadSettings(home), { terminal: "auto", shell: "auto" });
+  assert.deepEqual(w.saveSettings(home, { shell: "git-bash", terminal: "windows-terminal" }, "win32"), { terminal: "windows-terminal", shell: "git-bash" });
+  assert.throws(() => w.saveSettings(home, { shell: "git-bash" }, "linux"), /shell must be one of: auto, bash, zsh/);
+  assert.throws(() => w.saveSettings(home, { terminal: "calc.exe" }, "win32"), /terminal must be one of/);
+  const view = w.settingsView(home, "win32", finder({ wt: "C:\\wt.exe" }));
+  assert.equal(view.settings.shell, "git-bash");
+  assert.deepEqual(view.terminal.map((c) => [c.value, c.found]), [["auto", true], ["windows-terminal", true]]);
+  assert.equal(view.shell.find((c) => c.value === "pwsh").found, false);
+});
+
+test("cli settings shows and sets choices; kube opens the chosen shell, --shell overrides it", async () => {
+  const home = cliHome();
+  const shown = await cli(["settings"], home);
+  assert.equal(shown.code, 0);
+  assert.match(shown.out, /terminal: auto\n {2}\* auto/);
+  const other = process.platform === "win32" ? "cmd" : "bash";
+  const set = await cli(["settings", "shell", other], home);
+  assert.equal(set.code, 0, set.err);
+  assert.equal(w.loadSettings(home).shell, other);
+  assert.equal((await cli(["settings", "shell", "nope"], home)).code, 2);
+  const eksRunner = () => fakeRunner([["aws sts", { stdout: CALLER_PROD }], ["aws eks describe-cluster", { stdout: EKS_FULL }]]);
+  let r = await cli(["kube", "acme-prod", "eks-main", "--reason", "INC-1"], home, { runner: eksRunner() });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.runner.shellCalls[0].choice, other);
+  r = await cli(["kube", "acme-prod", "eks-main", "--reason", "INC-1", "--shell", "auto"], home, { runner: eksRunner() });
+  assert.equal(r.runner.shellCalls[0].choice, "auto");
+  assert.equal((await cli(["kube", "acme-prod", "eks-main", "--shell", "fish"], home)).code, 2);
+});
+
+test("ui: settings API, and Connect opens the chosen terminal", async () => {
+  const home = cliHome();
+  const got = await api2(home, "GET", "/api/settings");
+  assert.equal(got.status, 200);
+  assert.equal(got.body.settings.terminal, "auto");
+  const term = got.body.terminal[got.body.terminal.length - 1].value;
+  const put = await api2(home, "PUT", "/api/settings", { terminal: term });
+  assert.equal(put.status, 200);
+  assert.equal(put.body.settings.terminal, term);
+  assert.equal((await api2(home, "PUT", "/api/settings", { terminal: "evil" })).status, 400);
+  await withUI2(home, async (post, launched) => {
+    const r = await post("/api/connect", { account: "acme-dev", resource: "eks-dev" });
+    assert.equal(r.status, 200);
+    assert.equal(launched[0].choice, term);
+  });
 });

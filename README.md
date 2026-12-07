@@ -32,6 +32,7 @@ Wayfinder works out the right account, role and path, then checks each step.
 - [Connecting to AWS](#connecting-to-aws)
 - [Azure and Google Cloud](#azure-and-google-cloud)
 - [Local UI](#local-ui)
+- [Terminals and shells](#terminals-and-shells)
 - [Sample demo](#sample-demo)
 - [Client profiles](#client-profiles)
 - [What doctor checks](#what-doctor-checks)
@@ -58,6 +59,7 @@ Wayfinder works out the right account, role and path, then checks each step.
 | Azure | Entra ID sign-in, VMs through Azure Bastion (shell or RDP), AKS, private databases | 0.9 |
 | Google Cloud | Google sign-in, VMs through IAP (shell or RDP), GKE, Cloud SQL on private IP | 0.9 |
 | Packaging | Versioned releases with SHA-256 checksums, offline install guide, security note | 0.9 |
+| Terminal choice | Pick the window Connect opens and the shell `kube` opens (PowerShell, cmd, Git Bash, Windows Terminal, iTerm2, ...) | 0.10 |
 
 Windows is the main target today; macOS and Linux work for the CLI and UI
 and will get more polish later.
@@ -260,6 +262,40 @@ The UI is local and locked down:
   requests from other tabs).
 - A strict Content Security Policy allows only the UI's own script.
 - The UI never sees credentials. It calls the same code as the CLI.
+
+## Terminals and shells
+
+The CLI runs in any terminal that can run `node`: PowerShell 5.1 or 7,
+Command Prompt, Git Bash, Windows Terminal, macOS Terminal or iTerm2, and
+Linux terminals. Wayfinder starts the cloud tools directly, never through
+your shell.
+
+Two choices are saved per laptop in `<home>/settings.json`. Set them in the
+UI under **Settings**, **Terminal**, or from the CLI:
+
+| Setting | What it controls | Windows | macOS | Linux |
+|---|---|---|---|---|
+| `terminal` | The window the UI's Connect and Sign in buttons open | `auto` (default console window), `windows-terminal` | `auto` (Terminal), `iterm` | `auto`, `gnome-terminal`, `konsole`, `xterm` |
+| `shell` | The shell `kube` opens with `KUBECONFIG` set | `auto` (PowerShell 7, else Windows PowerShell), `pwsh`, `powershell`, `cmd`, `git-bash` | `auto` (your login shell), `zsh`, `bash` | `auto`, `bash`, `zsh` |
+
+```powershell
+node wayfinder.cjs settings                         # show the choices; (not found) marks missing programs
+node wayfinder.cjs settings terminal windows-terminal
+node wayfinder.cjs settings shell git-bash
+node wayfinder.cjs kube acme-prod eks-main --shell cmd   # just this once
+```
+
+`auto` keeps the original behaviour. Notes:
+
+- **Git Bash** is offered as the shell, not as the window: interactive cloud
+  sessions can misbehave in Git Bash's own window (mintty). Pick Git Bash
+  as the shell and Windows Terminal as the window instead.
+- **WSL**: run Wayfinder inside WSL (`node wayfinder.cjs ui` there). It then
+  works as on Linux, with WSL's own cloud tools and sign-ins, and the UI
+  still opens in your Windows browser. The UI's Connect needs a Linux
+  terminal program in WSL; otherwise it shows the command to run.
+
+![Terminal settings](docs/ui-terminal-settings.png)
 
 ## Sample demo
 

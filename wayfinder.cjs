@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.9.0";
+const VERSION = "0.10.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -765,24 +765,13 @@ systemRunner.background = function background(envOverrides, name, args) {
   };
 };
 
-// Opens the user's shell attached to this terminal, with extra environment.
-// label is a validated context name shown in the prompt.
-systemRunner.shell = function shell(envOverrides, label) {
-  const env = mergeEnv(process.env, envOverrides);
-  let file;
-  let args = [];
-  if (IS_WINDOWS) {
-    file = lookPath("pwsh") || lookPath("powershell");
-    if (file) {
-      const safe = String(label).replace(/[^A-Za-z0-9._-]/g, "");
-      args = ["-NoLogo", "-NoExit", "-Command",
-        `$host.UI.RawUI.WindowTitle = 'wayfinder: ${safe}'; function global:prompt { '[${safe}] ' + (Get-Location) + '> ' }`];
-    } else {
-      file = process.env.ComSpec || "cmd.exe";
-    }
-  } else {
-    file = process.env.SHELL || "/bin/sh";
-  }
+// Opens the chosen shell (see planShell) attached to this terminal, with
+// extra environment. label is a context name shown in the prompt.
+systemRunner.shell = function shell(envOverrides, label, choice = "auto") {
+  const plan = planShell(process.platform, choice, label, findProgram);
+  const env = mergeEnv(process.env, { ...plan.env, ...envOverrides });
+  const file = plan.file;
+  const args = plan.args;
   return new Promise((resolve, reject) => {
     const ignore = () => {};
     process.on("SIGINT", ignore);
@@ -1524,7 +1513,7 @@ async function kubeCommand(deps, io, opts, client, account, res) {
     `Type exit to leave${forward ? " and close the tunnel" : ""}.\n\n`);
   let code;
   try {
-    code = await deps.runner.shell({ KUBECONFIG: file, WAYFINDER_CONTEXT: context }, context);
+    code = await deps.runner.shell({ KUBECONFIG: file, WAYFINDER_CONTEXT: context }, context, opts.shell || loadSettings(deps.home).shell);
   } finally {
     if (tunnel) tunnel.stop();
   }
@@ -1766,7 +1755,7 @@ async function kubeCloud(deps, io, opts, client, account, res) {
   const shellEnv = { KUBECONFIG: file, WAYFINDER_CONTEXT: context };
   for (const k of ["AZURE_CONFIG_DIR", "AZURE_EXTENSION_DIR", "CLOUDSDK_CONFIG", "CLOUDSDK_CORE_PROJECT"]) if (env[k]) shellEnv[k] = env[k];
   if (res.type === "gke") shellEnv.USE_GKE_GCLOUD_AUTH_PLUGIN = "True";
-  const code = await deps.runner.shell(shellEnv, context);
+  const code = await deps.runner.shell(shellEnv, context, opts.shell || loadSettings(deps.home).shell);
   io.out(`Left ${context}.\n`);
   return code === 0 ? 0 : 1;
 }
@@ -2099,30 +2088,170 @@ async function discover(deps, client, account) {
   return out;
 }
 
-// Opens a new terminal window running a Wayfinder command, for the UI's
-// Connect buttons. Arguments are restricted to names and flags, so nothing
-// in them can be interpreted by the shell that starts the window.
-const SAFE_ARG = /^[A-Za-z0-9][A-Za-z0-9._-]*$|^--[a-z-]+$/;
-function launchTerminal(args, env) {
-  for (const a of args) if (!SAFE_ARG.test(a)) throw new Error(`refusing to launch with argument ${JSON.stringify(a)}`);
-  const node = process.execPath;
-  const script = __filename;
-  let child;
-  if (IS_WINDOWS) {
-    const q = (s) => `"${s}"`;
-    const line = `"start "Wayfinder" ${q(node)} ${q(script)} ${args.map(q).join(" ")}"`;
-    child = childProcess.spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", line],
-      { windowsVerbatimArguments: true, detached: true, stdio: "ignore", env });
-  } else if (process.platform === "darwin") {
-    const sh = (s) => `'${s.replace(/'/g, "'\\''")}'`;
-    const cmd = `WAYFINDER_HOME=${sh(env.WAYFINDER_HOME)} ${sh(node)} ${sh(script)} ${args.join(" ")}`;
-    child = childProcess.spawn("osascript", ["-e", `tell application "Terminal" to do script ${JSON.stringify(cmd)}`, "-e", 'tell application "Terminal" to activate'],
-      { detached: true, stdio: "ignore", env });
-  } else {
-    const term = lookPath("x-terminal-emulator") || lookPath("gnome-terminal") || lookPath("xterm");
-    if (!term) throw new Error("no terminal program found; run the command yourself: node wayfinder.cjs " + args.join(" "));
-    child = childProcess.spawn(term, ["-e", node, script, ...args], { detached: true, stdio: "ignore", env });
+// ---------------------------------------------------------------------------
+// 5d. Terminal and shell choice
+//
+// Two settings, saved in <home>/settings.json (and shown in the UI under
+// Settings, Terminal):
+//  - terminal: the window the UI's Connect and Sign in buttons open.
+//  - shell:    the shell `kube` opens with KUBECONFIG set.
+// "auto" keeps the built-in behaviour. Planning is kept separate from
+// starting processes so every platform's choices can be tested anywhere.
+// ---------------------------------------------------------------------------
+
+const TERMINAL_CHOICES = {
+  win32: [["auto", "Default console window"], ["windows-terminal", "Windows Terminal"]],
+  darwin: [["auto", "Terminal"], ["iterm", "iTerm2"]],
+  linux: [["auto", "System default"], ["gnome-terminal", "GNOME Terminal"], ["konsole", "Konsole"], ["xterm", "xterm"]],
+};
+const SHELL_CHOICES = {
+  win32: [["auto", "PowerShell 7 if installed, else Windows PowerShell"], ["pwsh", "PowerShell 7"], ["powershell", "Windows PowerShell 5.1"],
+    ["cmd", "Command Prompt"], ["git-bash", "Git Bash"]],
+  darwin: [["auto", "Your login shell"], ["zsh", "zsh"], ["bash", "bash"]],
+  linux: [["auto", "Your login shell"], ["bash", "bash"], ["zsh", "zsh"]],
+};
+const platformKey = (p) => (p === "win32" || p === "darwin" ? p : "linux");
+const DEFAULT_SETTINGS = { terminal: "auto", shell: "auto" };
+
+function loadSettings(home) {
+  try {
+    const v = JSON.parse(fs.readFileSync(path.join(home, "settings.json"), "utf8"));
+    return { ...DEFAULT_SETTINGS, ...(isObj(v) ? v : {}) };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
   }
+}
+
+function saveSettings(home, input, platform = process.platform) {
+  if (!isObj(input)) throw new Error("settings must be an object");
+  const next = { ...loadSettings(home) };
+  for (const [k, list] of [["terminal", TERMINAL_CHOICES], ["shell", SHELL_CHOICES]]) {
+    if (input[k] === undefined) continue;
+    const allowed = list[platformKey(platform)].map((c) => c[0]);
+    if (!allowed.includes(input[k])) throw new Error(`${k} must be one of: ${allowed.join(", ")}`);
+    next[k] = input[k];
+  }
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+  return next;
+}
+
+// Git Bash's bash.exe. Not plain `bash`: on Windows that is often WSL's.
+function findGitBash(find, getenv = (k) => process.env[k]) {
+  const roots = [getenv("ProgramFiles") || "C:\\Program Files", getenv("ProgramFiles(x86)"), getenv("LOCALAPPDATA") && path.win32.join(getenv("LOCALAPPDATA"), "Programs")].filter(Boolean);
+  const candidates = roots.map((r) => path.win32.join(r, "Git", "bin", "bash.exe"));
+  const git = find("git");
+  if (git) candidates.unshift(path.win32.join(path.win32.dirname(path.win32.dirname(git)), "bin", "bash.exe"));
+  return candidates.find((c) => find.exists(c)) || null;
+}
+
+// Works out how to start the chosen shell. find(name) returns a program's
+// path or null; find.exists(path) says whether a file exists.
+function planShell(platform, choice, label, find, getenv = (k) => process.env[k]) {
+  const safe = String(label).replace(/[^A-Za-z0-9._-]/g, "");
+  const ps = (file) => ({ file, args: ["-NoLogo", "-NoExit", "-Command",
+    `$host.UI.RawUI.WindowTitle = 'wayfinder: ${safe}'; function global:prompt { '[${safe}] ' + (Get-Location) + '> ' }`], env: {} });
+  if (platformKey(platform) === "win32") {
+    const cmd = () => ({ file: getenv("ComSpec") || "cmd.exe", args: ["/k", `title wayfinder: ${safe}& prompt [${safe}] $P$G`], env: {} });
+    switch (choice) {
+      case "pwsh": { const f = find("pwsh"); if (!f) throw new Error("PowerShell 7 (pwsh) is not installed"); return ps(f); }
+      case "powershell": { const f = find("powershell"); if (!f) throw new Error("Windows PowerShell was not found"); return ps(f); }
+      case "cmd": return cmd();
+      case "git-bash": {
+        const f = findGitBash(find, getenv);
+        if (!f) throw new Error("Git Bash was not found (install Git for Windows)");
+        // CHERE_INVOKING keeps Git Bash in the current folder.
+        return { file: f, args: ["--login", "-i"], env: { CHERE_INVOKING: "1", MSYS2_PATH_TYPE: "inherit" } };
+      }
+      default: { const f = find("pwsh") || find("powershell"); return f ? ps(f) : cmd(); }
+    }
+  }
+  if (choice === "bash" || choice === "zsh") {
+    const f = find(choice);
+    if (!f) throw new Error(`${choice} is not installed`);
+    return { file: f, args: ["-i"], env: {} };
+  }
+  return { file: getenv("SHELL") || "/bin/sh", args: [], env: {} };
+}
+
+// Works out how to open a new terminal window running Wayfinder with args.
+// Returns { file, args, verbatim } for child_process.spawn.
+function planTerminal(platform, choice, node, script, args, home, find) {
+  const key = platformKey(platform);
+  if (key === "win32") {
+    if (choice === "windows-terminal") {
+      const wt = find("wt");
+      if (!wt) throw new Error("Windows Terminal (wt.exe) was not found; pick another terminal in Settings");
+      // Windows Terminal may reuse a running instance that does not see this
+      // process's environment, so the Wayfinder folder goes on the command line.
+      if (/[;"]/.test(home)) throw new Error("the Wayfinder folder path has characters Windows Terminal cannot pass on");
+      return { file: wt, args: ["-w", "new", "new-tab", "--title", "Wayfinder", node, script, "--home", home, ...args], verbatim: false };
+    }
+    const q = (s) => `"${s}"`;
+    return { file: "cmd.exe", args: ["/d", "/s", "/c", `"start "Wayfinder" ${q(node)} ${q(script)} ${args.map(q).join(" ")}"`], verbatim: true, comspec: true };
+  }
+  const sh = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+  const line = `WAYFINDER_HOME=${sh(home)} ${sh(node)} ${sh(script)} ${args.join(" ")}`;
+  if (key === "darwin") {
+    if (choice === "iterm") {
+      return { file: "osascript", args: ["-e", 'tell application "iTerm" to create window with default profile',
+        "-e", `tell application "iTerm" to tell current session of current window to write text ${JSON.stringify(line)}`,
+        "-e", 'tell application "iTerm" to activate'], verbatim: false };
+    }
+    return { file: "osascript", args: ["-e", `tell application "Terminal" to do script ${JSON.stringify(line)}`, "-e", 'tell application "Terminal" to activate'], verbatim: false };
+  }
+  const named = { "gnome-terminal": ["--", node, script, ...args], konsole: ["-e", node, script, ...args], xterm: ["-e", node, script, ...args] };
+  if (named[choice]) {
+    const f = find(choice);
+    if (!f) throw new Error(`${choice} is not installed; pick another terminal in Settings`);
+    return { file: f, args: named[choice], verbatim: false };
+  }
+  const gt = find("gnome-terminal");
+  const term = find("x-terminal-emulator") || gt || find("konsole") || find("xterm");
+  if (!term) throw new Error("no terminal program found; run the command yourself: node wayfinder.cjs " + args.join(" "));
+  return { file: term, args: term === gt ? ["--", node, script, ...args] : ["-e", node, script, ...args], verbatim: false };
+}
+
+// lookPath, plus Windows Terminal's app alias, which stat() cannot read.
+function findProgram(name) {
+  const p = lookPath(name);
+  if (p) return p;
+  if (IS_WINDOWS && name === "wt" && process.env.LOCALAPPDATA) {
+    const alias = path.join(process.env.LOCALAPPDATA, "Microsoft", "WindowsApps", "wt.exe");
+    try { fs.lstatSync(alias); return alias; } catch { /* not installed */ }
+  }
+  if (IS_WINDOWS && name === "pwsh") {
+    const p7 = path.join(process.env.ProgramFiles || "C:\\Program Files", "PowerShell", "7", "pwsh.exe");
+    if (fs.existsSync(p7)) return p7;
+  }
+  return null;
+}
+findProgram.exists = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
+
+// Opens a new terminal window running a Wayfinder command, for the UI's
+// Connect and Sign in buttons. Arguments are restricted to names and flags,
+// so nothing in them can be interpreted by the shell that starts the window.
+const SAFE_ARG = /^[A-Za-z0-9][A-Za-z0-9._-]*$|^--[a-z-]+$/;
+// Current settings and the choices on this platform, marking programs that
+// are not installed.
+function settingsView(home, platform = process.platform, find = findProgram) {
+  const key = platformKey(platform);
+  const have = (kind, v) => {
+    if (v === "auto" || v === "cmd") return true;
+    if (v === "git-bash") return !!findGitBash(find);
+    if (v === "windows-terminal") return !!find("wt");
+    if (v === "iterm") return true;
+    return !!find(v);
+  };
+  const list = (kind, choices) => choices[key].map(([value, label]) => ({ value, label, found: have(kind, value) }));
+  return { platform: key, settings: loadSettings(home), terminal: list("terminal", TERMINAL_CHOICES), shell: list("shell", SHELL_CHOICES) };
+}
+
+function launchTerminal(args, env, choice = "auto") {
+  for (const a of args) if (!SAFE_ARG.test(a)) throw new Error(`refusing to launch with argument ${JSON.stringify(a)}`);
+  const plan = planTerminal(process.platform, choice, process.execPath, __filename, args, env.WAYFINDER_HOME, findProgram);
+  const file = plan.comspec ? (process.env.ComSpec || "cmd.exe") : plan.file;
+  const child = childProcess.spawn(file, plan.args, { windowsVerbatimArguments: !!plan.verbatim, detached: true, stdio: "ignore", env });
   child.on("error", () => {});
   child.unref();
 }
@@ -2270,6 +2399,14 @@ function createUIHandler(opts) {
               accounts: c.accounts, resources: c.resources })),
           });
         }
+        case "GET /api/settings":
+          return json(res, 200, settingsView(opts.home));
+        case "PUT /api/settings": {
+          let body;
+          try { body = await readJSON(req); } catch (e) { return json(res, 400, { error: e.message }); }
+          try { saveSettings(opts.home, body); } catch (e) { return json(res, 400, { error: e.message }); }
+          return json(res, 200, settingsView(opts.home));
+        }
         case "GET /api/favorites":
           return json(res, 200, loadFavorites(favFile));
         case "PUT /api/favorites": {
@@ -2332,7 +2469,8 @@ function createUIHandler(opts) {
           try { found = findAccount(loadClientDir(clientsDir), body.account); } catch (e) { return json(res, 404, { error: e.message }); }
           const { client, account } = found;
           const deps = opts.deps;
-          const launch = deps.launchTerminal || launchTerminal;
+          const launchFn = deps.launchTerminal || launchTerminal;
+          const launch = (args, env) => launchFn(args, env, loadSettings(opts.home).terminal);
           const termEnv = { ...process.env, WAYFINDER_HOME: opts.home };
 
           if (route === "POST /api/whoami") return json(res, 200, await whoAmI(deps, client, account));
@@ -2460,6 +2598,7 @@ const UI_HTML = `<!DOCTYPE html>
     <button class="nav" data-view="all">All <span class="count" data-count="all"></span></button>
     <div class="nav-head">Settings</div>
     <button class="nav" data-view="clients">Clients <span class="count" data-count="clients"></span></button>
+    <button class="nav" data-view="terminal">Terminal</button>
     <div class="nav-head">Demo</div>
     <button class="nav demo-nav" id="demo-toggle" type="button">Sample demo</button>
   </nav>
@@ -2611,7 +2750,7 @@ function uiBrowserApp() {
     eks: "EKS clusters", aks: "AKS clusters", gke: "GKE clusters" };
   const KINDS = { servers: ["ec2", "azure-vm", "gcp-vm"], databases: ["rds", "azure-db", "gcp-db"], kubernetes: ["eks", "aks", "gke"] };
   const VIEW_TITLE = { favorites: "Favorites", servers: "Servers", databases: "Databases", kubernetes: "Kubernetes clusters", all: "All resources",
-    clients: "Clients", edit: "Client profile", overview: "Overview" };
+    clients: "Clients", edit: "Client profile", overview: "Overview", terminal: "Terminal" };
   const ENVS = ["dev", "test", "uat", "staging", "prod"];
   const CLOUD_LABEL = { aws: "AWS", azure: "Azure", gcp: "Google Cloud" };
   const TYPES_BY_CLOUD = { aws: ["ec2", "rds", "eks"], azure: ["azure-vm", "azure-db", "aks"], gcp: ["gcp-vm", "gcp-db", "gke"] };
@@ -2701,7 +2840,12 @@ function uiBrowserApp() {
     }
     const navView = state.view === "edit" ? "clients" : state.view;
     for (const b of document.querySelectorAll(".nav")) b.classList.toggle("active", b.dataset.view === navView);
-    $("search").disabled = state.view === "clients" || state.view === "edit";
+    $("search").disabled = ["clients", "edit", "terminal"].includes(state.view);
+    if (state.view === "terminal") {
+      $("empty").hidden = true;
+      $("prod-banner").hidden = true;
+      return renderTerminal();
+    }
     if (state.view === "clients" || state.view === "edit") {
       $("empty").hidden = true;
       const counts = document.querySelector('[data-count="clients"]');
@@ -2974,6 +3118,40 @@ function uiBrowserApp() {
       el("div", { class: "toolbar" },
         el("button", { class: "btn primary", onclick: () => editClient(null) }, "Add client"),
         el("button", { class: "btn", onclick: importClient }, "Import file"))));
+  }
+
+  async function renderTerminal() {
+    const groups = $("groups");
+    groups.replaceChildren(el("p", { class: "spinner" }, "Loading\u2026"));
+    let view;
+    try {
+      view = await api("/api/settings");
+    } catch (e) {
+      return groups.replaceChildren(el("div", { class: "error" }, e.message));
+    }
+    if (state.view !== "terminal") return;
+    const pick = { terminal: view.settings.terminal, shell: view.settings.shell };
+    const options = (list) => list.map((c) => [c.value, c.label + (c.found ? "" : " (not found)")]);
+    const os = { win32: "Windows", darwin: "macOS", linux: "Linux" }[view.platform];
+    groups.replaceChildren(el("div", { class: "form" },
+      el("h2", null, "Terminal and shell"),
+      el("p", { class: "help" }, "Choose the terminal window that Connect and Sign in open, and the shell that Kubernetes connections open with kubectl set up. " +
+        "Saved on this laptop only. Showing the choices for " + os + "."),
+      el("div", { class: "fields" },
+        field("Terminal window", pick.terminal, (v) => { pick.terminal = v; }, { options: options(view.terminal) }),
+        field("Shell for Kubernetes", pick.shell, (v) => { pick.shell = v; }, { options: options(view.shell) })),
+      view.platform === "win32" ? el("p", { class: "help" }, "WSL: run Wayfinder inside WSL instead (node wayfinder.cjs ui there). It then uses WSL's own Linux cloud tools and sign-ins. " +
+        "Git Bash's own window is not offered for Connect because interactive cloud sessions can misbehave in it; pick Git Bash as the shell and Windows Terminal as the window instead.") : null,
+      el("div", { class: "form-actions" },
+        el("button", { class: "btn primary", onclick: async () => {
+          if (state.demo) return toast("Sample demo: settings are not changed.");
+          try {
+            await api("/api/settings", { method: "PUT", body: pick });
+            toast("Saved. Connect opens " + view.terminal.find((c) => c.value === pick.terminal).label + "; Kubernetes opens " + view.shell.find((c) => c.value === pick.shell).label + ".");
+          } catch (e) {
+            toast(e.message, true);
+          }
+        } }, "Save"))));
   }
 
   function renderClients() {
@@ -3708,6 +3886,8 @@ Commands:
   doctor [--json] <account> [resource]
                                    Check every step of the connection path
   ui [--port ${DEFAULT_PORT}] [--no-browser]  Start the local web UI on 127.0.0.1
+  settings [terminal|shell <choice>]
+                                   Show or set the terminal window Connect opens and the shell kube opens
   validate <file>...               Check client files (for platform teams)
   version                          Print the version and this file's SHA-256 checksum
 
@@ -3715,6 +3895,7 @@ Options for ssh, db and kube:
   --reason "<ticket>"              Reason for production connections (asked if missing)
   --show-password                  db: print the password instead of copying it
   --print                          kube: only write the kubeconfig and print its path
+  --shell <choice>                 kube: shell to open this time (see settings)
   --device-code                    login (Azure, GCP): sign in on another device when no browser opens here
 
 Global option (before the command):
@@ -3881,6 +4062,27 @@ async function main(argv, io) {
       return new Promise((resolve) => server.on("close", () => resolve(0)));
     }
 
+    case "settings": {
+      const view = settingsView(home());
+      if (args.length === 0) {
+        for (const kind of ["terminal", "shell"]) {
+          io.out(`${kind}: ${view.settings[kind]}\n`);
+          for (const c of view[kind]) io.out(`  ${c.value === view.settings[kind] ? "*" : " "} ${c.value.padEnd(18)} ${c.label}${c.found ? "" : " (not found)"}\n`);
+        }
+        io.out("\nChange with: node wayfinder.cjs settings terminal <choice>   or   settings shell <choice>\n");
+        return 0;
+      }
+      if (args.length !== 2 || !["terminal", "shell"].includes(args[0])) { io.err("usage: node wayfinder.cjs settings [terminal|shell <choice>]\n"); return 2; }
+      try {
+        const saved = saveSettings(home(), { [args[0]]: args[1] });
+        io.out(`${args[0]} set to ${saved[args[0]]}\n`);
+        return 0;
+      } catch (e) {
+        io.err(e.message + "\n");
+        return 2;
+      }
+    }
+
     case "discover": {
       if (args.length !== 1) { io.err("usage: node wayfinder.cjs discover <account>\n"); return 2; }
       const clients = loadClientsOrSay(io, home());
@@ -3921,7 +4123,7 @@ async function main(argv, io) {
     case "ssh":
     case "db":
     case "kube": {
-      const flags = { reason: "", showPassword: false, audited: false, pause: false, print: false, deviceCode: false };
+      const flags = { reason: "", showPassword: false, audited: false, pause: false, print: false, deviceCode: false, shell: "" };
       const pos = [];
       for (let i = 0; i < args.length; i++) {
         const a = args[i];
@@ -3930,6 +4132,11 @@ async function main(argv, io) {
         else if (a === "--show-password" && cmd === "db") flags.showPassword = true;
         else if (a === "--print" && cmd === "kube") flags.print = true;
         else if (a === "--device-code" && cmd === "login") flags.deviceCode = true;
+        else if (a === "--shell" && cmd === "kube") {
+          flags.shell = args[++i] || "";
+          const allowed = SHELL_CHOICES[platformKey(process.platform)].map((c) => c[0]);
+          if (!allowed.includes(flags.shell)) { io.err(`--shell must be one of: ${allowed.join(", ")}\n`); return 2; }
+        }
         else if (a === "--audited") flags.audited = true;
         else if (a === "--pause") flags.pause = true;
         else if (a.startsWith("-")) { io.err(`unknown option ${a}\n`); return 2; }
@@ -3974,7 +4181,7 @@ module.exports = {
   findAccount, findResource, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, isPrivateIP,
   doctor, formatReport, createUIHandler, startUI, saveFavorites, loadFavorites, main, UI_SCRIPT,
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
-  kubeCommand, kubeconfigFor, discover, toResourceName, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
+  kubeCommand, kubeconfigFor, discover, toResourceName, planShell, planTerminal, loadSettings, saveSettings, settingsView, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
   parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,
 };
 
