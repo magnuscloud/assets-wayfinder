@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.26.1";
+const VERSION = "0.26.2";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -1927,7 +1927,9 @@ async function loginCloud(deps, io, client, account, opts = {}) {
     code = await deps.runner.interactive(env, "gcloud", ["auth", "login", ...(opts.deviceCode ? ["--no-launch-browser"] : []), "--brief"]);
   }
   if (code !== 0) {
-    io.err(`Sign-in did not finish. If a browser cannot open on this laptop, run: node wayfinder.cjs login ${account.name} --device-code\n`);
+    io.err(opts.deviceCode
+      ? `Sign-in did not finish: the code expired (about 15 minutes) or was not approved. Run it again: node wayfinder.cjs login ${account.name} --device-code\n`
+      : `Sign-in did not finish. If a browser cannot open on this laptop, run: node wayfinder.cjs login ${account.name} --device-code\n`);
     return 1;
   }
   const who = await whoAmICloud(deps, client, account);

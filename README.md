@@ -239,6 +239,10 @@ node wayfinder.cjs login globex                     # every sign-in a client nee
 - **Databases** (`azure-db`, `gcp-db`) are reached on their private endpoint.
   With `db_auth: token` the password is an Entra ID or Google sign-in token,
   copied to the clipboard.
+- **Entra ID database sign-in**: `db_user` is the name of the Entra user or
+  group as it was added to the database (for PostgreSQL, the Entra admin's
+  name). For a personal Microsoft account that is a guest in its tenant this
+  is usually the display name, not the email address.
 - **Without VPN** (Azure): an `azure-db` or `aks` resource with
   `mode: bastion-forward` is reached through the Azure Bastion and a Linux
   **jump VM** in the same VNet (an `azure-vm` resource; `via`, or the

@@ -1961,3 +1961,12 @@ test("discover azure: a VM Azure returns with its group in capitals is already a
   assert.equal(out.servers[0].added, true);
   assert.equal(out.servers[0].name, "app-01");
 });
+
+test("login azure --device-code: a failed sign-in says the code expired, not to use --device-code", async () => {
+  const home = multiHome();
+  const runner = cloudRunner();
+  runner.interactiveCode = 1;
+  const { code, err } = await cli(["login", "globex-azure-prod", "--device-code"], home, { runner });
+  assert.equal(code, 1);
+  assert.match(err, /code expired \(about 15 minutes\) or was not approved/);
+});
