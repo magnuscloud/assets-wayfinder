@@ -712,7 +712,7 @@ test("one sso per client: login <client> signs in once; login on an STS account 
   fs.writeFileSync(path.join(home, "clients", "acme.yaml"), MINIMAL);
   r = await cli(["login", "acme"], home);
   assert.equal(r.code, 1);
-  assert.match(r.err, /no accounts that sign in with SSO/);
+  assert.match(r.err, /no SSO or Azure accounts/);
 });
 
 test("one sso per client: saving drops a redundant signin and an unused SSO block", () => {
@@ -1246,7 +1246,7 @@ test("discover gcp: VMs, private Cloud SQL and GKE, ready to add", async () => {
   assert.match(out, /name: "win-01"\n    type: "gcp-vm"\n    account: "globex-gcp-dev"\n    instance: "win-01"\n    zone: "europe-west2-b"\n    os: "windows"/);
   assert.match(out, /endpoint: "10.20.0.9"\n    port: 3306\n    engine: "mysql"/);
   fs.appendFileSync(path.join(home, "clients", "globex.yaml"), out.slice(out.indexOf("  - name:")));
-  assert.equal(w.loadClientDir(path.join(home, "clients"))[0].resources.length, 9);
+  assert.equal(w.loadClientDir(path.join(home, "clients"))[0].resources.length, 11);
 });
 
 test("ui: Azure and GCP clients save without auth, sign in and connect through the UI", async () => {
@@ -1842,4 +1842,107 @@ test("tools get the AWS CLI and Session Manager plugin folders on PATH when PATH
   assert.equal(w.withKnownToolDirs(on, plugin), on);
   const none = { Path: "C:\\x" };
   assert.equal(w.withKnownToolDirs(none, () => false), none);
+});
+test("the Azure CLI's az.cmd runs through the Python beside it, with arguments untouched", () => {
+  const cmd = path.join("C:", "Program Files", "Microsoft SDKs", "Azure", "CLI2", "wbin", "az.cmd");
+  const py = path.normalize(path.join(path.dirname(cmd), "..", "python.exe"));
+  const c = w.resolveCommand("az", { win: true, find: () => cmd, exists: (p) => path.normalize(p) === py });
+  assert.deepEqual(c, { file: py, pre: ["-IBm", "azure.cli"], env: { AZ_INSTALLER: "MSI" } });
+  // No Python beside it: started through cmd.exe as a batch file.
+  assert.equal(w.resolveCommand("az", { win: true, find: () => cmd, exists: () => false }).batch, true);
+  // Programs and other systems: run as found. Missing: null.
+  assert.deepEqual(w.resolveCommand("az", { win: false, find: () => "/usr/bin/az" }), { file: "/usr/bin/az", pre: [], env: {} });
+  assert.equal(w.resolveCommand("az", { find: () => null }), null);
+});
+
+test("azure bastion-forward: via defaults to the account's jump VM and must be a Linux azure-vm", () => {
+  const c = parseMulti();
+  assert.equal(w.findResource(c, "globex-azure-prod", "billing-sql").via, "app-01");
+  assert.equal(w.findResource(c, "globex-azure-prod", "aks-ops").via, "app-01");
+  const bad = (extra, re) => assert.throws(() => parseMulti(extra), re);
+  bad("  - name: x\n    type: aks\n    account: globex-azure-prod\n    cluster: c\n    resource_group: rg\n    mode: bastion-forward\n    via: jump-win\n", /Windows VM; the jump VM must run Linux/);
+  bad("  - name: x\n    type: aks\n    account: globex-azure-prod\n    cluster: c\n    resource_group: rg\n    mode: bastion-forward\n    via: nope\n", /via "nope" is not a resource/);
+  bad("  - name: x\n    type: aks\n    account: globex-azure-prod\n    cluster: c\n    resource_group: rg\n    mode: ssm-forward\n", /mode must be "direct" or "bastion-forward"/);
+  bad("  - name: x\n    type: aks\n    account: globex-azure-prod\n    cluster: c\n    resource_group: rg\n    via: app-01\n", /via is only used with mode bastion-forward/);
+});
+
+test("db azure-db bastion-forward: token, then a tunnel through Bastion and the jump VM", async () => {
+  const home = multiHome();
+  const runner = cloudRunner([["az account get-access-token", { stdout: "eyJ0eXAi.secret\n" }]]);
+  const { code, out } = await cli(["db", "globex-azure-prod", "billing-sql", "--reason", "INC-3"], home,
+    { runner, copyToClipboard: async () => true });
+  assert.equal(code, 0);
+  assert.match(out, /Host: localhost\n  Port: 11433/);
+  assert.match(out, /Trust server certificate/);
+  assert.match(runner.calls.find((c) => c.line.startsWith("az account get-access-token")).line, /--resource https:\/\/database.windows.net\//);
+  const t = runner.interactiveCalls.at(-1);
+  assert.equal(t.line, "az network bastion ssh --name bas-globex-hub --resource-group rg-network-hub " +
+    "--target-resource-id /subscriptions/0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0/resourceGroups/rg-app/providers/Microsoft.Compute/virtualMachines/app-01 " +
+    "--subscription 0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0 --auth-type AAD -- -N -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 " +
+    "-L 127.0.0.1:11433:billing-sql.database.windows.net:1433");
+  assert.equal(t.env.AZURE_CONFIG_DIR, path.join(home, "state", "globex", "azure"));
+});
+
+test("kube aks bastion-forward: kubeconfig points at the tunnel, tunnel closes with the shell", async () => {
+  const home = multiHome();
+  const file = path.join(home, "state", "globex", "kube", "globex-azure-prod-aks-ops.yaml");
+  const runner = cloudRunner([["kubelogin convert-kubeconfig", {}]]);
+  const run = runner.run.bind(runner);
+  runner.run = async (env, name, args) => {
+    if (name === "az" && args[0] === "aks") {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, "clusters:\n- cluster:\n    certificate-authority-data: AAA\n    server: https://aks-ops-1a2b.privatelink.westeurope.azmk8s.io:443\n  name: aks-globex-ops\n");
+      runner.calls.push({ line: "az " + args.join(" "), env });
+      return { stdout: "", stderr: "", code: 0 };
+    }
+    return run(env, name, args);
+  };
+  const { code, out } = await cli(["kube", "globex-azure-prod", "aks-ops", "--reason", "INC-4"], home, { runner, waitForPort: async () => true });
+  assert.equal(code, 0, out);
+  const kc = fs.readFileSync(file, "utf8");
+  assert.match(kc, /server: https:\/\/127\.0\.0\.1:(\d+)\n    tls-server-name: aks-ops-1a2b\.privatelink\.westeurope\.azmk8s\.io\n/);
+  const port = /127\.0\.0\.1:(\d+)/.exec(kc)[1];
+  const bg = runner.backgroundCalls[0];
+  assert.match(bg.line, new RegExp(`^az network bastion ssh .*--auth-type AAD -- .* -L 127\\.0\\.0\\.1:${port}:aks-ops-1a2b\\.privatelink\\.westeurope\\.azmk8s\\.io:443$`));
+  assert.equal(bg.stopped, true);
+  assert.equal(runner.shellCalls[0].env.KUBECONFIG, file);
+  assert.match(out, /the tunnel is closed/);
+});
+
+test("doctor azure bastion-forward: checks the jump VM instead of a direct route", async () => {
+  const home = multiHome();
+  const runner = cloudRunner([
+    ["az network bastion show", { stdout: JSON.stringify({ sku: { name: "Standard" }, enableTunneling: true }) }],
+    ["az vm get-instance-view", { stdout: JSON.stringify({ instanceView: { statuses: [{ code: "PowerState/running", displayStatus: "VM running" }] },
+      resources: [{ name: "AADSSHLoginForLinux" }] }) }],
+  ]);
+  const { out } = await cli(["doctor", "globex-azure-prod", "billing-sql"], home, { runner });
+  assert.match(out, /\[PASS\] Native client support: SKU Standard, native client on/);
+  assert.match(out, /\[PASS\] Power state: VM running/);
+  assert.match(out, /\[SKIP\] Path to the database: reached through Azure Bastion and jump VM app-01/);
+  assert.match(out, /\[PASS\] az extension ssh/);
+});
+
+test("login <client>: one az login per Entra tenant", async () => {
+  const home = multiHome();
+  const f = path.join(home, "clients", "globex.yaml");
+  fs.writeFileSync(f, fs.readFileSync(f, "utf8").replace("accounts:\n", "accounts:\n  - name: globex-azure-dev\n    cloud: azure\n    subscription: \"11111111-2222-3333-4444-555555555555\"\n    tenant: globex.onmicrosoft.com\n    env: dev\n"));
+  const runner = cloudRunner();
+  const { code } = await cli(["login", "globex"], home, { runner });
+  assert.equal(code, 0);
+  assert.deepEqual(runner.interactiveCalls.map((c) => c.line), ["az login --tenant globex.onmicrosoft.com --output none"]);
+});
+
+test("health: a missing kubectl fails only clusters; a jump VM's problem fails its forwards", () => {
+  const c = parseMulti();
+  const a = c.accounts[0];
+  const report = { results: [
+    { section: "Local tools", name: "kubectl", status: "fail", detail: "not found" },
+    { section: "AZURE-VM app-01", name: "Power state", status: "fail", detail: "VM deallocated" },
+  ] };
+  const h = w.summarizeDoctor(report, c, a);
+  assert.equal(h["orders-pg"].status, "pass");
+  assert.equal(h["aks-prod"].status, "fail");
+  assert.match(h["billing-sql"].summary, /VM deallocated/);
+  assert.equal(h["jump-win"].status, "pass");
 });

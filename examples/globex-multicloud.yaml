@@ -15,6 +15,7 @@ accounts:
     env: prod
     bastion: bas-globex-hub            # Azure Bastion (Standard or Premium, native client on)
     bastion_group: rg-network-hub      # its resource group
+    jump_vm: app-01                    # Linux VM for bastion-forward databases and clusters
 
   # Google Cloud: one entry per project.
   - name: globex-gcp-dev
@@ -47,12 +48,31 @@ resources:
     db_user: dev@globex.com
     db_auth: token
 
-  # Private AKS cluster.
+  # Private AKS cluster, reached directly over the client's VPN.
   - name: aks-prod
     type: aks
     account: globex-azure-prod
     cluster: aks-globex-prod
     resource_group: rg-aks
+
+  # Without VPN: through Azure Bastion and the account's jump VM (app-01).
+  # Wayfinder forwards a local port to the database or the cluster's API.
+  - name: billing-sql
+    type: azure-db
+    account: globex-azure-prod
+    endpoint: billing-sql.database.windows.net
+    port: 1433
+    engine: sqlserver
+    db_user: dev@globex.com
+    db_auth: token
+    mode: bastion-forward
+
+  - name: aks-ops
+    type: aks
+    account: globex-azure-prod
+    cluster: aks-globex-ops
+    resource_group: rg-aks
+    mode: bastion-forward
 
   # GCP VM, shell through Identity-Aware Proxy (no public IP needed).
   - name: worker-01

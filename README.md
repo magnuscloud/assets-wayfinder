@@ -57,6 +57,7 @@ Wayfinder works out the right account, role and path, then checks each step.
 | Discovery | `discover` and the UI's **Discover** button list an account's resources to add | 0.7 |
 | Bastion host | Optional bastion per AWS account, prefilled for SSM forward connections | 0.8 |
 | Azure | Entra ID sign-in, VMs through Azure Bastion (shell or RDP), AKS, private databases | 0.9 |
+| Azure | Windows `az.cmd` support, databases and AKS through Bastion + jump VM (no VPN), one sign-in per Entra tenant | 0.26 |
 | Google Cloud | Google sign-in, VMs through IAP (shell or RDP), GKE, Cloud SQL on private IP | 0.9 |
 | Packaging | Versioned releases with SHA-256 checksums, offline install guide, security note | 0.9 |
 | Terminal choice | Pick the window Connect opens and the shell `kube` opens (PowerShell, cmd, Git Bash, WSL, Windows Terminal, iTerm2, ...) | 0.10, WSL 0.14 |
@@ -217,11 +218,16 @@ node wayfinder.cjs login globex-gcp-dev --device-code
 node wayfinder.cjs ssh globex-gcp-dev worker-01     # gcloud compute ssh through IAP
 node wayfinder.cjs kube globex-gcp-dev gke-dev      # private GKE endpoint
 node wayfinder.cjs db globex-azure-prod orders-pg   # host and port; Entra ID token to the clipboard
+node wayfinder.cjs db globex-azure-prod billing-sql # no VPN: tunnel through Bastion and the jump VM
+node wayfinder.cjs kube globex-azure-prod aks-ops   # no VPN: AKS API through Bastion and the jump VM
+node wayfinder.cjs login globex                     # every sign-in a client needs: one per Entra tenant
 ```
 
 - **Sign-in** uses the client's own identity: `az login --tenant` and
   `gcloud auth login`, each in a folder per client under
-  `<home>/state/<client>/`. `--device-code` signs in on another device when
+  `<home>/state/<client>/`. One Azure sign-in covers every subscription in
+  the same Entra tenant, so the client page shows one **Entra ID** sign-in
+  per tenant. `--device-code` signs in on another device when
   no browser can open on the laptop.
 - **Azure VMs** (`azure-vm`, by resource ID) connect through the account's
   Azure Bastion (`bastion` and `bastion_group`; Standard or Premium SKU with
@@ -233,6 +239,14 @@ node wayfinder.cjs db globex-azure-prod orders-pg   # host and port; Entra ID to
 - **Databases** (`azure-db`, `gcp-db`) are reached on their private endpoint.
   With `db_auth: token` the password is an Entra ID or Google sign-in token,
   copied to the clipboard.
+- **Without VPN** (Azure): an `azure-db` or `aks` resource with
+  `mode: bastion-forward` is reached through the Azure Bastion and a Linux
+  **jump VM** in the same VNet (an `azure-vm` resource; `via`, or the
+  account's `jump_vm`). Wayfinder runs `az network bastion ssh --auth-type AAD`
+  with a local port forward, so the jump VM needs Entra ID SSH sign-in
+  (AADSSHLoginForLinux and the Virtual Machine User Login role) and must
+  resolve the private endpoint. For AKS the kubeconfig points at the local
+  port with `tls-server-name`, and leaving the shell closes the tunnel.
 - **Kubernetes** (`aks`, `gke`) writes a separate kubeconfig per cluster
   (AKS with kubelogin, GKE with `--internal-ip`) and opens a shell that uses
   it.
@@ -574,7 +588,9 @@ and Google Cloud) for complete, commented files. Files go in
     `auth.method`, optional `bastion`: an SSM-managed instance in the VPC that any
     `ssm-forward` resource without its own `via` tunnels through.
   - `azure`: `subscription`, `tenant` (ID or domain), optional `bastion` and
-    `bastion_group` (needed for Azure VMs).
+    `bastion_group` (needed for Azure VMs and `bastion-forward`), optional
+    `jump_vm`: the `azure-vm` resource that `bastion-forward` resources
+    without their own `via` tunnel through.
   - `gcp`: `project`.
   - All: `name` and `env`. Accounts with `env: prod` get a red banner and
     ask for a reason before connecting.
@@ -586,8 +602,8 @@ and Google Cloud) for complete, commented files. Files go in
 | AWS | `rds` | `endpoint`, `port`, `engine`, `db_user`, `db_auth` (`iam` or `secret` with `secret_id`), `mode`, `via`, `local_port` |
 | AWS | `eks` | `cluster`, `mode`, `via`, optional `endpoint` |
 | Azure | `azure-vm` | `resource_id`, optional `os: windows` |
-| Azure | `azure-db` | `endpoint`, `port`, `engine`, `db_user`, `db_auth` (`token` or `password`) |
-| Azure | `aks` | `cluster`, `resource_group` |
+| Azure | `azure-db` | `endpoint`, `port`, `engine`, `db_user`, `db_auth` (`token` or `password`), `mode`, `via`, `local_port` |
+| Azure | `aks` | `cluster`, `resource_group`, `mode`, `via`, `local_port` |
 | Google Cloud | `gcp-vm` | `instance`, `zone`, optional `os: windows` |
 | Google Cloud | `gcp-db` | `endpoint`, `port`, `engine`, `db_user`, `db_auth` (`token` or `password`) |
 | Google Cloud | `gke` | `cluster`, `location` |
@@ -595,6 +611,8 @@ and Google Cloud) for complete, commented files. Files go in
   Every resource has `name`, `type`, `account` and an optional `group`. AWS
   `rds` and `eks` use `mode: direct` (default) when the laptop routes to the
   VPC, or `mode: ssm-forward` to tunnel through an SSM-managed instance.
+  Azure `azure-db` and `aks` use `mode: direct` (default) or
+  `mode: bastion-forward` with `via` naming a Linux `azure-vm` jump VM.
 
 Wayfinder reads plain block YAML (maps, lists, values, comments). Anchors,
 `{ }` maps and multi-line strings are rejected with a line number. Unknown
@@ -636,7 +654,8 @@ report as JSON.
    and its host is reachable.
 5. **Each resource**: VM running (and Entra ID SSH sign-in on Azure Linux
    VMs), AKS or GKE cluster running with a reachable private endpoint,
-   database private endpoint reachable.
+   database private endpoint reachable. For `bastion-forward` resources the
+   jump VM is checked instead of a route from the laptop.
 
 ## Releases, offline install and security
 

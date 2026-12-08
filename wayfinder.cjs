@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.25.3";
+const VERSION = "0.26.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -178,6 +178,7 @@ const AUTH_SSO = "sso"; // org SSO through AWS IAM Identity Center
 const AUTH_STS = "sts"; // temporary STS credentials pasted by the engineer
 const MODE_DIRECT = "direct"; // laptop routes to the VPC over the private network
 const MODE_SSM_FORWARD = "ssm-forward"; // tunnel through an SSM-managed instance
+const MODE_BASTION_FORWARD = "bastion-forward"; // Azure: tunnel through Azure Bastion and a jump VM
 
 // Clouds and the resource types each one offers. An account is AWS unless
 // it says cloud: azure or cloud: gcp.
@@ -188,6 +189,10 @@ const cloudOf = (account) => account.cloud || "aws";
 // that signs in with SSO uses it, so one SSO sign-in covers them all.
 const signinOf = (client, account) => cloudOf(account) !== "aws" ? "" : account.signin || (client.auth ? client.auth.method : "");
 const ssoAccounts = (client) => client.accounts.filter((a) => signinOf(client, a) === AUTH_SSO);
+// The first Azure account of each Entra tenant: a client's Azure accounts
+// share one az config folder, so one sign-in per tenant covers them all.
+const tenantKey = (a) => String(a.tenant || "").toLowerCase();
+const azureTenantAccounts = (client) => client.accounts.filter((a, i, all) => cloudOf(a) === "azure" && all.findIndex((b) => cloudOf(b) === "azure" && tenantKey(b) === tenantKey(a)) === i);
 const TYPES_BY_CLOUD = {
   aws: ["ec2", "rds", "eks"],
   azure: ["azure-vm", "azure-db", "aks"],
@@ -200,7 +205,7 @@ const KEYS = {
   client: ["version", "client", "auth", "accounts", "resources"],
   auth: ["method", "sso"],
   sso: ["start_url", "region"],
-  account: ["name", "cloud", "id", "region", "role", "signin", "subscription", "tenant", "project", "env", "bastion", "bastion_group"],
+  account: ["name", "cloud", "id", "region", "role", "signin", "subscription", "tenant", "project", "env", "bastion", "bastion_group", "jump_vm"],
   resource: ["name", "type", "account", "group", "instance_id", "resource_id", "instance", "zone", "os", "endpoint", "port", "engine", "db_user",
     "db_auth", "secret_id", "cluster", "resource_group", "location", "mode", "via", "local_port"],
 };
@@ -208,16 +213,16 @@ const KEYS = {
 // may use (AWS types keep their own checks below).
 const ACCOUNT_KEYS = {
   aws: ["name", "cloud", "id", "region", "role", "signin", "env", "bastion"],
-  azure: ["name", "cloud", "subscription", "tenant", "env", "bastion", "bastion_group"],
+  azure: ["name", "cloud", "subscription", "tenant", "env", "bastion", "bastion_group", "jump_vm"],
   gcp: ["name", "cloud", "project", "env"],
 };
 const COMMON_RESOURCE_KEYS = ["name", "type", "account", "group"];
 const TYPE_KEYS = {
   "azure-vm": ["resource_id", "os"],
   "gcp-vm": ["instance", "zone", "os"],
-  "azure-db": ["endpoint", "port", "engine", "db_user", "db_auth"],
+  "azure-db": ["endpoint", "port", "engine", "db_user", "db_auth", "mode", "via", "local_port"],
   "gcp-db": ["endpoint", "port", "engine", "db_user", "db_auth"],
-  aks: ["cluster", "resource_group"],
+  aks: ["cluster", "resource_group", "mode", "via", "local_port"],
   gke: ["cluster", "location"],
 };
 const AWS_ONLY_RESOURCE_KEYS = ["resource_id", "instance", "zone", "os", "resource_group", "location"];
@@ -299,6 +304,7 @@ function validateClient(c) {
   if (!accounts.length) add("at least one account is required");
   const accountNames = new Set();
   const bastions = new Map();
+  const jumpVms = new Map(); // Azure: the account's default jump VM (a resource name)
   const cloudOfAccount = new Map();
   accounts.forEach((a, i) => {
     if (!isObj(a)) return add(`accounts[${i}]: must be a map`);
@@ -322,6 +328,10 @@ function validateClient(c) {
       if (a.bastion !== undefined && !RE.azureName.test(str(a.bastion))) add(`${where}: bastion "${str(a.bastion)}" is not an Azure Bastion name`);
       if (a.bastion !== undefined && !RE.azureName.test(str(a.bastion_group))) add(`${where}: bastion_group (the Bastion's resource group) is required with bastion`);
       if (a.bastion === undefined && a.bastion_group !== undefined) add(`${where}: bastion_group needs bastion`);
+      if (a.jump_vm !== undefined) {
+        if (!RE.name.test(str(a.jump_vm))) add(`${where}: jump_vm must be the name of one of this account's azure-vm resources`);
+        else jumpVms.set(a.name, a.jump_vm);
+      }
       return;
     }
     if (cloud === "gcp") {
@@ -342,6 +352,7 @@ function validateClient(c) {
   const resources = c.resources === undefined || c.resources === null ? [] : c.resources;
   if (!Array.isArray(resources)) add("resources must be a list");
   const seen = new Set();
+  const forwards = [];
   (Array.isArray(resources) ? resources : []).forEach((r, i) => {
     if (!isObj(r)) return add(`resources[${i}]: must be a map`);
     const where = `resources[${i}] (${str(r.name)})`;
@@ -365,7 +376,8 @@ function validateClient(c) {
     for (const p of ["port", "local_port"]) {
       if (r[p] !== undefined && !(Number.isInteger(r[p]) && r[p] >= 1 && r[p] <= 65535)) add(`${where}: ${p} must be between 1 and 65535`);
     }
-    if (r.via !== undefined && !RE.instance.test(str(r.via))) add(`${where}: via "${str(r.via)}" is not an EC2 or managed instance ID`);
+    const azureForwardable = r.type === "azure-db" || r.type === "aks";
+    if (r.via !== undefined && !azureForwardable && !RE.instance.test(str(r.via))) add(`${where}: via "${str(r.via)}" is not an EC2 or managed instance ID`);
     if (r.endpoint !== undefined && !RE.host.test(str(r.endpoint))) add(`${where}: endpoint must be a hostname without scheme or port`);
 
     const checkMode = () => {
@@ -378,6 +390,23 @@ function validateClient(c) {
         if (r.via === undefined) add(`${where}: via (an SSM-managed instance in the VPC) is required for mode ssm-forward, or set a bastion on the account`);
       } else {
         add(`${where}: mode must be "direct" or "ssm-forward"`);
+      }
+    };
+    // Azure databases and clusters: direct over the private network, or
+    // bastion-forward through Azure Bastion to a jump VM (an azure-vm
+    // resource in the same account; the account's jump_vm by default).
+    const checkAzureMode = () => {
+      const mode = modeOf(r);
+      if (mode === MODE_DIRECT) {
+        if (r.via !== undefined) add(`${where}: via is only used with mode bastion-forward`);
+        if (r.local_port !== undefined) add(`${where}: local_port is only used with mode bastion-forward`);
+      } else if (mode === MODE_BASTION_FORWARD) {
+        if (r.via === undefined && jumpVms.has(r.account)) r.via = jumpVms.get(r.account);
+        if (r.via === undefined) add(`${where}: via (the jump VM: an azure-vm resource in account ${str(r.account)}) is required for mode bastion-forward, or set jump_vm on the account`);
+        else if (!RE.name.test(str(r.via))) add(`${where}: via must be the name of an azure-vm resource in account ${str(r.account)}`);
+        else forwards.push({ r, where });
+      } else {
+        add(`${where}: mode must be "direct" or "bastion-forward"`);
       }
     };
     switch (r.type) {
@@ -415,10 +444,12 @@ function validateClient(c) {
         if (r.endpoint === undefined) add(`${where}: endpoint (the private host name or IP) is required`);
         if (r.port === undefined) add(`${where}: port is required`);
         if (r.db_auth !== undefined && r.db_auth !== "token" && r.db_auth !== "password") add(`${where}: db_auth must be "token" (sign in with your ${r.type === "azure-db" ? "Entra ID" : "Google"} identity) or "password"`);
+        if (r.type === "azure-db") checkAzureMode();
         break;
       case "aks":
         if (!RE.azureName.test(str(r.cluster))) add(`${where}: cluster is required for aks`);
         if (!RE.azureName.test(str(r.resource_group))) add(`${where}: resource_group is required for aks`);
+        checkAzureMode();
         break;
       case "gke":
         if (!RE.gcpName.test(str(r.cluster))) add(`${where}: cluster is required for gke`);
@@ -428,6 +459,16 @@ function validateClient(c) {
         add(`${where}: type must be ${Object.values(TYPES_BY_CLOUD).flat().join(", ")}; got "${str(r.type)}"`);
     }
   });
+
+  // A jump VM must be a Linux azure-vm in the same account.
+  for (const { r, where } of forwards) {
+    const vm = resources.find((x) => isObj(x) && x.account === r.account && x.name === r.via);
+    if (!vm) add(`${where}: via "${r.via}" is not a resource in account ${r.account}; add the jump VM as an azure-vm resource`);
+    else if (vm.type !== "azure-vm") add(`${where}: via "${r.via}" is ${vm.type}; the jump VM must be an azure-vm`);
+    else if (vm.os === "windows") add(`${where}: via "${r.via}" is a Windows VM; the jump VM must run Linux (the tunnel uses SSH)`);
+    const acct = accounts.find((a) => isObj(a) && a.name === r.account);
+    if (acct && acct.bastion === undefined) add(`${where}: account ${r.account} needs bastion and bastion_group for mode bastion-forward`);
+  }
 
   if (errs.length) throw new ValidationError(errs);
   c.resources = Array.isArray(resources) ? resources : [];
@@ -694,16 +735,60 @@ function mergeEnv(base, overrides) {
 // argument is ever interpreted as a command.
 // ---------------------------------------------------------------------------
 
-function knownLocations(name) {
+function knownLocations(name, env = process.env, home = os.homedir()) {
   if (!IS_WINDOWS) return [];
-  const pf = process.env.ProgramFiles || "C:\\Program Files";
+  const pf = env.ProgramFiles || "C:\\Program Files";
+  const pf86 = env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
   if (name === "aws") return [path.join(pf, "Amazon", "AWSCLIV2", "aws.exe")];
   if (name === "session-manager-plugin") return [path.join(pf, "Amazon", "SessionManagerPlugin", "bin", "session-manager-plugin.exe")];
+  // The Azure CLI's MSI (64-bit, then 32-bit) puts az.cmd in CLI2\wbin.
+  if (name === "az") return [pf, pf86].map((d) => path.join(d, "Microsoft SDKs", "Azure", "CLI2", "wbin", "az.cmd"));
+  // az aks install-cli puts these in the engineer's home.
+  if (name === "kubelogin") return [path.join(home, ".azure-kubelogin", "kubelogin.exe")];
+  if (name === "kubectl") return [path.join(home, ".azure-kubectl", "kubectl.exe")];
   return [];
 }
 
+// How to start a tool: { file, pre, env }, or null when it is not found.
+// On Windows the Azure CLI is az.cmd, a batch file, and Node refuses to
+// start batch files without a shell (which would parse the arguments). The
+// batch file only runs the Python beside it with -IBm azure.cli, so run
+// that Python directly: arguments then reach az untouched.
+function resolveCommand(name, { win = IS_WINDOWS, find = lookPath, exists = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } } } = {}) {
+  const file = find(name);
+  if (!file) return null;
+  if (win && /\.(cmd|bat)$/i.test(file)) {
+    if (name === "az") {
+      const py = path.join(path.dirname(file), "..", "python.exe");
+      if (exists(py)) return { file: path.normalize(py), pre: ["-IBm", "azure.cli"], env: { AZ_INSTALLER: "MSI" } };
+    }
+    return { file, batch: true, pre: [], env: {} };
+  }
+  return { file, pre: [], env: {} };
+}
+
+// Starting a batch file needs cmd.exe, which would read & | < > ^ % " and
+// ! in arguments as commands. Wayfinder's own arguments never hold those,
+// so refuse any that do rather than try to quote them.
+function batchArgs(file, args) {
+  for (const a of args) if (/[&|<>^%"!\r\n]/.test(a)) throw new Error(`cannot pass ${JSON.stringify(a)} to ${path.basename(file)}`);
+  return { file: process.env.ComSpec || "cmd.exe", args: ["/d", "/s", "/c", `"${[file, ...args].map((a) => /[\s()]/.test(a) ? `"${a}"` : a).join(" ")}"`], verbatim: true };
+}
+
+// The program and arguments to spawn for a tool, or throws "<name> not found".
+function commandFor(name, args) {
+  const c = resolveCommand(name);
+  if (!c) throw new Error(`${name} not found`);
+  if (c.batch) return { ...batchArgs(c.file, args), env: c.env };
+  return { file: c.file, args: [...c.pre, ...args], env: c.env, verbatim: false };
+}
+
+const BATCH_TOOLS = new Set(["az", "gcloud"]);
 function lookPath(name) {
-  const exts = IS_WINDOWS ? [".exe", ".com"] : [""];
+  // The Azure and Google Cloud CLIs are batch files on Windows (az.cmd,
+  // gcloud.cmd); resolveCommand knows how to start them. Other tools must
+  // be programs, since callers spawn them directly.
+  const exts = IS_WINDOWS ? [".exe", ".com", ...(BATCH_TOOLS.has(name) ? [".cmd"] : [])] : [""];
   const dirs = (process.env.PATH || process.env.Path || "").split(path.delimiter).filter(Boolean);
   for (const d of dirs) {
     for (const ext of exts) {
@@ -732,7 +817,7 @@ function withKnownToolDirs(env, exists = (p) => { try { return fs.statSync(p).is
   const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH") || "PATH";
   const dirs = String(env[key] || "").split(path.delimiter).filter(Boolean);
   const add = [];
-  for (const name of ["aws", "session-manager-plugin"]) {
+  for (const name of ["aws", "session-manager-plugin", "kubelogin", "kubectl"]) {
     for (const p of knownLocations(name)) {
       const d = path.dirname(p);
       const known = (x) => x.replace(/[\\/]+$/, "").toLowerCase() === d.toLowerCase();
@@ -748,14 +833,15 @@ const toolEnv = (overrides) => withKnownToolDirs(mergeEnv(process.env, overrides
 const systemRunner = {
   lookPath,
   run(envOverrides, name, args, { timeoutMs = 60000 } = {}) {
-    const file = lookPath(name);
-    if (!file) return Promise.reject(new Error(`${name} not found`));
+    let c;
+    try { c = commandFor(name, args); } catch (e) { return Promise.reject(e); }
     return new Promise((resolve, reject) => {
-      childProcess.execFile(file, args, {
-        env: toolEnv(envOverrides),
+      childProcess.execFile(c.file, c.args, {
+        env: toolEnv({ ...c.env, ...envOverrides }),
         timeout: timeoutMs,
         maxBuffer: 16 * 1024 * 1024,
         windowsHide: true,
+        windowsVerbatimArguments: c.verbatim,
       }, (err, stdout, stderr) => {
         if (err && typeof err.code !== "number") {
           if (err.killed) return resolve({ stdout, stderr: `timed out after ${timeoutMs / 1000}s`, code: -1 });
@@ -819,14 +905,14 @@ function track(child) {
 // Runs a tool attached to this terminal (shells, tunnels, SSO sign-in).
 // Ctrl+C goes to the tool; Wayfinder waits for it to finish.
 systemRunner.interactive = function interactive(envOverrides, name, args) {
-  const file = lookPath(name);
-  if (!file) return Promise.reject(new Error(`${name} not found`));
+  let c;
+  try { c = commandFor(name, args); } catch (e) { return Promise.reject(e); }
   let browser = null;
   try { browser = wslBrowser(); } catch { /* sign-in prints the URL anyway */ }
   return new Promise((resolve, reject) => {
     const ignore = () => {};
     process.on("SIGINT", ignore);
-    const child = track(childProcess.spawn(file, args, { env: toolEnv({ ...(browser ? { BROWSER: browser } : {}), ...envOverrides }), stdio: "inherit" }));
+    const child = track(childProcess.spawn(c.file, c.args, { env: toolEnv({ ...c.env, ...(browser ? { BROWSER: browser } : {}), ...envOverrides }), stdio: "inherit", windowsVerbatimArguments: c.verbatim }));
     child.on("error", (e) => { process.removeListener("SIGINT", ignore); reject(e); });
     child.on("close", (code) => { process.removeListener("SIGINT", ignore); resolve(code === null ? 1 : code); });
   });
@@ -834,9 +920,8 @@ systemRunner.interactive = function interactive(envOverrides, name, args) {
 
 // Starts a tool in the background (the kube tunnel). stop() ends it.
 systemRunner.background = function background(envOverrides, name, args) {
-  const file = lookPath(name);
-  if (!file) throw new Error(`${name} not found`);
-  const child = track(childProcess.spawn(file, args, { env: toolEnv(envOverrides), stdio: "ignore", windowsHide: true }));
+  const c = commandFor(name, args);
+  const child = track(childProcess.spawn(c.file, c.args, { env: toolEnv({ ...c.env, ...envOverrides }), stdio: "ignore", windowsHide: true, windowsVerbatimArguments: c.verbatim }));
   child.on("error", () => {});
   return {
     stop() {
@@ -1887,6 +1972,21 @@ async function sshCloud(deps, io, opts, client, account, res) {
   return code === 0 ? 0 : 1;
 }
 
+// Azure bastion-forward: the jump VM a database or cluster is reached
+// through, and the az command that forwards a local port through Azure
+// Bastion and that VM to host:port. It signs in to the VM with Entra ID
+// (az ssh), so no SSH key or password is needed; -N runs no shell.
+function jumpVmOf(client, account, res) {
+  if (modeOf(res) !== MODE_BASTION_FORWARD) return null;
+  return client.resources.find((r) => r.account === account.name && r.name === res.via && r.type === "azure-vm") || null;
+}
+function bastionForwardArgs(account, vm, localPort, host, port) {
+  return ["network", "bastion", "ssh", "--name", account.bastion, "--resource-group", account.bastion_group,
+    "--target-resource-id", vm.resource_id, ...azSub(account), "--auth-type", "AAD",
+    "--", "-N", "-o", "ExitOnForwardFailure=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ServerAliveInterval=30",
+    "-L", `127.0.0.1:${localPort}:${host}:${port}`];
+}
+
 // A short-lived sign-in token to use as the database password.
 async function cloudDbToken(deps, env, account, res) {
   let out;
@@ -1904,7 +2004,11 @@ async function cloudDbToken(deps, env, account, res) {
 async function dbCloud(deps, io, opts, client, account, res) {
   if (!await confirmAndAudit(deps, io, opts, client, account, res, "db")) return 1;
   const token = res.db_auth === "token";
+  const vm = jumpVmOf(client, account, res);
+  const host = vm ? "localhost" : res.endpoint;
+  const port = vm ? await pickLocalPort(res) : res.port;
   let password = "";
+  if (vm && !token && !await ensureSignedIn(deps, io, client, account)) return 1;
   if (token) {
     if (!await ensureSignedIn(deps, io, client, account)) return 1;
     try {
@@ -1914,7 +2018,7 @@ async function dbCloud(deps, io, opts, client, account, res) {
     }
   }
   const user = res.db_user || "<your database user>";
-  io.out(`\nDatabase ${res.name} (${res.engine || res.type})\n  Host: ${res.endpoint}\n  Port: ${res.port}\n  User: ${user}\n`);
+  io.out(`\nDatabase ${res.name} (${res.engine || res.type})\n  Host: ${host}\n  Port: ${port}\n  User: ${user}\n`);
   if (password) {
     const kind = res.type === "azure-db" ? "Entra ID token, valid for about an hour" : "Google sign-in token, valid for about an hour";
     if (opts.showPassword) io.out(`  Password: ${password}\n`);
@@ -1923,9 +2027,27 @@ async function dbCloud(deps, io, opts, client, account, res) {
   } else if (!token) {
     io.out("  Password: your database password (Wayfinder does not store it)\n");
   }
-  for (const h of connectionHints(res, res.endpoint, res.port, res.db_user)) io.out(`  Example: ${h}\n`);
-  io.out("\nThis database is reached directly on its private endpoint; no tunnel is needed.\n");
-  return 0;
+  for (const h of connectionHints(res, host, port, res.db_user)) io.out(`  Example: ${h}\n`);
+  if (!vm) {
+    io.out("\nThis database is reached directly on its private endpoint; no tunnel is needed.\n");
+    return 0;
+  }
+  if (res.type === "azure-db" && String(res.engine || "").toLowerCase() === "sqlserver") io.out("  Note: through the tunnel the server name is localhost, so turn on Trust server certificate in your client.\n");
+  io.out(`\nOpening a tunnel through Azure Bastion ${account.bastion} and jump VM ${vm.name}. Keep this window open while you work; press Ctrl+C to close the tunnel.\n\n`);
+  const code = await deps.runner.interactive(cloudEnv(deps, client, account), "az", bastionForwardArgs(account, vm, port, res.endpoint, res.port));
+  if (code !== 0) io.err(`The tunnel closed with an error. Run: node wayfinder.cjs doctor ${account.name} ${res.name}\n`);
+  return code === 0 ? 0 : 1;
+}
+
+// Points an az-written kubeconfig at a local tunnel: the server becomes
+// https://127.0.0.1:<port> and tls-server-name keeps the certificate check
+// against the cluster's own name. Returns the original API host.
+function tunnelKubeconfig(text, port) {
+  const clean = text.replace(/^[ \t]*tls-server-name:.*(\r?\n|$)/gm, "");
+  const m = /^([ \t]*)server:[ \t]*["']?https:\/\/([^:"'\s/]+)(?::(\d+))?\/?["']?[ \t]*$/m.exec(clean);
+  if (!m) throw new Error("the kubeconfig has no server address");
+  const [line, indent, host] = m;
+  return { text: clean.replace(line, `${indent}server: https://127.0.0.1:${port}\n${indent}tls-server-name: ${host}`), host, port: Number(m[3] || 443) };
 }
 
 function kubeFile(home, client, account, res) {
@@ -1940,6 +2062,7 @@ async function kubeCloud(deps, io, opts, client, account, res) {
   const env = cloudEnv(deps, client, account);
   const file = kubeFile(deps.home, client, account, res);
   let out;
+  const vm = res.type === "aks" ? jumpVmOf(client, account, res) : null;
   if (res.type === "aks") {
     out = await deps.runner.run(env, "az", ["aks", "get-credentials", "--resource-group", res.resource_group, "--name", res.cluster,
       ...azSub(account), "--file", file, "--overwrite-existing", "--output", "none"], { timeoutMs: 120000 });
@@ -1957,25 +2080,52 @@ async function kubeCloud(deps, io, opts, client, account, res) {
     return 1;
   }
   try { fs.chmodSync(file, 0o600); } catch { /* best effort */ }
+  let tunnel = null;
+  if (vm) {
+    let t;
+    const port = await pickLocalPort({ local_port: res.local_port, port: 6443 });
+    try {
+      t = tunnelKubeconfig(fs.readFileSync(file, "utf8"), port);
+    } catch (e) {
+      io.err(`Could not set up the tunnel for ${res.cluster}: ${e.message}\n`);
+      return 1;
+    }
+    fs.writeFileSync(file, t.text, { mode: 0o600 });
+    if (!opts.print) {
+      io.out(`Opening a tunnel to the ${res.cluster} API through Azure Bastion ${account.bastion} and jump VM ${vm.name} on localhost:${port}...\n`);
+      tunnel = deps.runner.background(env, "az", bastionForwardArgs(account, vm, port, t.host, t.port));
+      if (!await (deps.waitForPort || waitForPort)(port, 60000)) {
+        tunnel.stop();
+        io.err(`The tunnel did not open. Run: node wayfinder.cjs doctor ${account.name} ${res.name}\n`);
+        return 1;
+      }
+    }
+  }
   const keep = res.type === "aks" ? ["AZURE_CONFIG_DIR", env.AZURE_CONFIG_DIR] : ["CLOUDSDK_CONFIG", env.CLOUDSDK_CONFIG];
   if (opts.print) {
     io.out(`Kubeconfig for ${res.cluster} written to:\n  ${file}\n\n`);
     io.out(IS_WINDOWS ? `PowerShell:  $env:KUBECONFIG = "${file}"\n             $env:${keep[0]} = "${keep[1]}"\n`
       : `Shell:  export KUBECONFIG="${file}" ${keep[0]}="${keep[1]}"\n`);
     io.out(`(${keep[0]} makes kubectl sign in with this client's session.)\n`);
+    if (vm) io.out("This cluster needs a tunnel; run without --print to open it.\n");
     return 0;
   }
   const context = `${account.name}-${res.name}`;
   io.out(`\nConnected to ${res.cluster} in ${account.name}${isProd(account, prodEnvs(deps.home)) ? " [PRODUCTION]" : ""}.\n` +
-    `A new shell is starting with KUBECONFIG set for this cluster. Try: kubectl get nodes\nType exit to leave.\n\n`);
+    `A new shell is starting with KUBECONFIG set for this cluster. Try: kubectl get nodes\nType exit to leave${tunnel ? " and close the tunnel" : ""}.\n\n`);
   const prod = isProd(account, prodEnvs(deps.home));
   const shellEnv = { KUBECONFIG: file, WAYFINDER_CONTEXT: context, WAYFINDER_PROD: prod ? "1" : "", WAYFINDER_TITLE: windowTitle("kube", res, account, prod),
     WAYFINDER_LABEL: promptLabel(res), WAYFINDER_PROMPT: loadSettings(deps.home).kube_prompt };
   for (const k of ["AZURE_CONFIG_DIR", "AZURE_EXTENSION_DIR", "CLOUDSDK_CONFIG", "CLOUDSDK_CORE_PROJECT"]) if (env[k]) shellEnv[k] = env[k];
   if (res.type === "gke") shellEnv.USE_GKE_GCLOUD_AUTH_PLUGIN = "True";
   const settings = loadSettings(deps.home);
-  const code = await deps.runner.shell(shellEnv, context, opts.shell || settings.shell, settings.wsl_distro);
-  io.out(`Left ${context}.\n`);
+  let code;
+  try {
+    code = await deps.runner.shell(shellEnv, context, opts.shell || settings.shell, settings.wsl_distro);
+  } finally {
+    if (tunnel) tunnel.stop();
+  }
+  io.out(`Left ${context}${tunnel ? "; the tunnel is closed" : ""}.\n`);
   return code === 0 ? 0 : 1;
 }
 
@@ -1987,6 +2137,11 @@ async function doctorCloud(deps, client, account, resource) {
   const add = (r) => report.results.push(r);
   const checkHost = hostChecker(deps, add);
   const resources = resource ? [resource] : resourcesIn(client, account.name);
+  // A database or cluster reached through a jump VM: check the VM too.
+  for (const r of resources.slice()) {
+    const vm = cloud === "azure" ? jumpVmOf(client, account, r) : null;
+    if (vm && !resources.includes(vm)) resources.push(vm);
+  }
   const getenv = deps.getenv || ((k) => process.env[k]);
   const proxy = getenv("HTTPS_PROXY") || getenv("https_proxy") || "";
   const has = (t) => resources.some((r) => r.type === t);
@@ -2126,7 +2281,9 @@ async function doctorCloud(deps, client, account, resource) {
       const priv = !!(c.apiServerAccessProfile && c.apiServerAccessProfile.enablePrivateCluster);
       if (!priv) add({ section: sec, name: "Private cluster", status: WARN, detail: "the API server is public; Wayfinder connects to it as configured" });
       const host = priv ? (c.privateFqdn || "") : (c.fqdn || "");
-      if (host) await checkHost(sec, host, 443, { wantPrivate: priv, hint: "Ask for DNS forwarding to the cluster's private DNS zone and a route to its VNet" });
+      if (modeOf(res) === MODE_BASTION_FORWARD) add({ section: sec, name: "Path to the API", status: SKIP, detail: `reached through Azure Bastion and jump VM ${res.via}; see the AZURE-VM ${res.via} checks`,
+        hint: "The jump VM must resolve and reach the private endpoint (private DNS zone linked to its VNet)" });
+      else if (host) await checkHost(sec, host, 443, { wantPrivate: priv, hint: "Ask for DNS forwarding to the cluster's private DNS zone and a route to its VNet, or use mode bastion-forward" });
     } else if (res.type === "gke") {
       if (!needsSignIn("Cluster lookup")) continue;
       const c = await query(sec, "Cluster lookup", ["container", "clusters", "describe", res.cluster, "--location", res.location, "--project", account.project, "--format", "json"],
@@ -2139,9 +2296,12 @@ async function doctorCloud(deps, client, account, resource) {
       } else {
         await checkHost(sec, ep, 443, { wantPrivate: true, hint: "Ask for a route to the cluster's VPC and an authorized network entry for your range" });
       }
+    } else if (res.type === "azure-db" && modeOf(res) === MODE_BASTION_FORWARD) {
+      add({ section: sec, name: "Path to the database", status: SKIP, detail: `reached through Azure Bastion and jump VM ${res.via}; see the AZURE-VM ${res.via} checks`,
+        hint: "The jump VM must resolve and reach the private endpoint (private DNS zone linked to its VNet)" });
     } else if (res.type === "azure-db" || res.type === "gcp-db") {
       await checkHost(sec, res.endpoint, res.port, { wantPrivate: true,
-        hint: res.type === "azure-db" ? "Ask for DNS forwarding to the private DNS zone and a route to the private endpoint" : "Ask for a route to the Cloud SQL private IP" });
+        hint: res.type === "azure-db" ? "Ask for DNS forwarding to the private DNS zone and a route to the private endpoint, or use mode bastion-forward" : "Ask for a route to the Cloud SQL private IP" });
     }
   }
   return report;
@@ -3206,9 +3366,9 @@ function createUIHandler(opts) {
           try { launch([action, account.name, target.name, "--audited", "--pause"], termEnv, look); } catch (e) { return json(res, 500, { error: e.message }); }
           const shown = windowNote && action !== "kube" ? ` (${windowNote.replace(/\.$/, "")})` : "";
           return json(res, 200, { ok: true, action, window: windowNote,
-            message: shown ? (action === "ssh" ? `Opened a terminal window for ${target.name}${shown}.` : `Opened a terminal window for ${target.name}${shown}. It shows the host, port and password${target.type === "rds" ? ", and keeps any tunnel open" : ""}.`) : action === "ssh" ? (target.os === "windows" ? `Opened a terminal window that starts Remote Desktop to ${target.name}.` : `Opened a terminal window with a shell on ${target.name}.`)
+            message: shown ? (action === "ssh" ? `Opened a terminal window for ${target.name}${shown}.` : `Opened a terminal window for ${target.name}${shown}. It shows the host, port and password${target.type === "rds" || target.mode === MODE_BASTION_FORWARD ? ", and keeps any tunnel open" : ""}.`) : action === "ssh" ? (target.os === "windows" ? `Opened a terminal window that starts Remote Desktop to ${target.name}.` : `Opened a terminal window with a shell on ${target.name}.`)
               : action === "kube" ? `Opened a terminal window with kubectl set up for ${target.name}.${windowNote ? " " + windowNote + (/\.$/.test(windowNote) ? "" : ".") : ""}`
-                : `Opened a terminal window for ${target.name}. It shows the host, port and password${target.type === "rds" ? ", and keeps any tunnel open" : ""}.` });
+                : `Opened a terminal window for ${target.name}. It shows the host, port and password${target.type === "rds" || target.mode === MODE_BASTION_FORWARD ? ", and keeps any tunnel open" : ""}.` });
         }
         default:
           return text(res, 404, "not found");
@@ -3253,11 +3413,19 @@ function summarizeDoctor(report, client, account) {
   // A missing local tool (such as the Session Manager plugin) breaks every
   // connection whether or not the account is signed in, so it is not hidden
   // behind "Not signed in".
-  const toolFail = results.find((x) => x.section === SEC_TOOLS && x.status === FAIL);
   const out = {};
   for (const r of resourcesIn(client, account.name)) {
     // The resource's own problems first, then shared ones (tools, network).
-    const mine = results.filter((x) => x.section === sectionOf(r)).concat(shared);
+    // A bastion-forward resource also fails when its jump VM does.
+    const jump = jumpVmOf(client, account, r);
+    // Tools only count against the resources that use them: kubectl and
+    // its sign-in plugins for clusters, az extensions for Bastion paths.
+    const isKube = ACTION_BY_TYPE[r.type] === "kube";
+    const viaBastion = r.type === "azure-vm" || !!jump;
+    const applies = (x) => x.section !== SEC_TOOLS
+      || (/^(kubectl|kubelogin|gke-gcloud-auth-plugin)$/.test(x.name) ? isKube : /^az extension /.test(x.name) ? viaBastion : true);
+    const mine = results.filter((x) => x.section === sectionOf(r) || (jump && x.section === sectionOf(jump))).concat(shared.filter(applies));
+    const toolFail = mine.find((x) => x.section === SEC_TOOLS && x.status === FAIL);
     if (notSignedIn && toolFail) {
       out[r.name] = { status: FAIL, summary: `${toolFail.name}: ${toolFail.detail || FAIL} (and not signed in)`, hint: toolFail.hint || "" };
       continue;
@@ -3626,7 +3794,7 @@ function uiBrowserApp() {
   const signinOf = (c, a) => cloudOf(a) !== "aws" ? "" : (a.signin || c.auth || "");
   const ssoAccountsOf = (c) => c.accounts.filter((a) => signinOf(c, a) === "sso");
   const connectLabel = (res) => (ACTION[res.type] === "ssh" ? (res.os === "windows" ? "Remote Desktop" : "Connect")
-    : res.type === "rds" ? "Open tunnel" : ACTION[res.type] === "db" ? "Get details" : "Connect");
+    : res.type === "rds" || res.mode === "bastion-forward" ? "Open tunnel" : ACTION[res.type] === "db" ? "Get details" : "Connect");
   const whereOf = (a) => ({ aws: () => a.region, azure: () => "Azure", gcp: () => "GCP " + a.project }[cloudOf(a)]());
   const $ = (id) => document.getElementById(id);
 
@@ -3667,8 +3835,9 @@ function uiBrowserApp() {
     if (res.type === "eks") return "cluster " + res.cluster + via;
     if (res.type === "azure-vm") return String(res.resource_id || "").split("/").pop() + " in " + (String(res.resource_id || "").split("/")[4] || "?") + " via Bastion" + win;
     if (res.type === "gcp-vm") return res.instance + " in " + res.zone + " via IAP" + win;
-    if (res.type === "azure-db" || res.type === "gcp-db") return res.endpoint + ":" + res.port + (res.db_auth === "token" ? "  token sign-in" : "");
-    if (res.type === "aks") return "cluster " + res.cluster + " in " + res.resource_group;
+    const jump = res.mode === "bastion-forward" ? " via Bastion + " + (res.via || "jump VM") : "";
+    if (res.type === "azure-db" || res.type === "gcp-db") return res.endpoint + ":" + res.port + jump + (res.db_auth === "token" ? "  token sign-in" : "");
+    if (res.type === "aks") return "cluster " + res.cluster + " in " + res.resource_group + jump;
     if (res.type === "gke") return "cluster " + res.cluster + " in " + res.location;
     return "";
   }
@@ -4312,7 +4481,7 @@ function uiBrowserApp() {
     if (res.type === "rds" || res.type === "eks") return res.mode === "ssm-forward" ? "SSM forward via " + (res.via || "?") : "Direct (private network)";
     if (res.type === "azure-vm") return "Azure Bastion" + (a && a.bastion ? " " + a.bastion : " (not set)") + rdp;
     if (res.type === "gcp-vm") return "IAP tunnel" + rdp;
-    if (res.type === "azure-db") return "Private endpoint";
+    if (res.type === "azure-db" || res.type === "aks") return res.mode === "bastion-forward" ? "Bastion" + (a && a.bastion ? " " + a.bastion : "") + " + jump VM " + (res.via || (a && a.jump_vm) || "?") : "Direct (private network)";
     if (res.type === "gcp-db") return "Private IP";
     return "Direct (private network)";
   }
@@ -4359,7 +4528,14 @@ function uiBrowserApp() {
     const targets = [];
     const sso = ssoAccountsOf(c);
     if (sso.length) targets.push({ label: "Org SSO", sub: plural(sso.length, "account") + ": " + sso.map((a) => a.name).join(", "), accounts: sso.map((a) => a.name), run: () => signIn(sso[0].name) });
-    for (const a of c.accounts.filter((x) => signinKind(c, x) !== "sso")) {
+    // Azure: one Entra ID sign-in per tenant covers all its subscriptions.
+    const tenants = {};
+    for (const a of c.accounts.filter((x) => cloudOf(x) === "azure")) (tenants[String(a.tenant || "").toLowerCase()] = tenants[String(a.tenant || "").toLowerCase()] || []).push(a);
+    for (const list of Object.values(tenants)) {
+      targets.push({ label: "Entra ID" + (list[0].tenant ? " \u00b7 " + list[0].tenant : ""), sub: plural(list.length, "subscription") + ": " + list.map((a) => a.name).join(", "),
+        accounts: list.map((a) => a.name), run: () => signIn(list[0].name) });
+    }
+    for (const a of c.accounts.filter((x) => signinKind(c, x) !== "sso" && cloudOf(x) !== "azure")) {
       targets.push({ label: a.name, sub: SIGNIN_LABEL[signinKind(c, a)], accounts: [a.name], run: () => signIn(a.name) });
     }
     return targets;
@@ -4750,7 +4926,9 @@ function uiBrowserApp() {
           field("Tenant (ID or domain)", a.tenant, (v) => { a.tenant = v; }, { placeholder: "contoso.onmicrosoft.com", width: "200px" }),
           field("Environment", a.env, (v) => { a.env = v; }, { options: envOptions(a.env) }),
           field("Azure Bastion (optional)", a.bastion, (v) => { a.bastion = v; }, { placeholder: "bas-hub", width: "150px", hint: "Bastion used to reach VMs (Standard or Premium, native client on)" }),
-          field("Bastion resource group", a.bastion_group, (v) => { a.bastion_group = v; }, { placeholder: "rg-network-hub", width: "150px" }));
+          field("Bastion resource group", a.bastion_group, (v) => { a.bastion_group = v; }, { placeholder: "rg-network-hub", width: "150px" }),
+          field("Jump VM (optional)", a.jump_vm || "", (v) => { a.jump_vm = v || undefined; render(); }, { options: jumpVmOptions(a.name, "None"),
+            hint: "Linux VM used for 'Through Bastion + jump VM' databases and clusters in this account" }));
       } else {
         fields.push(
           field("Project ID", a.project, (v) => { a.project = v; }, { placeholder: "acme-dev-123", width: "170px" }),
@@ -4782,7 +4960,7 @@ function uiBrowserApp() {
     const resources = el("div", { class: "form" },
       el("div", { class: "form-head" }, el("h2", null, "Resources"), groupToggle()),
       el("p", { class: "help" }, "Pick the account first; the types follow its cloud. AWS: direct means your laptop reaches the database or cluster over the private network, " +
-        "SSM forward tunnels through an SSM-managed instance (the via instance). Azure VMs connect through the account's Azure Bastion, Google Cloud VMs through IAP."));
+        "SSM forward tunnels through an SSM-managed instance (the via instance). Azure VMs connect through the account's Azure Bastion; Azure databases and AKS go direct or through the Bastion and a Linux jump VM. Google Cloud VMs connect through IAP."));
     const named = d.accounts.filter((a) => a.name);
     // Grouped by type (EC2, RDS, EKS, Azure VMs, ...), in the list order.
     const byType = {};
@@ -4812,6 +4990,18 @@ function uiBrowserApp() {
             : b ? "" : "Tip: set a bastion host on the account (Cloud accounts) to fill this in"));
           if (b && !r.viaFromBastion && r.via) specific.append(el("button", { class: "linkish via-note", onclick: () => { r.viaTyped = false; prefillVia(r, true); render(); } }, "Use bastion " + b));
         }
+      };
+      // Azure databases and clusters: direct, or through Azure Bastion and
+      // a jump VM (one of the account's Linux azure-vm resources).
+      const azureModeFields = (portHint) => {
+        const acct = draftAccount(r.account) || {};
+        specific.append(field("Connection", r.mode || "direct", (v) => { r.mode = v; render(); },
+          { options: [["direct", "Direct (private network / VPN)"], ["bastion-forward", "Through Azure Bastion + jump VM"]] }));
+        if (r.mode !== "bastion-forward") return;
+        specific.append(field("Jump VM", r.via || "", (v) => { r.via = v || undefined; }, { options: jumpVmOptions(r.account, acct.jump_vm ? "Account default (" + acct.jump_vm + ")" : "Choose…") }),
+          field("Local port (optional)", r.local_port, (v) => { r.local_port = v; }, { placeholder: portHint, width: "110px" }));
+        if (!acct.bastion) specific.append(el("span", { class: "note" }, "Set the Azure Bastion on this account to connect."));
+        else if (!r.via && !acct.jump_vm) specific.append(el("span", { class: "note" }, "Pick a jump VM, or add a Linux Azure VM to this account first."));
       };
       const engines = [["", "Choose…"], ["postgres", "PostgreSQL"], ["mysql", "MySQL"], ["mariadb", "MariaDB"], ["aurora-postgresql", "Aurora PostgreSQL"], ["aurora-mysql", "Aurora MySQL"], ["sqlserver", "SQL Server"], ["oracle", "Oracle"]];
       const osField = () => field("Operating system", r.os || "linux", (v) => { r.os = v === "linux" ? undefined : v; }, { options: [["linux", "Linux (shell)"], ["windows", "Windows (Remote Desktop)"]] });
@@ -4846,10 +5036,12 @@ function uiBrowserApp() {
           field("Database user", r.db_user, (v) => { r.db_user = v; }, { placeholder: "you@client.com", width: "160px" }),
           field("Password from", r.db_auth || "password", (v) => { r.db_auth = v; }, { options: [["password", "My own password"],
             ["token", r.type === "azure-db" ? "Entra ID token" : "Google sign-in token (IAM auth)"]] }));
+        if (r.type === "azure-db") azureModeFields(String(Number(r.port) + 10000 <= 65535 && Number(r.port) ? Number(r.port) + 10000 : 15432));
       } else if (r.type === "aks") {
         specific.append(
           field("Cluster name", r.cluster, (v) => { r.cluster = v; }, { placeholder: "aks-prod", width: "180px" }),
           field("Resource group", r.resource_group, (v) => { r.resource_group = v; }, { placeholder: "rg-aks", width: "160px" }));
+        azureModeFields("16443");
       } else if (r.type === "gke") {
         specific.append(
           field("Cluster name", r.cluster, (v) => { r.cluster = v; }, { placeholder: "gke-prod", width: "180px" }),
@@ -4998,9 +5190,15 @@ function uiBrowserApp() {
     else if (!b && r.viaFromBastion) { r.via = ""; r.viaFromBastion = false; }
   }
 
+  // Linux Azure VMs in an account, as options for a jump VM.
+  function jumpVmOptions(account, empty) {
+    const d = state.draft;
+    return [["", empty]].concat(d.resources.filter((x) => x.account === account && x.type === "azure-vm" && x.os !== "windows" && x.name).map((x) => [x.name, x.name]));
+  }
+
   function draftForSave() {
     const d = JSON.parse(JSON.stringify(state.draft));
-    const ACCOUNT_KEEP = { aws: ["id", "region", "role", "signin", "bastion"], azure: ["cloud", "subscription", "tenant", "bastion", "bastion_group"], gcp: ["cloud", "project"] };
+    const ACCOUNT_KEEP = { aws: ["id", "region", "role", "signin", "bastion"], azure: ["cloud", "subscription", "tenant", "bastion", "bastion_group", "jump_vm"], gcp: ["cloud", "project"] };
     for (const a of d.accounts) {
       const keep = ["name", "env"].concat(ACCOUNT_KEEP[cloudOf(a)]);
       for (const k of Object.keys(a)) if (!keep.includes(k)) delete a[k];
@@ -5015,8 +5213,8 @@ function uiBrowserApp() {
     for (const r of d.resources) {
       const keep = { ec2: ["instance_id"], rds: ["endpoint", "port", "engine", "db_user", "db_auth", "secret_id", "mode", "via", "local_port"],
         eks: ["cluster", "endpoint", "mode", "via"], "azure-vm": ["resource_id", "os"], "gcp-vm": ["instance", "zone", "os"],
-        "azure-db": ["endpoint", "port", "engine", "db_user", "db_auth"], "gcp-db": ["endpoint", "port", "engine", "db_user", "db_auth"],
-        aks: ["cluster", "resource_group"], gke: ["cluster", "location"] }[r.type] || [];
+        "azure-db": ["endpoint", "port", "engine", "db_user", "db_auth", "mode", "via", "local_port"], "gcp-db": ["endpoint", "port", "engine", "db_user", "db_auth"],
+        aks: ["cluster", "resource_group", "mode", "via", "local_port"], gke: ["cluster", "location"] }[r.type] || [];
       for (const k of Object.keys(r)) if (!["name", "type", "account", "group"].includes(k) && !keep.includes(k)) delete r[k];
       if (TYPES_BY_CLOUD.aws.includes(r.type)) {
         if (r.mode !== "ssm-forward") { delete r.via; delete r.local_port; }
@@ -5026,8 +5224,14 @@ function uiBrowserApp() {
         if (r.mode === "ssm-forward" && acct && acct.bastion && String(r.via || "").trim() === String(acct.bastion).trim()) delete r.via;
         if (r.mode === "direct") delete r.mode;
         if (r.db_auth !== "secret") delete r.secret_id;
-      } else if (r.db_auth === "password") {
-        delete r.db_auth;
+      } else {
+        if (r.db_auth === "password") delete r.db_auth;
+        if (r.mode !== "bastion-forward") { delete r.via; delete r.local_port; }
+        if (r.mode === "direct") delete r.mode;
+        // A via that is the account's jump VM is left out of the file, so
+        // the resource follows the account's jump VM when it changes.
+        const acct = d.accounts.find((a) => a.name === r.account);
+        if (r.mode === "bastion-forward" && acct && acct.jump_vm && r.via === acct.jump_vm) delete r.via;
       }
     }
     return d;
@@ -5619,7 +5823,7 @@ Usage:
 
 Commands:
   login <account>                  Sign in: AWS org SSO or pasted STS credentials, Azure (az), Google Cloud (gcloud)
-  login <client>                   Sign in to the client's one org SSO; covers every account that uses SSO
+  login <client>                   Sign in to the client's one org SSO and each of its Entra tenants; covers every account that uses them
   ssh <account> <resource>         Shell on a VM: EC2 through SSM, Azure through Bastion, GCP through IAP
                                    (Windows VMs: Remote Desktop)
   db <account> <resource>          Reach a database (tunnel if needed) and copy its password or token
@@ -5920,10 +6124,16 @@ async function main(argv, io) {
       try {
         // login also takes a client name: it signs in to that client's one
         // org SSO, which covers every account that uses it.
+        // It also signs in once to each Entra tenant of the client's Azure
+        // accounts (one az login covers every subscription in a tenant).
         const byClient = cmd === "login" && !clients.some((c) => c.accounts.some((a) => a.name === pos[0])) ? clients.find((c) => c.client === pos[0]) : null;
-        if (byClient && !ssoAccounts(byClient).length) throw new Error(`client ${byClient.client} has no accounts that sign in with SSO; sign in per account: node wayfinder.cjs login <account>`);
-        const { client, account } = byClient ? { client: byClient, account: ssoAccounts(byClient)[0] } : findAccount(clients, pos[0]);
-        if (cmd === "login") {
+        const targets = byClient ? [...ssoAccounts(byClient).slice(0, 1), ...azureTenantAccounts(byClient)] : [];
+        if (byClient && !targets.length) throw new Error(`client ${byClient.client} has no SSO or Azure accounts; sign in per account: node wayfinder.cjs login <account>`);
+        const { client, account } = byClient ? { client: byClient, account: targets[0] } : findAccount(clients, pos[0]);
+        if (byClient) {
+          code = 0;
+          for (const t of targets) if (await login(deps(), io, client, t, flags) !== 0) code = 1;
+        } else if (cmd === "login") {
           code = await login(deps(), io, client, account, flags);
         } else {
           const res = findResource(client, account.name, pos[1]);
@@ -5951,7 +6161,7 @@ async function main(argv, io) {
 
 module.exports = {
   VERSION, parseYaml, YamlError, parseClient, validateClient, ValidationError, loadClientFile, loadClientDir,
-  findAccount, findResource, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, withKnownToolDirs, isPrivateIP,
+  findAccount, findResource, resolveCommand, tunnelKubeconfig, bastionForwardArgs, knownLocations, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, withKnownToolDirs, isPrivateIP,
   startSession, listSessions, endSession, readAudit, loadUiSessionKey, reachability, ssmTargets, summarizeDoctor, makeHealthRunner,
   doctor, formatReport, createUIHandler, startUI, saveFavorites, loadFavorites, main, UI_SCRIPT, UI_HTML,
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
