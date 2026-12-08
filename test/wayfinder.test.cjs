@@ -1831,3 +1831,15 @@ test("background doctor: a missing local tool shows as failing even when not sig
   assert.match(out["web-01"].summary, /^Session Manager plugin: not found \(and not signed in\)$/);
   assert.equal(out["web-01"].hint, "Install the AWS Session Manager plugin");
 });
+
+test("tools get the AWS CLI and Session Manager plugin folders on PATH when PATH lacks them (Windows)", { skip: process.platform !== "win32" }, () => {
+  const plugin = (p) => /SessionManagerPlugin/.test(p);
+  const env = w.withKnownToolDirs({ Path: "C:\\Windows\\system32" }, plugin);
+  assert.match(env.Path, /^C:\\Windows\\system32;.*SessionManagerPlugin\\bin$/);
+  assert.doesNotMatch(env.Path, /AWSCLIV2/);
+  // Already on PATH: unchanged. Not installed: unchanged.
+  const on = { Path: env.Path };
+  assert.equal(w.withKnownToolDirs(on, plugin), on);
+  const none = { Path: "C:\\x" };
+  assert.equal(w.withKnownToolDirs(none, () => false), none);
+});

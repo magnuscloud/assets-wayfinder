@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.25.1";
+const VERSION = "0.25.2";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -722,6 +722,27 @@ function lookPath(name) {
   return null;
 }
 
+// lookPath also finds the AWS CLI and the Session Manager plugin in their
+// install folders when PATH lacks them (a terminal opened before the
+// install keeps the old PATH). The AWS CLI itself finds the plugin only on
+// PATH, so add those folders to the PATH the tools get, after the
+// engineer's own entries.
+function withKnownToolDirs(env, exists = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } }) {
+  if (!IS_WINDOWS) return env;
+  const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH") || "PATH";
+  const dirs = String(env[key] || "").split(path.delimiter).filter(Boolean);
+  const add = [];
+  for (const name of ["aws", "session-manager-plugin"]) {
+    for (const p of knownLocations(name)) {
+      const d = path.dirname(p);
+      const known = (x) => x.replace(/[\\/]+$/, "").toLowerCase() === d.toLowerCase();
+      if (exists(p) && !dirs.some(known) && !add.some(known)) add.push(d);
+    }
+  }
+  return add.length ? { ...env, [key]: dirs.concat(add).join(path.delimiter) } : env;
+}
+const toolEnv = (overrides) => withKnownToolDirs(mergeEnv(process.env, overrides));
+
 // The real runner. run() resolves with { stdout, stderr, code } and rejects
 // only when the tool cannot be started.
 const systemRunner = {
@@ -731,7 +752,7 @@ const systemRunner = {
     if (!file) return Promise.reject(new Error(`${name} not found`));
     return new Promise((resolve, reject) => {
       childProcess.execFile(file, args, {
-        env: mergeEnv(process.env, envOverrides),
+        env: toolEnv(envOverrides),
         timeout: timeoutMs,
         maxBuffer: 16 * 1024 * 1024,
         windowsHide: true,
@@ -805,7 +826,7 @@ systemRunner.interactive = function interactive(envOverrides, name, args) {
   return new Promise((resolve, reject) => {
     const ignore = () => {};
     process.on("SIGINT", ignore);
-    const child = track(childProcess.spawn(file, args, { env: mergeEnv(process.env, { ...(browser ? { BROWSER: browser } : {}), ...envOverrides }), stdio: "inherit" }));
+    const child = track(childProcess.spawn(file, args, { env: toolEnv({ ...(browser ? { BROWSER: browser } : {}), ...envOverrides }), stdio: "inherit" }));
     child.on("error", (e) => { process.removeListener("SIGINT", ignore); reject(e); });
     child.on("close", (code) => { process.removeListener("SIGINT", ignore); resolve(code === null ? 1 : code); });
   });
@@ -815,7 +836,7 @@ systemRunner.interactive = function interactive(envOverrides, name, args) {
 systemRunner.background = function background(envOverrides, name, args) {
   const file = lookPath(name);
   if (!file) throw new Error(`${name} not found`);
-  const child = track(childProcess.spawn(file, args, { env: mergeEnv(process.env, envOverrides), stdio: "ignore", windowsHide: true }));
+  const child = track(childProcess.spawn(file, args, { env: toolEnv(envOverrides), stdio: "ignore", windowsHide: true }));
   child.on("error", () => {});
   return {
     stop() {
@@ -841,7 +862,7 @@ systemRunner.shell = function shell(envOverrides, label, choice = "auto", wslDis
   const extra = { ...plan.env, ...envOverrides };
   // WSL only receives the variables WSLENV names.
   if (plan.wsl) extra.WSLENV = wslenvFor(Object.keys(extra).filter((k) => extra[k] !== null && extra[k] !== undefined), process.env.WSLENV);
-  const env = mergeEnv(process.env, extra);
+  const env = toolEnv(extra);
   const file = plan.file;
   const args = plan.args;
   return new Promise((resolve, reject) => {
@@ -5928,7 +5949,7 @@ async function main(argv, io) {
 
 module.exports = {
   VERSION, parseYaml, YamlError, parseClient, validateClient, ValidationError, loadClientFile, loadClientDir,
-  findAccount, findResource, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, isPrivateIP,
+  findAccount, findResource, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, withKnownToolDirs, isPrivateIP,
   startSession, listSessions, endSession, readAudit, loadUiSessionKey, reachability, ssmTargets, summarizeDoctor, makeHealthRunner,
   doctor, formatReport, createUIHandler, startUI, saveFavorites, loadFavorites, main, UI_SCRIPT, UI_HTML,
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
