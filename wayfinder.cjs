@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.26.0";
+const VERSION = "0.26.1";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -2333,8 +2333,12 @@ async function discoverCloud(deps, client, account) {
   const taken = new Set(existing.map((r) => r.name));
   const push = (list, resource, detail, note) => {
     for (const k of Object.keys(resource)) if (resource[k] === undefined) delete resource[k];
-    const added = existing.some((r) => r.type === resource.type && ["resource_id", "instance", "endpoint", "cluster"].some((k) => resource[k] && r[k] === resource[k]));
-    resource.name = toResourceName(resource.name, taken);
+    // Azure resource IDs and host names ignore case (Azure may return the
+    // resource group in capitals), so compare them case-insensitively.
+    const same = (k, a, b) => k === "instance" || k === "cluster" ? a === b : String(a).toLowerCase() === String(b).toLowerCase();
+    const match = existing.find((r) => r.type === resource.type && ["resource_id", "instance", "endpoint", "cluster"].some((k) => resource[k] && r[k] && same(k, r[k], resource[k])));
+    const added = !!match;
+    resource.name = match ? match.name : toResourceName(resource.name, taken);
     list.push({ type: resource.type, name: resource.name, detail, note: note || "", added, resource: { ...resource, account: account.name } });
   };
   const last = (u) => String(u || "").split("/").pop();

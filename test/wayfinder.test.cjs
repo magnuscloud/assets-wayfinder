@@ -1,5 +1,5 @@
 "use strict";
-// Run with: node --test test/
+// Run with: node --test test/wayfinder.test.cjs
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -1945,4 +1945,19 @@ test("health: a missing kubectl fails only clusters; a jump VM's problem fails i
   assert.equal(h["aks-prod"].status, "fail");
   assert.match(h["billing-sql"].summary, /VM deallocated/);
   assert.equal(h["jump-win"].status, "pass");
+});
+
+test("discover azure: a VM Azure returns with its group in capitals is already added", async () => {
+  const home = multiHome();
+  const runner = cloudRunner([
+    ["az vm list", { stdout: JSON.stringify([{ name: "app-01", resourceGroup: "RG-APP",
+      id: "/subscriptions/0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0/resourceGroups/RG-APP/providers/Microsoft.Compute/virtualMachines/app-01",
+      storageProfile: { osDisk: { osType: "Linux" } } }]) }],
+    ["az aks list", { stdout: "[]" }], ["az postgres", { stdout: "[]" }], ["az mysql", { stdout: "[]" }], ["az sql", { stdout: "[]" }],
+  ]);
+  const c = w.loadClientDir(path.join(home, "clients"))[0];
+  const out = await w.discover({ home, runner }, c, c.accounts[0]);
+  assert.equal(out.servers.length, 1);
+  assert.equal(out.servers[0].added, true);
+  assert.equal(out.servers[0].name, "app-01");
 });
