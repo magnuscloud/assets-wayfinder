@@ -1818,3 +1818,16 @@ test("background doctor: a failing check is the resource's summary", () => {
   assert.deepEqual(out["web-01"], { status: "fail", summary: "SSM agent: ConnectionLost", hint: "Start the SSM agent" });
   assert.equal(Object.values(out).filter((x) => x.status === "pass").length, Object.keys(out).length - 1);
 });
+
+test("background doctor: a missing local tool shows as failing even when not signed in", () => {
+  const c = w.loadClientFile(EXAMPLE);
+  const a = c.accounts.find((x) => x.name === "acme-prod");
+  const out = w.summarizeDoctor({ results: [
+    { section: "Local tools", name: "Session Manager plugin", status: "fail", detail: "not found", hint: "Install the AWS Session Manager plugin" },
+    { section: "Sign-in", name: "Credentials", status: "fail", detail: "not signed in" },
+    { section: "EC2 web-01", name: "SSM agent", status: "skip", detail: "needs a working sign-in" },
+  ] }, c, a);
+  assert.equal(out["web-01"].status, "fail");
+  assert.match(out["web-01"].summary, /^Session Manager plugin: not found \(and not signed in\)$/);
+  assert.equal(out["web-01"].hint, "Install the AWS Session Manager plugin");
+});

@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.25.0";
+const VERSION = "0.25.1";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -3227,10 +3227,18 @@ function summarizeDoctor(report, client, account) {
   const shared = results.filter((x) => !own.has(x.section));
   const notSignedIn = results.some((x) => x.status === SKIP && /needs a working sign-in/.test(x.detail || ""));
   const signin = results.find((x) => x.section === SEC_SIGNIN && x.status === FAIL) || results.find((x) => /sign-?in/i.test(x.section) && x.status === FAIL);
+  // A missing local tool (such as the Session Manager plugin) breaks every
+  // connection whether or not the account is signed in, so it is not hidden
+  // behind "Not signed in".
+  const toolFail = results.find((x) => x.section === SEC_TOOLS && x.status === FAIL);
   const out = {};
   for (const r of resourcesIn(client, account.name)) {
     // The resource's own problems first, then shared ones (tools, network).
     const mine = results.filter((x) => x.section === sectionOf(r)).concat(shared);
+    if (notSignedIn && toolFail) {
+      out[r.name] = { status: FAIL, summary: `${toolFail.name}: ${toolFail.detail || FAIL} (and not signed in)`, hint: toolFail.hint || "" };
+      continue;
+    }
     if (notSignedIn) {
       out[r.name] = { status: "skip", summary: "Not signed in" + (signin && signin.detail ? ": " + signin.detail : "") };
       continue;
