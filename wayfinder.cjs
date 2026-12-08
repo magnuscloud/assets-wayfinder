@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.26.2";
+const VERSION = "0.26.3";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -921,9 +921,15 @@ systemRunner.interactive = function interactive(envOverrides, name, args) {
 // Starts a tool in the background (the kube tunnel). stop() ends it.
 systemRunner.background = function background(envOverrides, name, args) {
   const c = commandFor(name, args);
-  const child = track(childProcess.spawn(c.file, c.args, { env: toolEnv({ ...c.env, ...envOverrides }), stdio: "ignore", windowsHide: true, windowsVerbatimArguments: c.verbatim }));
+  const child = track(childProcess.spawn(c.file, c.args, { env: toolEnv({ ...c.env, ...envOverrides }), stdio: ["ignore", "pipe", "pipe"], windowsHide: true, windowsVerbatimArguments: c.verbatim }));
   child.on("error", () => {});
+  // Keep the end of what the tool prints, to explain a tunnel that fails.
+  let tail = "";
+  const keep = (b) => { tail = (tail + String(b)).slice(-4000); };
+  child.stdout.on("data", keep);
+  child.stderr.on("data", keep);
   return {
+    output() { return tail; },
     stop() {
       if (child.exitCode !== null) return;
       if (IS_WINDOWS) {
@@ -1749,6 +1755,13 @@ async function describeCluster(deps, env, res) {
   return { endpoint: res.endpoint || endpoint, ca: c.certificateAuthority.data, version: c.version };
 }
 
+// Says why a background tunnel did not open: the last lines the tunnel
+// tool printed (such as Azure Bastion still being set up), then doctor.
+function tunnelFailed(io, tunnel, account, res) {
+  const said = typeof tunnel.output === "function" ? String(tunnel.output() || "").trim().split(/\r?\n/).filter(Boolean).slice(-6) : [];
+  io.err(`The tunnel did not open.${said.length ? " The tunnel tool said:\n  " + said.join("\n  ") : ""}\nRun: node wayfinder.cjs doctor ${account.name} ${res.name}\n`);
+}
+
 function waitForPort(port, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolve) => {
@@ -1790,7 +1803,7 @@ async function kubeCommand(deps, io, opts, client, account, res) {
         "--parameters", `host=${cluster.endpoint},portNumber=443,localPortNumber=${port}`]);
       if (!await (deps.waitForPort || waitForPort)(port, 30000)) {
         tunnel.stop();
-        io.err(`The tunnel did not open. Run: node wayfinder.cjs doctor ${account.name} ${res.name}\n`);
+        tunnelFailed(io, tunnel, account, res);
         return 1;
       }
     }
@@ -2098,7 +2111,7 @@ async function kubeCloud(deps, io, opts, client, account, res) {
       tunnel = deps.runner.background(env, "az", bastionForwardArgs(account, vm, port, t.host, t.port));
       if (!await (deps.waitForPort || waitForPort)(port, 60000)) {
         tunnel.stop();
-        io.err(`The tunnel did not open. Run: node wayfinder.cjs doctor ${account.name} ${res.name}\n`);
+        tunnelFailed(io, tunnel, account, res);
         return 1;
       }
     }
@@ -2106,8 +2119,9 @@ async function kubeCloud(deps, io, opts, client, account, res) {
   const keep = res.type === "aks" ? ["AZURE_CONFIG_DIR", env.AZURE_CONFIG_DIR] : ["CLOUDSDK_CONFIG", env.CLOUDSDK_CONFIG];
   if (opts.print) {
     io.out(`Kubeconfig for ${res.cluster} written to:\n  ${file}\n\n`);
-    io.out(IS_WINDOWS ? `PowerShell:  $env:KUBECONFIG = "${file}"\n             $env:${keep[0]} = "${keep[1]}"\n`
-      : `Shell:  export KUBECONFIG="${file}" ${keep[0]}="${keep[1]}"\n`);
+    const ext = res.type === "aks" && env.AZURE_EXTENSION_DIR ? env.AZURE_EXTENSION_DIR : "";
+    io.out(IS_WINDOWS ? `PowerShell:  $env:KUBECONFIG = "${file}"\n             $env:${keep[0]} = "${keep[1]}"\n${ext ? `             $env:AZURE_EXTENSION_DIR = "${ext}"\n` : ""}`
+      : `Shell:  export KUBECONFIG="${file}" ${keep[0]}="${keep[1]}"${ext ? ` AZURE_EXTENSION_DIR="${ext}"` : ""}\n`);
     io.out(`(${keep[0]} makes kubectl sign in with this client's session.)\n`);
     if (vm) io.out("This cluster needs a tunnel; run without --print to open it.\n");
     return 0;
@@ -6074,6 +6088,8 @@ async function main(argv, io) {
       const all = [...found.servers, ...found.databases, ...found.clusters];
       const items = all.filter((i) => !i.added);
       io.out(`Found ${found.servers.length} servers, ${found.databases.length} databases and ${found.clusters.length} Kubernetes clusters in ${found.account}; ${items.length} not yet in your profile.\n`);
+      const known = all.filter((i) => i.added);
+      if (known.length) io.out(`Already in your profile: ${known.map((i) => i.name).join(", ")}\n`);
       for (const pr of found.problems) io.err(`  skipped ${pr}\n`);
       const notes = all.filter((i) => i.note);
       for (const i of notes) io.out(`  Note: ${i.name}: ${i.note}\n`);

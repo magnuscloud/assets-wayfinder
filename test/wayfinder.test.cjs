@@ -1970,3 +1970,23 @@ test("login azure --device-code: a failed sign-in says the code expired, not to 
   assert.equal(code, 1);
   assert.match(err, /code expired \(about 15 minutes\) or was not approved/);
 });
+
+test("kube aks bastion-forward: a tunnel that does not open shows what az said", async () => {
+  const home = multiHome();
+  const file = path.join(home, "state", "globex", "kube", "globex-azure-prod-aks-ops.yaml");
+  const runner = cloudRunner([["kubelogin convert-kubeconfig", {}]]);
+  const run = runner.run.bind(runner);
+  runner.run = async (env, name, args) => {
+    if (name === "az" && args[0] === "aks") {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, "clusters:\n- cluster:\n    server: https://aks-ops.privatelink.westeurope.azmk8s.io:443\n  name: c\n");
+      return { stdout: "", stderr: "", code: 0 };
+    }
+    return run(env, name, args);
+  };
+  const bg = runner.background.bind(runner);
+  runner.background = (env, name, args) => ({ ...bg(env, name, args), output: () => "WARNING: x\nKeyError: 'dnsName'\n" });
+  const { code, err } = await cli(["kube", "globex-azure-prod", "aks-ops", "--reason", "INC-5"], home, { runner, waitForPort: async () => false });
+  assert.equal(code, 1);
+  assert.match(err, /The tunnel did not open\. The tunnel tool said:\n  WARNING: x\n  KeyError: 'dnsName'/);
+});
