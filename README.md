@@ -1,4 +1,9 @@
-# Wayfinder
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/wayfinder-lockup-white.svg">
+    <img src="docs/brand/wayfinder-lockup.svg" alt="Wayfinder" height="56">
+  </picture>
+</h1>
 
 Private, keyless access to client cloud resources.
 
@@ -683,6 +688,7 @@ examples/globex-multicloud.yaml   sample Azure and Google Cloud client profile
 docs/INSTALL-OFFLINE.md       install guide for locked-down Windows laptops
 docs/SECURITY.md              security note for client security teams
 docs/*.png                    screenshots used in this README
+docs/brand/                   logo, wordmark, icons and brand usage note
 test/wayfinder.test.cjs       tests (node:test)
 .github/workflows/ci.yml      tests on Windows and Linux, Node 18 and 22
 .github/workflows/release.yml release on v* tags

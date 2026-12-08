@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.26.3";
+const VERSION = "0.27.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -3220,6 +3220,9 @@ function createUIHandler(opts) {
           return send(res, 200, UI_HTML, "text/html; charset=utf-8");
         case "GET /app.css":
           return send(res, 200, UI_CSS, "text/css; charset=utf-8");
+        case "GET /favicon.svg":
+        case "GET /favicon.ico":
+          return send(res, 200, BRAND_ICON_SVG, "image/svg+xml");
         case "GET /app.js":
           return send(res, 200, UI_SCRIPT, "text/javascript; charset=utf-8");
         case "GET /api/clients": {
@@ -3526,18 +3529,22 @@ function openBrowser(url) {
 // 7. Local web UI page
 // ---------------------------------------------------------------------------
 
+// Brand icon (docs/brand/wayfinder-icon.svg): served as the UI's favicon.
+const BRAND_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Wayfinder"><rect width="64" height="64" rx="15" fill="#0F3D3E"/><path d="M17.5 27.8 23.5 44 32 27.5 40.5 44 49 21" fill="none" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="15" cy="21" r="4.5" fill="none" stroke="#FFFFFF" stroke-width="3.5"/><circle cx="49" cy="21" r="5.5" fill="#34D399"/></svg>`;
+
 const UI_HTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Wayfinder</title>
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
 <link rel="stylesheet" href="app.css">
 <script src="app.js" defer></script>
 </head>
 <body>
 <header class="topbar">
-  <div class="brand"><span class="mark" aria-hidden="true">&#9670;</span> Wayfinder <span id="version" class="version"></span></div>
+  <div class="brand"><svg class="logo-icon" width="32" height="22" viewBox="7 13 50 34" aria-hidden="true"><path d="M17.5 27.8 23.5 44 32 27.5 40.5 44 49 21" fill="none" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="15" cy="21" r="4.5" fill="none" stroke="#FFFFFF" stroke-width="3.5"/><circle cx="49" cy="21" r="5.5" fill="#34D399"/></svg><svg class="logo-word" height="12" viewBox="49 -1490 15086 1490" role="img" aria-label="Wayfinder"><path fill="#FFFFFF" d="M449 0 49 -1490H382L555 -757Q578 -654 597.5 -537.0Q617 -420 635 -305Q655 -420 676.0 -537.0Q697 -654 722 -757L904 -1490H1221L1402 -757Q1427 -655 1448.0 -539.0Q1469 -423 1489 -309Q1507 -423 1526.5 -539.0Q1546 -655 1569 -757L1742 -1490H2076L1675 0H1327L1129 -762Q1109 -843 1093.0 -932.5Q1077 -1022 1061 -1118Q1047 -1025 1032.0 -935.5Q1017 -846 995 -762L798 0Z M2501.6 0 3010.6 -1490H3410.6L3932.6 0H3593.6L3478.6 -346H2949.6L2838.6 0ZM3025.6 -585H3399.6L3354.6 -719Q3318.6 -833 3282.6 -966.0Q3246.6 -1099 3207.6 -1251Q3170.6 -1097 3136.6 -964.0Q3102.6 -831 3068.6 -719Z M4910.3 0V-560L4358.3 -1490H4715.3L4967.3 -1026Q4995.3 -975 5018.8 -925.5Q5042.3 -876 5064.3 -818Q5085.3 -877 5107.8 -926.5Q5130.3 -976 5157.3 -1026L5401.3 -1490H5757.3L5214.3 -560V0Z M6269.0 0V-1490H7249.0V-1237H6574.0V-821H7183.0V-572H6574.0V0Z M8103.7 -1490V0H7798.7V-1490Z M8701.4 0V-1490H9041.4L9512.4 -736Q9556.4 -663 9603.4 -575.5Q9650.4 -488 9699.4 -371Q9691.4 -481 9685.9 -591.5Q9680.4 -702 9680.4 -775V-1490H9992.4V0H9651.4L9223.4 -684Q9182.4 -751 9147.4 -814.0Q9112.4 -877 9075.9 -948.5Q9039.4 -1020 8993.4 -1113Q9001.4 -978 9007.4 -864.5Q9013.4 -751 9013.4 -685V0Z M11114.0 0H10590.0V-1490H11119.0Q11343.0 -1490 11504.5 -1400.5Q11666.0 -1311 11753.0 -1144.5Q11840.0 -978 11840.0 -746Q11840.0 -513 11753.0 -346.0Q11666.0 -179 11503.0 -89.5Q11340.0 0 11114.0 0ZM10895.0 -263H11099.0Q11314.0 -263 11425.0 -379.0Q11536.0 -495 11536.0 -746Q11536.0 -996 11425.5 -1111.5Q11315.0 -1227 11101.0 -1227H10895.0Z M12396.7 0V-1490H13393.7V-1237H12701.7V-877H13341.7V-628H12701.7V-253H13395.7V0Z M13968.4 0V-1490H14549.4Q14803.4 -1490 14942.9 -1357.5Q15082.4 -1225 15082.4 -1005Q15082.4 -852 15014.4 -743.5Q14946.4 -635 14818.4 -581L15135.4 0H14797.4L14513.4 -532H14273.4V0ZM14273.4 -779H14493.4Q14767.4 -779 14767.4 -1005Q14767.4 -1118 14699.9 -1178.0Q14632.4 -1238 14492.4 -1238H14273.4Z"/></svg><span id="version" class="version"></span></div>
   <label class="client-pick"><span class="sr">Client</span><select id="client"></select></label>
   <label class="account"><span class="sr">Account</span><select id="account"></select></label>
   <input id="search" type="search" placeholder="Search resources" aria-label="Search resources">
@@ -3604,11 +3611,12 @@ const UI_CSS = `
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); }
 .sr { position: absolute; left: -9999px; }
-.topbar { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: #1d2330; color: #fff; }
-.brand { font-weight: 600; font-size: 16px; white-space: nowrap; }
-.mark { color: #f2b84b; }
+.topbar { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: #0f3d3e; color: #fff; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 16px; white-space: nowrap; }
+.brand svg { display: block; flex: none; }
+.logo-word { width: auto; }
 .version { font-weight: 400; font-size: 12px; color: #aab3c5; margin-left: 4px; }
-.topbar select, .topbar input { height: 32px; border-radius: 6px; border: 1px solid #3a4356; background: #2a3242; color: #fff; padding: 0 10px; font: inherit; }
+.topbar select, .topbar input { height: 32px; border-radius: 6px; border: 1px solid #2f6a6b; background: #165152; color: #fff; padding: 0 10px; font: inherit; }
 .topbar select { min-width: 260px; }
 .topbar #client { min-width: 170px; max-width: 220px; }
 .topbar input { flex: 1; max-width: 420px; }

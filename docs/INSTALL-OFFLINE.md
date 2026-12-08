@@ -77,6 +77,21 @@ script, not a PowerShell script. If the laptop's application control blocks
 `node.exe`, ask the desktop team to allow the signed Node.js binary; nothing
 else from Wayfinder needs an exception.
 
+### Optional: a desktop shortcut with the Wayfinder icon
+
+`wayfinder.ico` is in the zip under `docs\brand\`. This makes a "Wayfinder"
+shortcut on your desktop that starts the UI (no admin needed):
+
+```powershell
+Copy-Item .\docs\brand\wayfinder.ico "$HOME\wayfinder\"
+$s = (New-Object -ComObject WScript.Shell).CreateShortcut("$HOME\Desktop\Wayfinder.lnk")
+$s.TargetPath = "$env:LOCALAPPDATA\Programs\node\node.exe"
+$s.Arguments = "wayfinder.cjs ui"
+$s.WorkingDirectory = "$HOME\wayfinder"
+$s.IconLocation = "$HOME\wayfinder\wayfinder.ico"
+$s.Save()
+```
+
 ## 4. Cloud tools without admin rights
 
 Put single-file tools (`kubectl.exe`, `kubelogin.exe`) in one folder you own,
