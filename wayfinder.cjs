@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.25.2";
+const VERSION = "0.25.3";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -843,7 +843,9 @@ systemRunner.background = function background(envOverrides, name, args) {
       if (child.exitCode !== null) return;
       if (IS_WINDOWS) {
         // End the whole tree: the AWS CLI starts session-manager-plugin.
-        childProcess.spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).on("error", () => {});
+        // Wait for taskkill: Wayfinder exits right after leaving the kube
+        // shell, and a taskkill still running then left the tunnel open.
+        childProcess.spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
       } else {
         child.kill();
       }
