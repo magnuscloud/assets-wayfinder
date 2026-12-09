@@ -145,8 +145,8 @@ repository; nothing else is needed.
 
 ```powershell
 cd $HOME
-git clone https://github.com/magnuscloud/assets-wayfinder.git
-cd assets-wayfinder
+git clone https://github.com/magnuscloud/wayfinder.git
+cd wayfinder
 node wayfinder.cjs version
 ```
 
@@ -486,7 +486,7 @@ node wayfinder.cjs kube acme-prod eks-main --shell cmd   # just this once
   in the tab cannot change it) and production tabs are red.
   Kubernetes shells show the cluster in the prompt, white on red for
   production and cyan otherwise. `kube_prompt` picks the style:
-  `short` (default) is `[gspp-eks] assets-wayfinder$` (the cluster and the
+  `short` (default) is `[gspp-eks] wayfinder$` (the cluster and the
   current folder's name), `full` puts `[gspp-eks]` in front of your own
   prompt, and `off` leaves your prompt alone (the title still says it).
   Set it under Settings, Terminal, or with
