@@ -29,6 +29,7 @@ The SVG files are the masters. Make any other size from them.
 | Arrival green | `#34D399` | The end dot on dark backgrounds. Too light for text on white |
 | Emerald | `#10B981` | The end dot on light backgrounds |
 | Deep green | `#047857` | Green text or lines on white backgrounds |
+| Pine teal | `#0F6E6F` | UI accent: primary buttons, links, selected items, focus rings (6:1 with white) |
 | White | `#FFFFFF` | Route and wordmark on dark backgrounds |
 
 ## Rules
@@ -39,3 +40,6 @@ The SVG files are the masters. Make any other size from them.
 - The end dot is always green. Do not recolor, stretch, rotate, outline or
   add effects to the symbol, and do not retype the wordmark in another font.
 - In running text, write the name as "Wayfinder", the same as the logo.
+
+In the UI, red (`#D13438`) stays reserved for production and errors, and
+amber (`#C27C0E`) for warnings, so they never blend with the brand colors.
