@@ -2081,3 +2081,125 @@ test("doctor oci: CLI, sign-in hosts and session", async () => {
   assert.match(out, /identity\.us-ashburn-1\.oci\.oraclecloud\.com/);
   assert.match(out, /\[PASS\] Credentials: signed in as tenancy globexcorp/);
 });
+
+// ---------- Starter export and import ----------
+
+function twoClientHome() {
+  const home = cliHome();
+  fs.copyFileSync(MULTI, path.join(home, "clients", "globex.yaml"));
+  w.saveSettings(home, { environments: [{ name: "dev" }, { name: "qa" }, { name: "prod", prod: true }] });
+  return home;
+}
+
+test("starter: export holds whole profiles and environments, round-trips into a new home", () => {
+  const from = twoClientHome();
+  const data = w.exportStarter(from);
+  assert.equal(data.kind, w.STARTER_KIND);
+  assert.deepEqual(data.clients.map((c) => c.client), ["acme", "globex"]);
+  assert.ok(data.clients[0].accounts.length >= 2 && data.clients[0].resources.length >= 1);
+  assert.ok(data.environments.some((e) => e.name === "qa"));
+  assert.deepEqual(w.exportStarter(from, ["acme"], { environments: false }).clients.map((c) => c.client), ["acme"]);
+  assert.equal(w.exportStarter(from, ["acme"], { environments: false }).environments, undefined);
+  assert.throws(() => w.exportStarter(from, ["nope"]), /no client named "nope"/);
+
+  const to = tmp();
+  const parsed = w.parseStarter(JSON.stringify(data));
+  const pv = w.previewStarter(to, parsed);
+  assert.deepEqual(pv.clients.map((c) => c.status), ["new", "new"]);
+  assert.deepEqual(pv.environments.map((e) => e.name), ["qa"]);
+  const out = w.importStarter(to, parsed);
+  assert.deepEqual(out.results.map((r) => r.action), ["added", "added"]);
+  assert.deepEqual(out.environments, ["qa"]);
+  for (const n of ["acme", "globex"]) {
+    assert.equal(fs.readFileSync(path.join(to, "clients", n + ".yaml"), "utf8"), w.clientToYaml(w.loadClientFile(path.join(from, "clients", n + ".yaml"))));
+  }
+  // Imported clients are plain local files: editable like any other.
+  const acme = w.loadClientFile(path.join(to, "clients", "acme.yaml"));
+  w.saveClientProfile(path.join(to, "clients"), { ...JSON.parse(JSON.stringify(acme)), accounts: acme.accounts.map((a) => ({ ...a, env: "dev" })) }, "acme");
+  assert.ok(w.loadClientFile(path.join(to, "clients", "acme.yaml")).accounts.every((a) => a.env === "dev"));
+});
+
+test("starter: existing clients are skipped unless replace; clashes and bad clients fail alone", () => {
+  const from = twoClientHome();
+  const data = w.exportStarter(from, [], { environments: false });
+  const to = cliHome(); // already has acme
+  let parsed = w.parseStarter(JSON.stringify(data));
+  assert.deepEqual(w.previewStarter(to, parsed).clients.map((c) => c.status), ["exists", "new"]);
+  let out = w.importStarter(to, parsed);
+  assert.deepEqual(out.results.map((r) => r.action), ["skipped", "added"]);
+  out = w.importStarter(to, parsed, { only: ["acme"], replace: true });
+  assert.deepEqual(out.results.map((r) => r.action), ["replaced", "skipped"]);
+
+  const bad = JSON.parse(JSON.stringify(data));
+  bad.clients[1].client = "other";
+  bad.clients.push({ version: 1, client: "Bad Name", accounts: [] });
+  const fresh = cliHome();
+  fs.renameSync(path.join(fresh, "clients", "acme.yaml"), path.join(fresh, "clients", "mine.yaml"));
+  fs.writeFileSync(path.join(fresh, "clients", "mine.yaml"), fs.readFileSync(path.join(fresh, "clients", "mine.yaml"), "utf8").replace("client: acme", "client: mine"));
+  parsed = w.parseStarter(JSON.stringify(bad));
+  const pv = w.previewStarter(fresh, parsed);
+  assert.equal(pv.clients[0].status, "clash");
+  assert.match(pv.clients[0].error, /already used by your client mine/);
+  assert.equal(pv.clients[1].status, "new");
+  assert.equal(pv.clients[2].status, "invalid");
+  out = w.importStarter(fresh, parsed);
+  assert.deepEqual(out.results.map((r) => r.action), ["failed", "added", "failed"]);
+});
+
+test("starter: parse accepts a single client file and rejects other files", () => {
+  assert.equal(w.parseStarter(fs.readFileSync(EXAMPLE, "utf8")).clients[0].client, "acme");
+  assert.throws(() => w.parseStarter(""), /empty/);
+  assert.throws(() => w.parseStarter('{"hello": 1}'), /not a Wayfinder starter/);
+  assert.throws(() => w.parseStarter(JSON.stringify({ kind: w.STARTER_KIND, version: 2, clients: [{}] })), /version 2/);
+  assert.throws(() => w.parseStarter(JSON.stringify({ kind: w.STARTER_KIND, version: 1, clients: [] })), /no clients/);
+});
+
+test("starter: CLI export and import", async () => {
+  const from = twoClientHome();
+  const file = path.join(tmp(), "team.json");
+  let r = await cli(["export", "acme", "--out", file], from);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /1 client\(s\): acme/);
+  const to = tmp();
+  r = await cli(["import", file], to);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /acme: added/);
+  r = await cli(["import", file], to);
+  assert.match(r.out, /acme: skipped/);
+  r = await cli(["import", file, "--replace"], to);
+  assert.match(r.out, /acme: replaced/);
+  r = await cli(["import", file, "nope"], to);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /no client named "nope"/);
+});
+
+test("starter: UI export, preview and import", async () => {
+  const from = twoClientHome();
+  const handler = w.createUIHandler({ port: 9000, token: TOKEN, home: from, version: "test", deps: { home: from, runner: healthy(), net: fakeNet(), getenv: () => undefined } });
+  const server = http.createServer(handler);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const got = await new Promise((resolve, reject) => {
+    http.get({ host: "127.0.0.1", port: server.address().port, path: "/api/export?clients=globex&environments=0",
+      headers: { Host: "127.0.0.1:9000", Cookie: `wayfinder_session=${TOKEN}` } }, (res) => {
+      let d = "";
+      res.on("data", (c) => { d += c; });
+      res.on("end", () => resolve({ status: res.statusCode, disp: res.headers["content-disposition"], body: d }));
+    }).on("error", reject);
+  });
+  server.close();
+  assert.equal(got.status, 200);
+  assert.match(got.disp, /attachment; filename="wayfinder-starter-\d{4}-\d\d-\d\d\.json"/);
+  const text = got.body;
+  const to = cliHome();
+  let r = await api2(to, "POST", "/api/import/preview", { text });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.clients[0].client, "globex");
+  assert.equal(r.body.clients[0].status, "new");
+  r = await api2(to, "POST", "/api/import", { text, only: ["globex"], replace: true });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.results.map((x) => x.action), ["added"]);
+  r = await api2(to, "GET", "/api/clients");
+  assert.deepEqual(r.body.clients.map((c) => c.client).sort(), ["acme", "globex"]);
+  r = await api2(to, "POST", "/api/import/preview", { text: "nonsense" });
+  assert.equal(r.status, 400);
+});

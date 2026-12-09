@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.30.0";
+const VERSION = "0.31.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -670,6 +670,125 @@ function parseClientText(text) {
   const t = String(text || "").trim();
   if (!t) throw new Error("the file is empty");
   return t.startsWith("{") ? JSON.parse(t) : parseYaml(t);
+}
+
+// ---------------------------------------------------------------------------
+// 2b. Starter configuration export and import
+//
+// A lead exports a set of client profiles (sign-in, accounts and resources)
+// and optionally the environment list into one file. Engineers import it
+// once; the profiles become their own files in <home>/clients/, to change as
+// they like. Nothing stays linked to the file. Client profiles hold no
+// secrets (pasted STS keys and sign-in tokens live under <home>/state/), so
+// none are exported.
+// ---------------------------------------------------------------------------
+
+const STARTER_KIND = "wayfinder-starter";
+const MAX_IMPORT_BYTES = 2 * 1024 * 1024;
+
+// A client as its file would hold it: the same keys clientToYaml writes.
+const plainClient = (c) => parseYaml(clientToYaml(c));
+
+/**
+ * Builds the starter file for the named clients (all when names is empty).
+ * Throws when a named client does not exist.
+ */
+function exportStarter(home, names = [], { environments = true } = {}) {
+  const { clients } = loadClientDirLenient(path.join(home, "clients"));
+  const want = names.filter(Boolean);
+  for (const n of want) if (!clients.some((c) => c.client === n)) throw new Error(`no client named "${n}"`);
+  const picked = want.length ? clients.filter((c) => want.includes(c.client)) : clients;
+  if (!picked.length) throw new Error("there are no client profiles to export");
+  const out = { kind: STARTER_KIND, version: 1, exported: new Date().toISOString(), wayfinder: VERSION, clients: picked.map(plainClient) };
+  if (environments) out.environments = loadSettings(home).environments;
+  return out;
+}
+
+const starterFileName = (date = new Date()) => `wayfinder-starter-${date.toISOString().slice(0, 10)}.json`;
+
+/**
+ * Reads an import: a starter file, or a single client profile (YAML or
+ * JSON) as before. Resolves to { clients: [raw], environments? }.
+ */
+function parseStarter(text) {
+  const t = String(text || "").trim();
+  if (!t) throw new Error("the file is empty");
+  if (Buffer.byteLength(t) > MAX_IMPORT_BYTES) throw new Error("the file is too large (over 2 MB)");
+  let data;
+  try { data = t.startsWith("{") ? JSON.parse(t) : parseYaml(t); } catch (e) { throw new Error(`could not read the file: ${e.message}`); }
+  if (isObj(data) && data.kind === STARTER_KIND) {
+    if (data.version !== 1) throw new Error(`this starter file is version ${JSON.stringify(data.version)}; this Wayfinder reads version 1. Update Wayfinder.`);
+    if (!Array.isArray(data.clients) || !data.clients.length) throw new Error("the starter file has no clients");
+    const out = { clients: data.clients };
+    if (data.environments !== undefined) out.environments = checkEnvironments(data.environments);
+    return out;
+  }
+  if (isObj(data) && (data.client !== undefined || data.accounts !== undefined)) return { clients: [data] };
+  throw new Error("this is not a Wayfinder starter file or client profile");
+}
+
+/**
+ * Says what importing would do, client by client: new, exists (would
+ * replace yours) or an error that stops that client. Also lists the
+ * environments the file would add.
+ */
+function previewStarter(home, parsed) {
+  const { clients: mine } = loadClientDirLenient(path.join(home, "clients"));
+  const seen = new Map();
+  const items = parsed.clients.map((raw, i) => {
+    let c;
+    try {
+      const data = cleanClientInput(raw);
+      if (isObj(data) && data.resources === undefined) data.resources = [];
+      c = validateClient(data);
+    } catch (e) {
+      const name = isObj(raw) && typeof raw.client === "string" ? raw.client : `client ${i + 1}`;
+      return { client: name, status: "invalid", error: (e.problems ? e.problems.join("; ") : e.message) };
+    }
+    const base = { client: c.client, accounts: c.accounts.length, resources: c.resources.length, clouds: [...new Set(c.accounts.map(cloudOf))] };
+    if (seen.has(c.client)) return { ...base, status: "invalid", error: "this client is in the file twice" };
+    for (const a of c.accounts) {
+      const other = mine.find((o) => o.client !== c.client && o.accounts.some((x) => x.name === a.name));
+      if (other) return { ...base, status: "clash", error: `account "${a.name}" is already used by your client ${other.client}` };
+      const twin = [...seen.entries()].find(([, accts]) => accts.includes(a.name));
+      if (twin) return { ...base, status: "invalid", error: `account "${a.name}" is also in client ${twin[0]} in this file` };
+    }
+    seen.set(c.client, c.accounts.map((a) => a.name));
+    return { ...base, status: mine.some((o) => o.client === c.client) ? "exists" : "new" };
+  });
+  const have = new Set(loadSettings(home).environments.map((e) => e.name));
+  const environments = (parsed.environments || []).filter((e) => !have.has(e.name));
+  return { clients: items, environments };
+}
+
+/**
+ * Imports the chosen clients. only: client names to import (default: every
+ * new one, and existing ones when replace is true). replace: overwrite
+ * your own profile of the same name. environments: add the file's
+ * environments you don't have yet. Each client succeeds or fails alone.
+ */
+function importStarter(home, parsed, { only, replace = false, environments = true } = {}) {
+  const dir = path.join(home, "clients");
+  const preview = previewStarter(home, parsed);
+  const results = [];
+  parsed.clients.forEach((raw, i) => {
+    const p = preview.clients[i];
+    if (only && !only.includes(p.client)) return results.push({ client: p.client, action: "skipped" });
+    if (p.status === "invalid" || p.status === "clash") return results.push({ client: p.client, action: "failed", error: p.error });
+    if (p.status === "exists" && !replace) return results.push({ client: p.client, action: "skipped", error: "you already have this client" });
+    try {
+      saveClientProfile(dir, raw, p.status === "exists" ? p.client : undefined);
+      results.push({ client: p.client, action: p.status === "exists" ? "replaced" : "added" });
+    } catch (e) {
+      results.push({ client: p.client, action: "failed", error: e.message });
+    }
+  });
+  let envsAdded = [];
+  if (environments && preview.environments.length) {
+    saveSettings(home, { environments: [...loadSettings(home).environments, ...preview.environments] });
+    envsAdded = preview.environments.map((e) => e.name);
+  }
+  return { results, environments: envsAdded };
 }
 
 // ---------------------------------------------------------------------------
@@ -3265,7 +3384,7 @@ function createUIHandler(opts) {
   const json = (res, code, v) => send(res, code, JSON.stringify(v), "application/json; charset=utf-8");
   const text = (res, code, msg) => send(res, code, msg + "\n", "text/plain; charset=utf-8");
 
-  function readJSON(req) {
+  function readJSON(req, limit = 64 * 1024) {
     return new Promise((resolve, reject) => {
       if (!String(req.headers["content-type"] || "").startsWith("application/json")) {
         return reject(new Error("Content-Type must be application/json"));
@@ -3274,7 +3393,7 @@ function createUIHandler(opts) {
       const chunks = [];
       req.on("data", (c) => {
         size += c.length;
-        if (size > 64 * 1024) {
+        if (size > limit) {
           reject(new Error("request too large"));
           req.destroy();
         } else {
@@ -3396,6 +3515,25 @@ function createUIHandler(opts) {
           if (health.state.running) return json(res, 200, { started: false, message: "Doctor is already running" });
           health.run(want ? (c) => c.client === want : null).catch(() => {});
           return json(res, 200, { started: true, message: "Running doctor for " + (want || "all clients") + " in the background" });
+        }
+        case "GET /api/export": {
+          const names = (url.searchParams.get("clients") || "").split(",").map((x) => x.trim()).filter(Boolean);
+          let out;
+          try { out = exportStarter(opts.home, names, { environments: url.searchParams.get("environments") !== "0" }); } catch (e) { return json(res, 400, { error: e.message }); }
+          res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "application/json; charset=utf-8",
+            "Content-Disposition": `attachment; filename="${starterFileName()}"` });
+          return res.end(JSON.stringify(out, null, 2) + "\n");
+        }
+        case "POST /api/import/preview":
+        case "POST /api/import": {
+          let body;
+          try { body = await readJSON(req, MAX_IMPORT_BYTES + 64 * 1024); } catch (e) { return json(res, 400, { error: e.message }); }
+          if (!isObj(body)) return json(res, 400, { error: "invalid request" });
+          let parsed;
+          try { parsed = parseStarter(body.text); } catch (e) { return json(res, 400, { error: e.message }); }
+          if (route === "POST /api/import/preview") return json(res, 200, previewStarter(opts.home, parsed));
+          const only = Array.isArray(body.only) ? body.only.map(String) : undefined;
+          return json(res, 200, importStarter(opts.home, parsed, { only, replace: body.replace === true, environments: body.environments !== false }));
         }
         case "PUT /api/client":
         case "POST /api/client/import":
@@ -3788,6 +3926,10 @@ h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: v
 .disc h4 { margin: 0; padding: 8px 12px; background: var(--bg); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
 .disc label { display: grid; grid-template-columns: 22px 170px 1fr auto; gap: 8px; align-items: center; padding: 7px 12px; border-top: 1px solid var(--line); font-size: 13px; }
 .disc label.added { color: var(--muted); }
+.import-list label { grid-template-columns: 22px 150px 1fr minmax(0, 260px); }
+.import-list .note.bad { color: var(--bad, #b42318); }
+.import-list .note.warn { color: #9a6700; }
+.import-list .note.ok { color: var(--accent); }
 .disc .mono { font-family: Consolas, "SF Mono", monospace; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .disc .note { font-size: 11px; color: var(--warn); }
 .toolbar { display: flex; gap: 8px; margin-bottom: 16px; }
@@ -4348,7 +4490,7 @@ function uiBrowserApp() {
       el("p", null, "A client profile says which of a client's AWS accounts, Azure subscriptions and Google Cloud projects you work in, how you sign in, and which servers, databases and Kubernetes clusters you connect to. Add one here, or import the file your client's platform team gave you."),
       el("div", { class: "toolbar" },
         el("button", { class: "btn primary", onclick: () => editClient(null) }, "Add client"),
-        el("button", { class: "btn", onclick: importClient }, "Import file"))));
+        el("button", { class: "btn", onclick: importClient }, "Import file or starter"))));
   }
 
   async function renderTerminal() {
@@ -4712,7 +4854,8 @@ function uiBrowserApp() {
     const groups = $("groups");
     groups.replaceChildren(el("div", { class: "toolbar" },
       el("button", { class: "btn primary", onclick: () => editClient(null) }, "Add client"),
-      el("button", { class: "btn", onclick: importClient }, "Import file")));
+      el("button", { class: "btn", onclick: importClient }, "Import"),
+      el("button", { class: "btn", onclick: exportClients }, "Export")));
     if (state.problems.length) {
       groups.append(el("div", { class: "error" }, "Some client files could not be read:\n" +
         state.problems.map((p) => p.file + ": " + p.error.replace(/^[^:]*: /, "")).join("\n")));
@@ -5457,41 +5600,114 @@ function uiBrowserApp() {
     });
   }
 
+  // Import: a starter file someone exported, or one client profile. The
+  // first step reads the file; the second shows what it holds and lets the
+  // engineer pick. Imported clients become their own files.
   function importClient() {
     if (state.demo) return toast("Sample data can't be edited. Exit the sample demo to manage your own clients.");
+    modal({
+      title: "Import clients",
+      text: "Choose a starter file a colleague exported from Wayfinder (wayfinder-starter-....json), or a single client profile (YAML or JSON). You can also paste its contents. Imported clients become your own: change them as you like afterwards.",
+      area: true, placeholder: "{ \"kind\": \"wayfinder-starter\", ... }  or  version: 1\nclient: acme\n...", okLabel: "Next",
+      onOk: async (text) => {
+        if (!text.trim()) throw new Error("Choose a file or paste its contents.");
+        const preview = await api("/api/import/preview", { method: "POST", body: { text } });
+        setTimeout(() => showImportPreview(text, preview), 0);
+      },
+    });
     const file = $("modal-file");
     file.value = "";
+    file.accept = ".json,.yaml,.yml";
     file.hidden = false;
     file.onchange = () => {
       const f = file.files[0];
       if (!f) return;
-      if (f.size > 60000) { $("modal-area").value = "That file is too large to be a client profile."; return; }
+      if (f.size > 2 * 1024 * 1024) { $("modal-area").value = ""; $("modal-error").textContent = "That file is too large (over 2 MB)."; $("modal-error").hidden = false; return; }
       const reader = new FileReader();
       reader.onload = () => { $("modal-area").value = String(reader.result); };
       reader.readAsText(f);
     };
-    const send = async (text, replace) => {
-      const out = await api("/api/client/import", { method: "POST", body: { text, replace } });
-      toast("Imported client " + out.client + ".");
-      await load();
-      state.view = "clients";
-      render();
-    };
-    let confirmReplace = false;
+  }
+
+  function showImportPreview(text, preview) {
+    const box = el("div", { class: "disc import-list" });
+    const picks = [];
+    const label = { new: "new", exists: "replaces your client of this name", clash: "", invalid: "" };
+    box.append(el("h4", null, "Clients (" + preview.clients.length + ")"));
+    for (const c of preview.clients) {
+      const bad = c.status === "invalid" || c.status === "clash";
+      const cb = el("input", { type: "checkbox", disabled: bad });
+      cb.checked = c.status === "new";
+      if (!bad) picks.push({ cb, c });
+      const what = bad ? "" : c.accounts + " account" + (c.accounts === 1 ? "" : "s") + ", " + c.resources + " resource" + (c.resources === 1 ? "" : "s") +
+        (c.clouds && c.clouds.length ? " (" + c.clouds.map((x) => CLOUD_LABEL[x] || x).join(", ") + ")" : "");
+      box.append(el("label", { class: bad ? "added" : "" }, cb, el("span", null, c.client), el("span", { class: "mono" }, what),
+        el("span", { class: "note" + (bad ? " bad" : c.status === "exists" ? " warn" : " ok") }, bad ? c.error : label[c.status])));
+    }
+    let envCb = null;
+    if (preview.environments.length) {
+      envCb = el("input", { type: "checkbox" });
+      envCb.checked = true;
+      box.append(el("h4", null, "Environments"),
+        el("label", null, envCb, el("span", null, "Add " + preview.environments.length), el("span", { class: "mono" },
+          preview.environments.map((e) => e.name + (e.prod ? " (production)" : "")).join(", ")), el("span", { class: "note" }, "yours are kept")));
+    }
     modal({
-      title: "Import a client profile",
-      text: "Choose the YAML or JSON file from the client's platform team, or paste its contents.",
-      area: true, placeholder: "version: 1\nclient: acme\n...", okLabel: "Import",
-      onOk: async (text) => {
-        try {
-          await send(text, false);
-        } catch (e) {
-          if (!/already exists/.test(e.message)) throw e;
-          if (!confirmReplace) throw new Error(e.message + ". Click Import again to replace it.");
-          await send(text, true);
-        } finally {
-          confirmReplace = true;
-        }
+      title: "Import clients", wide: true, body: box, okLabel: "Import selected",
+      text: "Tick what to import. Existing clients are only replaced if you tick them. Sign-ins are not part of the file: sign in after importing.",
+      onOk: async () => {
+        const chosen = picks.filter((p) => p.cb.checked).map((p) => p.c.client);
+        if (!chosen.length && !(envCb && envCb.checked)) throw new Error("Nothing is ticked.");
+        const out = await api("/api/import", { method: "POST", body: { text, only: chosen, replace: true, environments: !!(envCb && envCb.checked) } });
+        const done = out.results.filter((r) => r.action === "added" || r.action === "replaced");
+        const failed = out.results.filter((r) => r.action === "failed");
+        const parts = [];
+        if (done.length) parts.push("Imported " + done.map((r) => r.client + (r.action === "replaced" ? " (replaced)" : "")).join(", ") + ".");
+        if (out.environments.length) parts.push("Added environments " + out.environments.join(", ") + ".");
+        if (failed.length) parts.push("Not imported: " + failed.map((r) => r.client + " (" + r.error + ")").join("; ") + ".");
+        toast(parts.join(" ") || "Nothing imported.", failed.length > 0);
+        await load();
+        state.view = "clients";
+        render();
+      },
+    });
+  }
+
+  // Export: one file with the chosen clients' profiles (and environments)
+  // to share with other engineers as a starting point.
+  function exportClients() {
+    if (state.demo) return toast("Sample demo: export works with your own clients.");
+    if (!state.clients.length) return toast("There are no clients to export yet.", true);
+    const box = el("div", { class: "disc import-list" });
+    box.append(el("h4", null, "Clients"));
+    const picks = state.clients.map((c) => {
+      const cb = el("input", { type: "checkbox" });
+      cb.checked = true;
+      box.append(el("label", null, cb, el("span", null, c.client),
+        el("span", { class: "mono" }, c.accounts.length + " account" + (c.accounts.length === 1 ? "" : "s") + ", " + c.resources.length + " resource" + (c.resources.length === 1 ? "" : "s")), el("span")));
+      return { cb, c };
+    });
+    const envCb = el("input", { type: "checkbox" });
+    envCb.checked = true;
+    box.append(el("h4", null, "Settings"), el("label", null, envCb, el("span", null, "Environments"),
+      el("span", { class: "mono" }, state.envs.map((e) => e.name + (e.prod ? " (production)" : "")).join(", ")), el("span")));
+    modal({
+      title: "Export starter file", wide: true, body: box, okLabel: "Download",
+      text: "Makes one file with the ticked client profiles: sign-in settings, accounts and resources. Share it with other engineers; they use Import on the Clients page. It holds no keys, passwords or sign-ins, but it does list account ids and resource names, so share it only with your team.",
+      onOk: async () => {
+        const chosen = picks.filter((p) => p.cb.checked).map((p) => p.c.client);
+        if (!chosen.length) throw new Error("Tick at least one client.");
+        const q = "/api/export?clients=" + encodeURIComponent(chosen.join(",")) + (envCb.checked ? "" : "&environments=0");
+        const r = await fetch(q);
+        if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+        const name = (/filename="([^"]+)"/.exec(r.headers.get("Content-Disposition") || "") || [])[1] || "wayfinder-starter.json";
+        const url = URL.createObjectURL(await r.blob());
+        const a = el("a", { href: url, download: name });
+        document.body.append(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        toast("Downloaded " + name + " with " + chosen.length + " client" + (chosen.length === 1 ? "" : "s") + ".");
       },
     });
   }
@@ -6016,6 +6232,12 @@ Commands:
   settings [terminal|shell|wsl-distro|kube-prompt|wt-window <choice>]
                                    Show or set the terminal window Connect opens, the shell kube opens,
                                    and (Windows) the WSL distribution for the wsl shell
+  export [client...] [--out <file>] [--no-environments]
+                                   Write a starter file with client profiles (all, or those named),
+                                   their accounts and resources, and your environments, to share
+  import <file> [client...] [--replace] [--no-environments]
+                                   Add the clients in a starter file (or one client file) to your own;
+                                   --replace overwrites clients you already have
   validate <file>...               Check client files (for platform teams)
   version                          Print the version and this file's SHA-256 checksum
 
@@ -6117,6 +6339,61 @@ async function main(argv, io) {
         }
       }
       return code;
+    }
+
+    case "export": {
+      let out = "";
+      let envs = true;
+      const names = [];
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        if (a === "--out" || a === "-o") out = args[++i] || "";
+        else if (a.startsWith("--out=")) out = a.slice(6);
+        else if (a === "--no-environments") envs = false;
+        else if (a.startsWith("-")) { io.err("usage: node wayfinder.cjs export [client...] [--out <file>] [--no-environments]\n"); return 2; }
+        else names.push(a);
+      }
+      let data;
+      try { data = exportStarter(home(), names, { environments: envs }); } catch (e) { io.err(e.message + "\n"); return 1; }
+      const file = path.resolve(out || starterFileName());
+      try { fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n", { flag: out ? "w" : "wx" }); } catch (e) {
+        io.err(e.code === "EEXIST" ? `${file} already exists. Use --out <file> to choose another name or overwrite it.\n` : `${file}: ${e.message}\n`);
+        return 1;
+      }
+      const n = data.clients.reduce((t, c) => [t[0] + c.accounts.length, t[1] + c.resources.length], [0, 0]);
+      io.out(`Wrote ${file}\n  ${data.clients.length} client(s): ${data.clients.map((c) => c.client).join(", ")}; ${n[0]} account(s), ${n[1]} resource(s)${envs ? "; environments" : ""}\n` +
+        "It holds no keys, passwords or sign-ins. It does list account ids and resource names, so share it only with your team.\n" +
+        "Others import it with: node wayfinder.cjs import <file>   (or Import on the UI's Clients page)\n");
+      return 0;
+    }
+
+    case "import": {
+      let replace = false;
+      let envs = true;
+      const pos = [];
+      for (const a of args) {
+        if (a === "--replace") replace = true;
+        else if (a === "--no-environments") envs = false;
+        else if (a.startsWith("-")) { io.err("usage: node wayfinder.cjs import <file> [client...] [--replace] [--no-environments]\n"); return 2; }
+        else pos.push(a);
+      }
+      if (!pos.length) { io.err("usage: node wayfinder.cjs import <file> [client...] [--replace] [--no-environments]\n"); return 2; }
+      const [file, ...only] = pos;
+      let parsed;
+      try { parsed = parseStarter(fs.readFileSync(file, "utf8")); } catch (e) { io.err(`${file}: ${e.code === "ENOENT" ? "file not found" : e.message}\n`); return 1; }
+      const names = parsed.clients.map((c) => (isObj(c) ? c.client : ""));
+      for (const n of only) if (!names.includes(n)) { io.err(`${file} has no client named "${n}" (it has: ${names.join(", ")})\n`); return 1; }
+      const { results, environments } = importStarter(home(), parsed, { only: only.length ? only : undefined, replace, environments: envs });
+      let failed = 0;
+      for (const r of results) {
+        if (r.action === "failed") failed++;
+        const msg = { added: "added", replaced: "replaced your copy", skipped: r.error ? `skipped: ${r.error} (use --replace to overwrite)` : "skipped", failed: `not imported: ${r.error}` }[r.action];
+        io[r.action === "failed" ? "err" : "out"](`  ${r.client}: ${msg}\n`);
+      }
+      if (environments.length) io.out(`  environments added: ${environments.join(", ")}\n`);
+      const done = results.filter((r) => r.action === "added" || r.action === "replaced").length;
+      io.out(done ? `Imported ${done} client(s). They are now your own files in ${path.join(home(), "clients")}; change them as you like, and sign in before connecting.\n` : "No clients imported.\n");
+      return failed ? 1 : 0;
     }
 
     case "list": {
@@ -6346,6 +6623,7 @@ module.exports = {
   findAccount, findResource, resolveCommand, tunnelKubeconfig, bastionForwardArgs, knownLocations, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, withKnownToolDirs, isPrivateIP,
   startSession, listSessions, endSession, readAudit, loadUiSessionKey, reachability, ssmTargets, summarizeDoctor, makeHealthRunner,
   doctor, formatReport, createUIHandler, startUI, saveFavorites, loadFavorites, main, UI_SCRIPT, UI_HTML,
+  exportStarter, parseStarter, previewStarter, importStarter, starterFileName, STARTER_KIND,
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
   kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, windowTitle, cleanTitle, KUBE_BASHRC, wslBrowser, WSL_BROWSER_SH, windowFor, wslProfileName, stripJsonComments, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
   parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,

@@ -76,6 +76,7 @@ Wayfinder works out the right account, role and path, then checks each step.
 | Overview and active sessions | **Overview** page (counts, sign-in by client, active sessions, recent audit log) and **Active sessions** on Favorites, with Disconnect | 0.21 |
 | Resource groups | Resource lists (Servers, Databases, Kubernetes, All, client page, Settings > Resources) are grouped by each resource's **Group**, with Ungrouped last; **Group by: Type** switches to type headings | 0.22 |
 | SSM status flags | Each server (and SSM forward database or cluster, via its bastion) shows whether its instance is running with the SSM agent online; **Check SSM** refreshes | 0.24 |
+| Starter export and import | **Export** on Clients (or `export`) writes one file with chosen client profiles, their accounts and resources, and your environments; others **Import** it (or `import <file>`) and the clients become their own to change | 0.31 |
 | Doctor on start | The UI runs doctor for every resource in the background when it starts; status on every list and on Settings > Resources with Problems only, Diagnose, Re-run doctor | 0.25 |
 
 Windows is the main target today; macOS and Linux work for the CLI and UI
@@ -147,8 +148,8 @@ node wayfinder.cjs version
 ```
 
 **3. Add your client profile.** The easiest way is in the UI: run
-`node wayfinder.cjs ui`, then **Clients**, **Add client** (or **Import file**
-for a file from the client's platform team). You can also copy a file in by
+`node wayfinder.cjs ui`, then **Clients**, **Add client** (or **Import** for a starter file a
+colleague exported, or a client file from the client's platform team). You can also copy a file in by
 hand:
 
 ```powershell
@@ -610,6 +611,42 @@ client with unsaved changes.
 ![Cloud accounts page](docs/ui-settings-accounts.png)
 
 ![Resources page](docs/ui-settings-resources.png)
+
+### Share a starter setup (export and import)
+
+To give other engineers a ready-made setup, open **Clients** and click
+**Export**. Tick the clients to include (and whether to include your
+environment list), then **Download**. You get one file,
+`wayfinder-starter-<date>.json`, with each client's full profile: sign-in
+settings, every account and every resource. Share it however you like.
+
+Engineers click **Import** on their Clients page and choose the file.
+Wayfinder shows each client in it (new, or replaces one they already have,
+or why it can't be imported, such as an account name another of their
+clients already uses). They tick what they want and **Import selected**.
+Imported clients are ordinary local files from then on: nothing stays linked
+to the starter file, so each engineer edits, renames or deletes them freely.
+Existing clients are only replaced when ticked; environments are only added,
+never changed.
+
+The file holds no keys, passwords, tokens or sign-ins (those never live in
+client profiles), so engineers sign in after importing. It does list account
+IDs and resource names, so share it only within your team.
+
+From the command line:
+
+```powershell
+node wayfinder.cjs export                       # all clients -> wayfinder-starter-<date>.json
+node wayfinder.cjs export acme --out acme-starter.json --no-environments
+node wayfinder.cjs import .\wayfinder-starter-2026-12-09.json            # adds new clients, skips ones you have
+node wayfinder.cjs import .\wayfinder-starter-2026-12-09.json acme --replace
+```
+
+Import also accepts a single client file (YAML or JSON).
+
+![Export starter file](docs/ui-export.png)
+
+![Import starter file](docs/ui-import.png)
 
 ### Environments
 
