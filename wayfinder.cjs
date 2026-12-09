@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.28.0";
+const VERSION = "0.29.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -3763,6 +3763,9 @@ body.demo .topbar { border-bottom: 3px solid #8b6cf0; }
 .detail-bar .spacer { flex: 1; }
 main .tiles { max-width: 1100px; margin-bottom: 16px; }
 .kv { display: grid; grid-template-columns: 180px 1fr; gap: 6px 14px; margin: 8px 0 14px; font-size: 13px; }
+.signin-cloud { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 12px; }
+.signin-cloud h3 { margin: 0 0 4px; font-size: 14px; }
+.signin-cloud .help { margin: 0 0 8px; }
 .kv dt { color: var(--muted); } .kv dd { margin: 0; word-break: break-all; }
 .pick-row { display: grid; grid-template-columns: 1fr auto auto; gap: 12px; align-items: center; padding: 9px 12px; border-top: 1px solid var(--line); }
 .pick-row small { display: block; color: var(--muted); font-size: 12px; }
@@ -4351,7 +4354,7 @@ function uiBrowserApp() {
 
   // ---- Clients list and client detail ----
 
-  const SIGNIN_LABEL = { sso: "Org SSO", sts: "Pasted STS", azure: "Azure sign-in (az)", gcp: "Google sign-in (gcloud)" };
+  const SIGNIN_LABEL = { sso: "AWS SSO", sts: "AWS temporary keys", azure: "Microsoft Entra ID", gcp: "Google account" };
   const signinKind = (c, a) => cloudOf(a) === "aws" ? (signinOf(c, a) || "sso") : cloudOf(a);
   const TYPE_SHORT = { ec2: "EC2", rds: "RDS", eks: "EKS", "azure-vm": "Azure VM", "azure-db": "Azure DB", aks: "AKS", "gcp-vm": "GCP VM", "gcp-db": "Cloud SQL", gke: "GKE" };
   // Resource lists are grouped by the resources' Group (default) or by type.
@@ -4557,7 +4560,7 @@ function uiBrowserApp() {
   function signInTargets(c) {
     const targets = [];
     const sso = ssoAccountsOf(c);
-    if (sso.length) targets.push({ label: "Org SSO", sub: plural(sso.length, "account") + ": " + sso.map((a) => a.name).join(", "), accounts: sso.map((a) => a.name), run: () => signIn(sso[0].name) });
+    if (sso.length) targets.push({ label: "AWS SSO", sub: plural(sso.length, "account") + ": " + sso.map((a) => a.name).join(", "), accounts: sso.map((a) => a.name), run: () => signIn(sso[0].name) });
     // Azure: one Entra ID sign-in per tenant covers all its subscriptions.
     const tenants = {};
     for (const a of c.accounts.filter((x) => cloudOf(x) === "azure")) (tenants[String(a.tenant || "").toLowerCase()] = tenants[String(a.tenant || "").toLowerCase()] || []).push(a);
@@ -4662,18 +4665,18 @@ function uiBrowserApp() {
     const kv = el("dl", { class: "kv" });
     const row = (k, v) => kv.append(el("dt", null, k), el("dd", null, v));
     const sso = ssoAccountsOf(c);
-    if (c.accounts.some((a) => cloudOf(a) === "aws")) row("Default AWS sign-in", c.auth === "sts" ? "Pasted STS credentials" : "Org SSO (IAM Identity Center)");
+    if (c.accounts.some((a) => cloudOf(a) === "aws")) row("Default AWS sign-in", c.auth === "sts" ? "Temporary keys (STS), pasted per account" : "AWS SSO (IAM Identity Center)");
     if (sso.length) {
       row("SSO start URL", c.sso ? c.sso.start_url : "not set");
       row("SSO region", c.sso ? c.sso.region : "not set");
-      row("Uses org SSO", sso.map((a) => a.name).join(", ") + "  (one sign-in covers all)");
+      row("AWS SSO accounts", sso.map((a) => a.name).join(", ") + "  (one sign-in covers all)");
     }
     const sts = c.accounts.filter((a) => signinKind(c, a) === "sts");
-    if (sts.length) row("Uses pasted STS", sts.map((a) => a.name).join(", ") + "  (paste credentials per account)");
+    if (sts.length) row("AWS temporary keys", sts.map((a) => a.name).join(", ") + "  (paste keys per account)");
     const az = c.accounts.filter((a) => cloudOf(a) === "azure");
-    if (az.length) row("Azure (az)", az.map((a) => a.name + (a.tenant ? " \u00b7 tenant " + a.tenant : "")).join(", "));
+    if (az.length) row("Microsoft Entra ID", az.map((a) => a.name + (a.tenant ? " \u00b7 tenant " + a.tenant : "")).join(", ") + "  (browser sign-in, one per tenant)");
     const gc = c.accounts.filter((a) => cloudOf(a) === "gcp");
-    if (gc.length) row("Google Cloud (gcloud)", gc.map((a) => a.name).join(", "));
+    if (gc.length) row("Google account", gc.map((a) => a.name).join(", ") + "  (browser sign-in, covers all projects)");
     row("Profile file", (state.folder ? state.folder.replace(/[\\/]+$/, "") + (state.folder.includes("\\") ? "\\" : "/") : "") + c.file);
     signin.append(kv);
     const targets = el("div", { class: "targets" });
@@ -4905,24 +4908,42 @@ function uiBrowserApp() {
     if (state.draftError) groups.append(el("div", { class: "error" }, state.draftError));
     const hasAws = d.accounts.some((a) => cloudOf(a) === "aws");
 
-    // Client and sign-in
-    const SIGNIN_OPTIONS = [["sso", "Org SSO (IAM Identity Center)"], ["sts", "Pasted STS credentials"]];
+    // Client and sign-in, one block per cloud the client uses.
+    const SIGNIN_OPTIONS = [["sso", "AWS SSO (IAM Identity Center)"], ["sts", "Temporary keys (STS), pasted per account"]];
     const usesSso = d.accounts.some((a) => cloudOf(a) === "aws" && (a.signin || d.auth.method) === "sso");
-    if (opts.only !== "resources") groups.append(el("div", { class: "form" },
-      el("h2", null, opts.only ? "Sign-in" : "Client and sign-in"),
-      el("p", { class: "help" }, (hasAws ? "A client has one org SSO (its AWS IAM Identity Center). Every AWS account set to Org SSO uses it, so one Sign in covers them all. " +
-        "Pasted STS credentials are the temporary keys you copy from the client's SSO portal, one account at a time. " : "") +
-        "Azure and Google Cloud accounts sign in with your client identity through az and gcloud; nothing to set here."),
+    const azureAccounts = d.accounts.filter((a) => cloudOf(a) === "azure");
+    const gcpAccounts = d.accounts.filter((a) => cloudOf(a) === "gcp");
+    const cloudBlock = (title, help, ...rest) => el("div", { class: "signin-cloud" }, el("h3", null, title), el("p", { class: "help" }, help), ...rest);
+    const blocks = [];
+    if (hasAws) blocks.push(cloudBlock("AWS",
+      "AWS SSO uses the client's one IAM Identity Center portal: every AWS account set to AWS SSO shares it, so one Sign in covers them all. " +
+      "Temporary keys (STS) are the access keys you copy from the client's portal, pasted one account at a time.",
       el("div", { class: "fields" },
-        opts.only ? null : field("Client name", d.client, (v) => { d.client = v.toLowerCase(); }, { placeholder: "acme", width: "160px", hint: "Lowercase letters, digits and dashes" }),
-        hasAws ? field("Default AWS sign-in", d.auth.method, (v) => {
+        field("Default AWS sign-in", d.auth.method, (v) => {
           // Accounts that followed the old default follow the new one.
           for (const a of d.accounts) if (cloudOf(a) === "aws" && (a.signin || d.auth.method) === d.auth.method) a.signin = v;
           d.auth.method = v;
           render();
-        }, { options: SIGNIN_OPTIONS, hint: "For new accounts; each account can choose below" }) : null,
-        hasAws && usesSso ? field("SSO start URL", d.auth.sso.start_url, (v) => { d.auth.sso.start_url = v; }, { placeholder: "https://acme.awsapps.com/start", width: "300px", hint: "The client's one SSO portal" }) : null,
-        hasAws && usesSso ? field("SSO region", d.auth.sso.region, (v) => { d.auth.sso.region = v; }, { placeholder: "ap-south-1", width: "130px" }) : null)));
+        }, { options: SIGNIN_OPTIONS, hint: "For new accounts; each account can choose below" }),
+        usesSso ? field("SSO start URL", d.auth.sso.start_url, (v) => { d.auth.sso.start_url = v; }, { placeholder: "https://acme.awsapps.com/start", width: "300px", hint: "The client's one SSO portal" }) : null,
+        usesSso ? field("SSO region", d.auth.sso.region, (v) => { d.auth.sso.region = v; }, { placeholder: "ap-south-1", width: "130px" }) : null)));
+    if (azureAccounts.length) {
+      const tenants = [...new Set(azureAccounts.map((a) => String(a.tenant || "").trim()).filter(Boolean))];
+      const missing = azureAccounts.filter((a) => !String(a.tenant || "").trim()).map((a) => a.name || "(unnamed)");
+      blocks.push(cloudBlock("Azure",
+        "Microsoft Entra ID: you sign in with your client identity in the browser (az login), once per tenant; that covers every subscription in the tenant. " +
+        "Set the tenant on each subscription below.",
+        el("dl", { class: "kv" },
+          el("dt", null, "Entra ID tenants"), el("dd", null, tenants.length ? tenants.join(", ") : "none set yet"),
+          missing.length ? el("dt", null, "No tenant yet") : null, missing.length ? el("dd", null, missing.join(", ")) : null)));
+    }
+    if (gcpAccounts.length) blocks.push(cloudBlock("Google Cloud",
+      "Google account: you sign in with your client Google identity in the browser (gcloud auth login). One sign-in covers every project of this client."));
+    if (opts.only !== "resources") groups.append(el("div", { class: "form" },
+      el("h2", null, opts.only ? "Sign-in" : "Client and sign-in"),
+      opts.only ? null : el("div", { class: "fields" },
+        field("Client name", d.client, (v) => { d.client = v.toLowerCase(); }, { placeholder: "acme", width: "160px", hint: "Lowercase letters, digits and dashes" })),
+      ...(blocks.length ? blocks : [el("p", { class: "help" }, "Add a cloud account below; the sign-in options for its cloud appear here.")])));
 
     // Accounts
     const accounts = el("div", { class: "form" },
@@ -4944,7 +4965,7 @@ function uiBrowserApp() {
         fields.push(
           field("Account ID", a.id, (v) => { a.id = v; }, { placeholder: "123456789012", width: "130px" }),
           field("Region", a.region, (v) => { a.region = v; }, { placeholder: "ap-south-1", width: "120px" }),
-          field("Sign-in", a.signin || d.auth.method, (v) => { a.signin = v; render(); }, { options: [["sso", "Org SSO (client's)"], ["sts", "Pasted STS"]] }),
+          field("Sign-in", a.signin || d.auth.method, (v) => { a.signin = v; render(); }, { options: [["sso", "AWS SSO (client's)"], ["sts", "Temporary keys (STS)"]] }),
           field((a.signin || d.auth.method) === "sso" ? "Role (permission set)" : "Role (optional)", a.role, (v) => { a.role = v; }, { placeholder: "ReadOnlyEngineer", width: "170px" }),
           field("Environment", a.env, (v) => { a.env = v; }, { options: envOptions(a.env) }),
           field("Bastion host (optional)", a.bastion, (v) => { a.bastion = v; }, { placeholder: "i-0abc...", width: "190px",
@@ -5654,7 +5675,7 @@ function uiBrowserApp() {
       signin.append(el("div", { class: "client-card" },
         el("div", null,
           el("button", { class: "client-link", onclick: () => openClient(c.client) }, c.client),
-          el("div", { class: "meta" }, signInTargets(c).map((t) => t.label + (t.label === "Org SSO" ? "" : " (" + t.sub + ")")).join(" · ") || "No accounts")),
+          el("div", { class: "meta" }, signInTargets(c).map((t) => t.label + (t.label === "AWS SSO" ? "" : " (" + t.sub + ")")).join(" · ") || "No accounts")),
         el("div", { class: "actions" }, statusChip(c.accounts.map((a) => a.name)),
           el("button", { class: "btn", onclick: () => clientSignIn(c) }, "Sign in"))));
     }
@@ -5852,7 +5873,7 @@ Usage:
   node wayfinder.cjs <command> [arguments]
 
 Commands:
-  login <account>                  Sign in: AWS org SSO or pasted STS credentials, Azure (az), Google Cloud (gcloud)
+  login <account>                  Sign in: AWS SSO or temporary keys (STS), Microsoft Entra ID (az), Google account (gcloud)
   login <client>                   Sign in to the client's one org SSO and each of its Entra tenants; covers every account that uses them
   ssh <account> <resource>         Shell on a VM: EC2 through SSM, Azure through Bastion, GCP through IAP
                                    (Windows VMs: Remote Desktop)

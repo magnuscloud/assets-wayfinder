@@ -52,7 +52,8 @@ Wayfinder works out the right account, role and path, then checks each step.
 | Client profiles | One YAML (or JSON) file per client: its accounts and resources. `list`, `validate` | 0.2 |
 | Doctor | Checks tools, network path, sign-in and each resource, with a fix for every failure | 0.2 |
 | Local UI | Favorites, resource groups, account switcher, search, health dots, doctor panel | 0.2 |
-| AWS sign-in | Org SSO (IAM Identity Center) or pasted STS credentials | 0.3 |
+| AWS sign-in | AWS SSO (IAM Identity Center) or temporary keys (STS) pasted per account | 0.3 |
+| Cloud-neutral sign-in | Client editor groups sign-in by cloud: AWS SSO or STS keys, Microsoft Entra ID (per tenant), Google account | 0.29 |
 | AWS servers | `ssh`: SSM Session Manager shell on EC2 | 0.3 |
 | AWS databases | `db`: RDS direct or SSM port forward; IAM token or Secrets Manager password to the clipboard | 0.3 |
 | Production guardrails | Reason or ticket required on `env: prod`; local `audit.log` | 0.3 |
