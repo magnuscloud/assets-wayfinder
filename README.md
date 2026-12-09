@@ -581,6 +581,11 @@ node wayfinder.cjs kube acme-prod eks-main --shell cmd   # just this once
   instead of a new console window each time. Without Windows Terminal it
   falls back to the default console window. Choose `console` to keep a
   separate console window for each connection.
+- **Tab matches your shell** (0.38.1): Windows Terminal tabs open with the
+  profile of the shell chosen in Settings, Terminal (Windows PowerShell,
+  PowerShell 7, Command Prompt or Git Bash; `auto` = PowerShell 7 if
+  installed, else Windows PowerShell), not Windows Terminal's default
+  profile, so the tab's name, icon and colours match that shell.
 - **Which window is which** (0.16, shorter in 0.17): every Connect window
   or tab is titled with the resource name first and its environment, such
   as `gspp-eks (pdev)`, `SSH web-01 (dev)` or `DB orders (dev)`, and

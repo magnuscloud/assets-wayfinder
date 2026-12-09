@@ -1491,8 +1491,8 @@ test("WSL kube connections open in Windows Terminal with the distribution's prof
   assert.equal(w.windowFor({ ...settings, wsl_distro: "Alpine" }, "kube", "win32", have, { ...wt, profiles: () => [] }).options.profile, "Alpine");
   // Other connections, other shells, or no Windows Terminal: the chosen window.
   // auto: Windows Terminal (tabs in one window) when installed, else the console.
-  assert.deepEqual(w.windowFor(settings, "ssh", "win32", have, wt), { choice: "windows-terminal", options: {}, note: "" });
-  assert.deepEqual(w.windowFor({ ...settings, shell: "pwsh" }, "kube", "win32", have, wt), { choice: "windows-terminal", options: {}, note: "" });
+  assert.deepEqual(w.windowFor(settings, "ssh", "win32", have, wt), { choice: "windows-terminal", options: { profile: "Windows PowerShell" }, note: "" });
+  assert.deepEqual(w.windowFor({ ...settings, shell: "pwsh" }, "kube", "win32", have, wt), { choice: "windows-terminal", options: { profile: "" }, note: "" });
   assert.deepEqual(w.windowFor({ ...settings, shell: "pwsh" }, "kube", "win32", finder({}), wt), { choice: "auto", options: {}, note: "" });
   assert.deepEqual(w.windowFor({ ...settings, shell: "pwsh", terminal: "console" }, "kube", "win32", have, wt), { choice: "console", options: {}, note: "" });
   assert.deepEqual(w.windowFor({ ...settings, terminal: "console" }, "kube", "win32", have, wt), { choice: "console", options: {}, note: "" });
@@ -2485,4 +2485,29 @@ test("name tag: Discover searches instances by part of a Name tag or ID, read-on
   const off = fakeRunner([["aws sts", { code: 255, stderr: "The SSO session has expired" }]]);
   await assert.rejects(w.searchInstances({ ...deps, runner: off }, c, a, "x"), /sign in to acme-dev first/);
   assert.match(w.UI_SCRIPT, /api\("\/api\/instances"/);
+});
+
+test("Windows Terminal tabs open with the chosen shell's profile, not the default one", () => {
+  const profiles = [{ name: "Command Prompt", guid: "{0caa0dad-35be-5f56-a8ff-afceeeaa6101}" },
+    { name: "Windows PowerShell", guid: "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}" },
+    { name: "PowerShell 7", source: "Windows.Terminal.PowershellCore" }, { name: "Git Bash", commandline: "C:\\Git\\bin\\bash.exe" }];
+  const withPwsh = finder({ wt: "C:\\wt.exe", pwsh: "C:\\pwsh.exe" });
+  const noPwsh = finder({ wt: "C:\\wt.exe" });
+  assert.equal(w.shellProfileName("powershell", profiles, withPwsh), "Windows PowerShell");
+  assert.equal(w.shellProfileName("pwsh", profiles, withPwsh), "PowerShell 7");
+  assert.equal(w.shellProfileName("cmd", profiles, withPwsh), "Command Prompt");
+  assert.equal(w.shellProfileName("git-bash", profiles, withPwsh), "Git Bash");
+  assert.equal(w.shellProfileName("auto", profiles, withPwsh), "PowerShell 7");
+  assert.equal(w.shellProfileName("auto", profiles, noPwsh), "Windows PowerShell");
+  // Settings unreadable: built-in id; readable without a match: default.
+  assert.equal(w.shellProfileName("powershell", [], noPwsh), "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}");
+  assert.equal(w.shellProfileName("pwsh", [{ name: "Ubuntu" }], noPwsh), "");
+  const wt = { defaultDistro: () => "", profiles: () => profiles };
+  for (const terminal of ["auto", "windows-terminal"]) {
+    const win = w.windowFor({ terminal, shell: "powershell", environments: [] }, "kube", "win32", noPwsh, wt);
+    assert.deepEqual([win.choice, win.options.profile], ["windows-terminal", "Windows PowerShell"]);
+    const plan = w.planTerminal("win32", win.choice, "n", "s", ["kube"], "h", noPwsh, win.options);
+    assert.deepEqual(plan.args.slice(3, 5), ["--profile", "Windows PowerShell"]);
+  }
+  assert.equal(w.windowFor({ terminal: "console", shell: "powershell", environments: [] }, "kube", "win32", noPwsh, wt).choice, "console");
 });

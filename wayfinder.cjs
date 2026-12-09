@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.38.0";
+const VERSION = "0.38.1";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -3468,7 +3468,13 @@ function windowFor(settings, action, platform = process.platform, find = findPro
     // "auto" on Windows: Windows Terminal when installed, so Connect opens
     // tabs in one window (wt_window) instead of a new console window each
     // time; else the default console window.
-    if (settings.terminal === "auto" && wtPath) return { choice: "windows-terminal", options: {}, note: "" };
+    // The tab opens with the Windows Terminal profile of the chosen shell
+    // (PowerShell, Command Prompt, ...), so its icon, name and colours match
+    // it rather than Windows Terminal's default profile.
+    if (wtPath && (settings.terminal === "auto" || settings.terminal === "windows-terminal")) {
+      const profile = shellProfileName(settings.shell, wt.profiles(), find);
+      return { choice: "windows-terminal", options: { profile }, note: "" };
+    }
     return plain("");
   }
   if (!wtPath) {
@@ -3500,6 +3506,32 @@ function wslProfileName(distro, profiles) {
   // Settings not readable: Windows Terminal names WSL profiles after the
   // distribution. Readable but no match: use Windows Terminal's default.
   return shown.length ? "" : distro;
+}
+
+// The Windows Terminal profile for a Windows shell choice: found in its
+// settings by the built-in profile's id, source or name. Settings not
+// readable: the built-in id or name, which Windows Terminal accepts too.
+// Readable but no match: "" (Windows Terminal's default profile).
+const WT_BUILTIN = {
+  powershell: { guid: "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}", name: "Windows PowerShell" },
+  cmd: { guid: "{0caa0dad-35be-5f56-a8ff-afceeeaa6101}", name: "Command Prompt" },
+  pwsh: { source: "Windows.Terminal.PowershellCore", name: "PowerShell" },
+  "git-bash": { source: "Git", name: "Git Bash" },
+};
+function shellProfileName(shell, profiles, find = findProgram) {
+  let kind = shell;
+  if (!WT_BUILTIN[kind]) kind = find("pwsh") ? "pwsh" : "powershell"; // auto, or wsl for non-kube windows
+  const want = WT_BUILTIN[kind];
+  const shown = (profiles || []).filter((p) => isObj(p) && typeof p.name === "string" && p.name && !p.hidden && !/[;"]/.test(p.name));
+  if (!shown.length) return want.guid || want.name;
+  const lc = (x) => String(x || "").toLowerCase();
+  const hit = (want.guid && shown.find((p) => lc(p.guid) === want.guid)) ||
+    (want.source && shown.find((p) => lc(p.source) === lc(want.source))) ||
+    shown.find((p) => lc(p.name) === lc(want.name)) ||
+    (kind === "pwsh" && shown.find((p) => /(^|[\\/\s"])pwsh(\.exe)?("|\s|$)/i.test(p.commandline || ""))) ||
+    (kind === "powershell" && shown.find((p) => /(^|[\\/\s"])powershell(\.exe)?("|\s|$)/i.test(p.commandline || ""))) ||
+    (kind === "cmd" && shown.find((p) => /(^|[\\/\s"])cmd(\.exe)?("|\s|$)/i.test(p.commandline || "")));
+  return hit ? hit.name : "";
 }
 
 // Windows Terminal's profiles, from its settings file (Store, preview or
@@ -7346,6 +7378,7 @@ async function main(argv, io) {
 }
 
 module.exports = {
+  shellProfileName,
   VERSION, parseYaml, YamlError, parseClient, validateClient, ValidationError, loadClientFile, loadClientDir,
   findAccount, findResource, resolveCommand, tunnelKubeconfig, bastionForwardArgs, knownLocations, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, withKnownToolDirs, isPrivateIP,
   startSession, listSessions, endSession, readAudit, loadUiSessionKey, reachability, ssmTargets, summarizeDoctor, makeHealthRunner,
