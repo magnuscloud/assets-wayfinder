@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.36.1";
+const VERSION = "0.37.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -2900,6 +2900,66 @@ async function searchInstances(deps, client, account, q) {
   return out;
 }
 
+// Cluster search for the editor's Discover button next to a cluster name
+// field (EKS, AKS, GKE): the account's clusters whose name contains the
+// search text, ignoring case, with what helps pick one (status, version,
+// whether the API server is private; resource group or location to fill
+// in). Read-only: eks list-clusters + describe-cluster, az aks list,
+// gcloud container clusters list.
+async function searchClusters(deps, client, account, q) {
+  const cloud = cloudOf(account);
+  if (cloud === "oci") throw new Error("cluster search is for AWS, Azure and Google Cloud accounts");
+  const who = cloud === "aws" ? await whoAmI(deps, client, account) : await whoAmICloud(deps, client, account);
+  if (!who.ok) throw new Error(`sign in to ${account.name} first (${who.reason})`);
+  const env = cloudEnv(deps, client, account);
+  const tool = cloud === "aws" ? "aws" : CLOUD_TOOL[cloud];
+  const out = { account: account.name, cloud, q: String(q || "").trim(), clusters: [], total: 0, problems: [] };
+  const call = async (label, args) => {
+    let r;
+    try { r = await deps.runner.run(env, tool, args, { timeoutMs: 120000 }); } catch (e) { out.problems.push(`${label}: ${e.message}`); return null; }
+    if (r.code !== 0) { out.problems.push(`${label}: ${firstLine(r.stderr)}`); return null; }
+    const v = parseJSON(r.stdout || "null", null);
+    if (!v) out.problems.push(`${label}: could not read the response`);
+    return v;
+  };
+  const needle = out.q.toLowerCase();
+  const hit = (name) => !needle || String(name || "").toLowerCase().includes(needle);
+  let all = [];
+  if (cloud === "aws") {
+    const list = await call("EKS", ["eks", "list-clusters", "--output", "json"]);
+    if (!list) throw new Error(out.problems.join("; ") || "could not list EKS clusters");
+    const names = (list.clusters || []).filter(hit).sort();
+    out.total = names.length;
+    // Describe only the first few matches: one call each.
+    const shown = names.slice(0, 25);
+    all = await Promise.all(shown.map(async (name) => {
+      const d = await call(name, ["eks", "describe-cluster", "--name", name, "--output", "json"]);
+      const c = (d && d.cluster) || {};
+      const v = c.resourcesVpcConfig || {};
+      return { name, status: c.status || "", version: c.version || "",
+        private: d ? !!v.endpointPrivateAccess : null, public: d ? !!v.endpointPublicAccess : null };
+    }));
+    out.clusters = all;
+    return out;
+  }
+  if (cloud === "azure") {
+    const list = await call("AKS", ["aks", "list", ...azSub(account), "--output", "json"]);
+    if (!list) throw new Error(out.problems.join("; ") || "could not list AKS clusters");
+    all = list.filter((c) => hit(c.name)).map((c) => ({ name: c.name, resource_group: c.resourceGroup || "",
+      status: (c.powerState && c.powerState.code) || c.provisioningState || "", version: c.kubernetesVersion || "",
+      private: !!(c.apiServerAccessProfile && c.apiServerAccessProfile.enablePrivateCluster), location: c.location || "" }));
+  } else {
+    const list = await call("GKE", ["container", "clusters", "list", "--project", account.project, "--format", "json"]);
+    if (!list) throw new Error(out.problems.join("; ") || "could not list GKE clusters");
+    all = list.filter((c) => hit(c.name)).map((c) => ({ name: c.name, location: c.location || "", status: c.status || "",
+      version: c.currentMasterVersion || "", private: !!gkePrivateEndpoint(c) }));
+  }
+  all.sort((a, b) => a.name.localeCompare(b.name) || String(a.resource_group || a.location).localeCompare(String(b.resource_group || b.location)));
+  out.total = all.length;
+  out.clusters = all.slice(0, 200);
+  return out;
+}
+
 async function discover(deps, client, account) {
   if (cloudOf(account) !== "aws") return discoverCloud(deps, client, account);
   const who = await whoAmI(deps, client, account);
@@ -3821,6 +3881,7 @@ function createUIHandler(opts) {
         case "POST /api/reachability":
         case "POST /api/discover":
         case "POST /api/instances":
+        case "POST /api/clusters":
         case "POST /api/login":
         case "POST /api/credentials":
         case "POST /api/connect": {
@@ -3845,6 +3906,9 @@ function createUIHandler(opts) {
 
           if (route === "POST /api/instances") {
             try { return json(res, 200, await searchInstances(deps, client, account, typeof body.q === "string" ? body.q.slice(0, 256) : "")); } catch (e) { return json(res, 400, { error: e.message }); }
+          }
+          if (route === "POST /api/clusters") {
+            try { return json(res, 200, await searchClusters(deps, client, account, typeof body.q === "string" ? body.q.slice(0, 256) : "")); } catch (e) { return json(res, 400, { error: e.message }); }
           }
           if (route === "POST /api/discover") {
             try { return json(res, 200, await discover(deps, client, account)); } catch (e) { return json(res, 400, { error: e.message }); }
@@ -5710,7 +5774,7 @@ function uiBrowserApp() {
         modeFields();
         if (r.mode === "ssm-forward") specific.append(field("Local port (optional)", r.local_port, (v) => { r.local_port = v; }, { placeholder: "15432", width: "110px" }));
       } else if (r.type === "eks") {
-        specific.append(field("Cluster name", r.cluster, (v) => { r.cluster = v; }, { placeholder: "acme-prod-main", width: "200px" }));
+        specific.append(...clusterFields(r, "acme-prod-main", "200px"));
         modeFields();
       } else if (r.type === "azure-vm") {
         specific.append(field("Identify by", r.vmBy || "id", (v) => { r.vmBy = v === "id" ? undefined : v; render(); },
@@ -5739,12 +5803,12 @@ function uiBrowserApp() {
         if (r.type === "azure-db") azureModeFields(String(Number(r.port) + 10000 <= 65535 && Number(r.port) ? Number(r.port) + 10000 : 15432));
       } else if (r.type === "aks") {
         specific.append(
-          field("Cluster name", r.cluster, (v) => { r.cluster = v; }, { placeholder: "aks-prod", width: "180px" }),
+          ...clusterFields(r, "aks-prod", "180px"),
           field("Resource group", r.resource_group, (v) => { r.resource_group = v; }, { placeholder: "rg-aks", width: "160px" }));
         azureModeFields("16443");
       } else if (r.type === "gke") {
         specific.append(
-          field("Cluster name", r.cluster, (v) => { r.cluster = v; }, { placeholder: "gke-prod", width: "180px" }),
+          ...clusterFields(r, "gke-prod", "180px"),
           field("Location (region or zone)", r.location, (v) => { r.location = v; }, { placeholder: "europe-west2", width: "160px" }));
       }
       const g = groupKeyOf(r);
@@ -5957,6 +6021,80 @@ function uiBrowserApp() {
         if (obj[byKey] === "name" && picked.sameName > 1) toast(picked.sameName + " instances share the Name tag \u201c" + picked.name + "\u201d: Wayfinder uses the one that is running, or asks you for the ID if several are.");
         if (opts.onInput) opts.onInput();
         if (opts.onChange) opts.onChange(); else render();
+      },
+    });
+    search();
+  }
+  // A cluster name field (EKS, AKS, GKE) with a Discover button that
+  // searches the account's clusters by part of the name.
+  function clusterFields(r, placeholder, width) {
+    return [
+      field("Cluster name", r.cluster, (v) => { r.cluster = v.trim(); }, { placeholder, width }),
+      el("button", { class: "btn small via-note", title: "List the account's clusters whose name contains what you typed, and pick one",
+        onmousedown: (e) => e.preventDefault(),
+        onclick: () => findCluster(r) }, "Discover"),
+    ];
+  }
+
+  // The Discover button of a cluster name field: fills the cluster name
+  // (and, for AKS, the resource group; for GKE, the location), and the
+  // resource's Name when it is still empty.
+  async function findCluster(r) {
+    const accountName = r.account || "";
+    const saved = state.clients.find((c) => c.client === state.draftOriginal);
+    if (!accountName) return toast("Pick the account first.", true);
+    if (state.demo) return toast("Discover needs a real account; the sample demo has none.", true);
+    if (!saved || !saved.accounts.some((x) => x.name === accountName)) {
+      return toast("Save the client first, then sign in to " + accountName + " and use Discover.", true);
+    }
+    const kind = { eks: "EKS", aks: "AKS", gke: "GKE" }[r.type] || "Kubernetes";
+    const q = el("input", { type: "text", placeholder: "Part of a cluster name (empty lists all)", "aria-label": "Search clusters" });
+    q.value = String(r.cluster || "");
+    q.style.width = "100%";
+    const list = el("div", { class: "disc inst-list" });
+    const status = el("p", { class: "help" });
+    let picked = null;
+    const search = async () => {
+      picked = null;
+      status.textContent = "Looking up " + kind + " clusters in " + accountName + "…";
+      list.replaceChildren();
+      let found;
+      try {
+        found = await api("/api/clusters", { method: "POST", body: { account: accountName, q: q.value } });
+      } catch (e) {
+        status.textContent = e.message + (/sign in/.test(e.message) ? ". Pick the account at the top and use Sign in." : "");
+        return;
+      }
+      status.textContent = (found.total ? found.total + " " + kind + " cluster" + (found.total === 1 ? "" : "s") + " in " + accountName + (found.q ? " matching “" + found.q + "”" : "") +
+        (found.total > found.clusters.length ? " (first " + found.clusters.length + " shown; type more to narrow it)" : "")
+        : "No " + kind + " cluster in " + accountName + (found.q ? " has “" + found.q + "” in its name." : ".")) +
+        (found.problems.length ? " " + found.problems.join("; ") : "");
+      for (const c of found.clusters) {
+        const radio = el("input", { type: "radio", name: "cluster-pick" });
+        radio.addEventListener("change", () => { picked = c; });
+        const where = c.resource_group || c.location || "";
+        const detail = [where, c.status, c.version && "v" + c.version].filter(Boolean).join("  ");
+        const notes = [];
+        if (c.private === false) notes.push(r.type === "gke" ? "no private endpoint" : "public API server only");
+        else if (c.private && c.public) notes.push("public and private API server");
+        const live = !c.status || /^(ACTIVE|RUNNING|Running|Succeeded)$/.test(c.status);
+        list.append(el("label", { class: live ? "" : "added" }, radio, el("span", null, c.name),
+          el("span", { class: "mono", title: detail }, detail), el("span", { class: "note" }, notes.join(", "))));
+      }
+    };
+    q.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); search(); } });
+    const body = el("div", null, el("div", { class: "fields" }, el("label", { class: "field", style: "flex: 1" }, "Search", q),
+      el("button", { class: "btn small via-note", onclick: search }, "Search")), status, list);
+    modal({
+      title: "Find " + (kind === "AKS" || kind === "EKS" ? "an " : "a ") + kind + " cluster in " + accountName, body, wide: true, okLabel: "Use selected",
+      text: r.type === "aks" ? "Pick a cluster to fill its name and resource group." : r.type === "gke" ? "Pick a cluster to fill its name and location." : "Pick a cluster to fill its name.",
+      onOk: async () => {
+        if (!picked) throw new Error("Pick a cluster first.");
+        r.cluster = picked.name;
+        if (r.type === "aks" && picked.resource_group) r.resource_group = picked.resource_group;
+        if (r.type === "gke" && picked.location) r.location = picked.location;
+        if (!r.name) r.name = picked.name.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 55);
+        render();
       },
     });
     search();
@@ -7162,7 +7300,7 @@ module.exports = {
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
   kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, windowTitle, cleanTitle, KUBE_BASHRC, wslBrowser, WSL_BROWSER_SH, windowFor, wslProfileName, stripJsonComments, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, checkGroups, groupsInUse, rememberGroups, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
   parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,
-  findByNameTags, pickByNameTag, resolveInstance, searchInstances,
+  findByNameTags, pickByNameTag, resolveInstance, searchInstances, searchClusters,
 };
 
 if (require.main === module) {

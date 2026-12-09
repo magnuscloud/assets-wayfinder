@@ -2383,6 +2383,54 @@ test("name tag: doctor shows the lookup; reachability keys results by Name tag",
   for (const call of runner.calls) assert.match(call.line, /^aws (--version|sts get-caller-identity|ssm describe-instance-information|ec2 describe-instances) ?/);
 });
 
+test("cluster Discover: EKS clusters by part of the name, read-only, describes matches", async () => {
+  const c = w.parseClient(BY_NAME);
+  const a = c.accounts[0];
+  const desc = (name, status, priv, pub) => JSON.stringify({ cluster: { name, status, version: "1.31", resourcesVpcConfig: { endpointPrivateAccess: priv, endpointPublicAccess: pub } } });
+  const runner = fakeRunner([
+    ["aws sts", { stdout: CALLER_DEV }],
+    ["aws eks list-clusters", { stdout: JSON.stringify({ clusters: ["acme-prod-main", "acme-dev-main", "tools"] }) }],
+    ["aws eks describe-cluster --name acme-prod-main", { stdout: desc("acme-prod-main", "ACTIVE", true, false) }],
+    ["aws eks describe-cluster --name acme-dev-main", { stdout: desc("acme-dev-main", "ACTIVE", true, true) }],
+    ["aws eks describe-cluster --name tools", { code: 254, stderr: "AccessDeniedException: not allowed" }],
+  ]);
+  const deps = { home: tmp(), runner, net: fakeNet(), getenv: () => undefined };
+  let r = await w.searchClusters(deps, c, a, "MAIN");
+  assert.equal(r.total, 2);
+  assert.deepEqual(r.clusters.map((x) => [x.name, x.status, x.private, x.public]), [["acme-dev-main", "ACTIVE", true, true], ["acme-prod-main", "ACTIVE", true, false]]);
+  r = await w.searchClusters(deps, c, a, "");
+  assert.equal(r.total, 3);
+  assert.equal(r.clusters.find((x) => x.name === "tools").private, null);
+  assert.match(r.problems.join(), /tools: AccessDeniedException/);
+  for (const call of runner.calls) assert.match(call.line, /^aws (sts get-caller-identity|eks list-clusters|eks describe-cluster) /);
+  const off = fakeRunner([["aws sts", { code: 255, stderr: "The SSO session has expired" }]]);
+  await assert.rejects(w.searchClusters({ ...deps, runner: off }, c, a, "x"), /sign in to acme-dev first/);
+  assert.match(w.UI_SCRIPT, /api\("\/api\/clusters"/);
+  assert.match(w.UI_SCRIPT, /clusterFields\(r, "acme-prod-main"/);
+});
+
+test("cluster Discover: AKS gives resource group, GKE gives location", async () => {
+  const home = multiHome();
+  const runner = cloudRunner([
+    ["az aks list", { stdout: JSON.stringify([
+      { name: "aks-prod", resourceGroup: "rg-aks", kubernetesVersion: "1.30.4", powerState: { code: "Running" }, apiServerAccessProfile: { enablePrivateCluster: true } },
+      { name: "aks-ops", resourceGroup: "rg-ops", powerState: { code: "Stopped" } }]) }],
+    ["gcloud container clusters list", { stdout: JSON.stringify([
+      { name: "gke-dev", location: "europe-west2", status: "RUNNING", privateClusterConfig: { privateEndpoint: "10.0.0.2" } }]) }],
+  ]);
+  const c = w.loadClientDir(path.join(home, "clients"))[0];
+  const az = c.accounts.find((x) => x.cloud === "azure");
+  const gcp = c.accounts.find((x) => x.cloud === "gcp");
+  let r = await w.searchClusters({ home, runner }, c, az, "prod");
+  assert.deepEqual(r.clusters.map((x) => [x.name, x.resource_group, x.status, x.private]), [["aks-prod", "rg-aks", "Running", true]]);
+  r = await w.searchClusters({ home, runner }, c, az, "");
+  assert.equal(r.total, 2);
+  r = await w.searchClusters({ home, runner }, c, gcp, "gke");
+  assert.deepEqual(r.clusters.map((x) => [x.name, x.location, x.private]), [["gke-dev", "europe-west2", true]]);
+  assert.match(runner.calls.find((x) => x.line.startsWith("az aks list")).line, /--subscription /);
+  assert.match(runner.calls.find((x) => x.line.startsWith("gcloud container")).line, /--project /);
+});
+
 test("name tag: saved from the UI as bastion_name, instance_name and via_name", async () => {
   const home = tmp();
   const body = JSON.parse(JSON.stringify(NEW_CLIENT));

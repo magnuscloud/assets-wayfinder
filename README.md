@@ -173,6 +173,7 @@ Wayfinder works out the right account, role and path, then checks each step.
 | Starter export and import | **Export** on Clients (or `export`) writes one file with chosen client profiles, their accounts and resources, and your environments; others **Import** it (or `import <file>`) and the clients become their own to change | 0.31 |
 | Name tag or instance ID | A bastion host, EC2 server or SSM forward via instance can be given by its instance ID or its **Name** tag (looked up when you connect; none, one or several matches handled). Azure VMs can be entered as VM name + resource group instead of the full resource ID | 0.32 |
 | Find instances by Name tag | **Discover** next to a Name tag or instance ID field searches the account's EC2 instances by part of the Name tag or ID and fills the field with the one you pick | 0.33 |
+| Find clusters by name | **Discover** next to an EKS, AKS or GKE cluster name field lists the account's clusters whose name contains what you typed (any case), with status, version and whether the API server is private; pick one to fill the name (and the resource group for AKS, the location for GKE) | 0.37 |
 | Groups list | Settings > **Groups** keeps the group names; the resource editor picks a resource's Group from a drop-down of them (0.35: no New group option in the editor) | 0.34 |
 | Doctor on start | The UI runs doctor for every resource in the background when it starts; status on every list and on Settings > Resources with Problems only, Diagnose, Re-run doctor | 0.25 |
 
@@ -876,6 +877,14 @@ and Google Cloud) for complete, commented files. Files go in
   Name tag, else its ID. The account must be saved and signed in. (The
   account row's **Discover resources** button still finds servers,
   databases and clusters to add.)
+
+  Cluster name fields (EKS, AKS, GKE) have the same **Discover** button: it
+  lists the account's clusters whose name contains what you typed, with
+  status, Kubernetes version and a note when the API server is public. Pick
+  one to fill the cluster name, plus the resource group (AKS) or location
+  (GKE), and the resource's Name if it is still empty. Read-only calls: `aws
+  eks list-clusters` and `describe-cluster` (first 25 matches), `az aks
+  list`, `gcloud container clusters list`.
 
   The match used when connecting is exact and case-sensitive; commas, quotes, backslashes and the
   `*` `?` wildcards are not accepted. Managed (`mi-`) instances have no EC2

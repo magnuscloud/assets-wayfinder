@@ -56,6 +56,7 @@ only by them):
   for IAM auth, `secretsmanager:GetSecretValue` only if secrets are used.
   Optional: `ec2:DescribeInstances` lets the UI's SSM flags show stopped
   instances (without it they show the SSM agent status only).
+  Optional: `eks:ListClusters` for Discover (account and cluster name field).
 - Azure: Reader on the Bastion and VMs, Virtual Machine User Login (or
   Administrator Login), Azure Kubernetes Service Cluster User Role.
 - Google Cloud: IAP-secured Tunnel User, Compute Viewer (plus OS Login roles
