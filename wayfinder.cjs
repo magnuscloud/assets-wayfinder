@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.34.0";
+const VERSION = "0.34.1";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -4830,16 +4830,20 @@ function uiBrowserApp() {
         "which goes in your audit log, and they are shown in red. prod and production are always production. Removing an environment does not change accounts that use it. Saved on this laptop only."));
     const rows = el("div", { class: "env-list" });
     list.forEach((e, i) => {
-      const n = used(e.name);
       const prodBox = el("input", { type: "checkbox", "aria-label": "Production" });
       prodBox.checked = !!e.prod || e.name === "prod" || e.name === "production";
       prodBox.disabled = e.name === "prod" || e.name === "production";
       prodBox.addEventListener("change", () => { e.prod = prodBox.checked; render(); });
+      const badge = el("span", { class: "badge" + (prodBox.checked ? " prod" : "") });
+      const count = el("span", { class: "note-muted" });
+      const show = () => { const n = e.name ? used(e.name) : 0; badge.textContent = e.name || "-"; count.textContent = n ? "used by " + n + " account" + (n === 1 ? "" : "s") : "not used"; };
+      show();
       rows.append(el("div", { class: "env-row" },
-        field("Name", e.name, (v) => { e.name = v.trim().toLowerCase(); }, { placeholder: "e.g. qa", width: "180px", onChange: render }),
+        // Updated in place: a re-render on blur would swallow a click on Save.
+        field("Name", e.name, (v) => { e.name = v.trim().toLowerCase(); show(); }, { placeholder: "e.g. qa", width: "180px" }),
         el("label", { class: "check-label" }, prodBox, " Production"),
-        el("span", { class: "badge" + (prodBox.checked ? " prod" : "") }, e.name || "-"),
-        el("span", { class: "note-muted" }, n ? "used by " + n + " account" + (n === 1 ? "" : "s") : "not used"),
+        badge,
+        count,
         el("span", { class: "spacer" }),
         el("button", { class: "btn small", disabled: i === 0, title: "Move up", onclick: () => { list.splice(i - 1, 0, list.splice(i, 1)[0]); render(); } }, "\u2191"),
         el("button", { class: "btn small", disabled: i === list.length - 1, title: "Move down", onclick: () => { list.splice(i + 1, 0, list.splice(i, 1)[0]); render(); } }, "\u2193"),
