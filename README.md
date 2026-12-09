@@ -7,8 +7,8 @@
 
 ## Get started
 
-The minimum to set up and run Wayfinder for AWS. For Azure, Google Cloud,
-kubectl or a laptop without internet, see the
+The minimum to set up and run Wayfinder for AWS (servers, databases and EKS).
+For Azure, Google Cloud or a laptop without internet, see the
 [full quick start](#quick-start-windows-powershell) and
 [docs/INSTALL-OFFLINE.md](docs/INSTALL-OFFLINE.md).
 
@@ -19,6 +19,7 @@ kubectl or a laptop without internet, see the
 winget install --id OpenJS.NodeJS.LTS -e
 winget install --id Amazon.AWSCLI -e
 winget install --id Amazon.SessionManagerPlugin -e
+winget install --id Kubernetes.kubectl -e
 winget install --id Git.Git -e
 
 # 2. Get Wayfinder
@@ -40,6 +41,8 @@ curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o /tmp/awsc
 unzip -q /tmp/awscliv2.zip -d /tmp && sudo /tmp/aws/install
 curl -fsSL https://s3.amazonaws.com/session-manager-downloads/plugin/latest/ubuntu_64bit/session-manager-plugin.deb -o /tmp/ssm.deb
 sudo dpkg -i /tmp/ssm.deb
+curl -fsSLo /tmp/kubectl "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
 
 # 2. Get Wayfinder (in your Linux home, not under /mnt/c)
 cd ~
