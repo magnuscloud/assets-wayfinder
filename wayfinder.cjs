@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.32.0";
+const VERSION = "0.33.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -806,6 +806,8 @@ function importStarter(home, parsed, { only, replace = false, environments = tru
       results.push({ client: p.client, action: "failed", error: e.message });
     }
   });
+  const added = parsed.clients.filter((raw, i) => results[i] && ["added", "replaced"].includes(results[i].action));
+  try { rememberGroups(home, groupsInUse(added)); } catch { /* the list is a convenience */ }
   let envsAdded = [];
   if (environments && preview.environments.length) {
     saveSettings(home, { environments: [...loadSettings(home).environments, ...preview.environments] });
@@ -2948,7 +2950,7 @@ const KUBE_PROMPTS = ["short", "full", "off"];
 // wt_window: tabs = every Connect is a tab in one Windows Terminal window;
 // new = a new Windows Terminal window each time.
 const WT_WINDOWS = ["tabs", "new"];
-const DEFAULT_SETTINGS = { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", environments: DEFAULT_ENVIRONMENTS, doctor_on_start: true };
+const DEFAULT_SETTINGS = { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", environments: DEFAULT_ENVIRONMENTS, groups: null, doctor_on_start: true };
 // A WSL distribution name as `wsl.exe -l` shows it; "" is the default one.
 const WSL_DISTRO = /^$|^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -2966,11 +2968,52 @@ function checkEnvironments(list) {
   });
 }
 
+// The resource groups offered in the resource editor. null until the list
+// is first saved: the UI then starts from the groups resources already use.
+// Names keep their case ("Web tier") but must differ in more than case.
+function checkGroups(list) {
+  if (!Array.isArray(list)) throw new Error("groups must be a list of names");
+  if (list.length > 200) throw new Error("at most 200 groups");
+  const seen = new Set();
+  return list.map((g, i) => {
+    const name = typeof g === "string" ? g.trim().replace(/\s+/g, " ") : "";
+    if (!name || name.length > 40 || /[\u0000-\u001f\u007f]/.test(name)) throw new Error(`group ${i + 1}: use 1-40 characters`);
+    if (seen.has(name.toLowerCase())) throw new Error(`group "${name}" is listed twice`);
+    seen.add(name.toLowerCase());
+    return name;
+  });
+}
+
+// Groups the resources of these clients use, A-Z.
+function groupsInUse(clients) {
+  const out = new Map();
+  for (const c of clients) for (const r of c.resources || []) {
+    const g = typeof r.group === "string" ? r.group.trim().replace(/\s+/g, " ") : "";
+    if (g && g.length <= 40 && !out.has(g.toLowerCase())) out.set(g.toLowerCase(), g);
+  }
+  return [...out.values()].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+}
+
+// Add groups that a saved or imported client brings to the list, so the
+// editor offers them next time. If the list was never saved, it starts as
+// every group in use. Groups someone removed from the list are not put back
+// unless a client newly uses them.
+function rememberGroups(home, names) {
+  const s = loadSettings(home);
+  let list = s.groups;
+  if (list === null) list = groupsInUse(loadClientDirLenient(path.join(home, "clients")).clients);
+  const have = new Set(list.map((g) => g.toLowerCase()));
+  const add = groupsInUse([{ resources: names.map((group) => ({ group })) }]).filter((g) => !have.has(g.toLowerCase()));
+  if (s.groups !== null && !add.length) return s.groups;
+  return saveSettings(home, { groups: [...list, ...add].slice(0, 200) }).groups;
+}
+
 function loadSettings(home) {
   let v = {};
   try { v = JSON.parse(fs.readFileSync(path.join(home, "settings.json"), "utf8")); } catch { v = {}; }
   const out = { ...DEFAULT_SETTINGS, ...(isObj(v) ? v : {}) };
   try { out.environments = checkEnvironments(out.environments); } catch { out.environments = DEFAULT_ENVIRONMENTS; }
+  if (out.groups !== null) { try { out.groups = checkGroups(out.groups); } catch { out.groups = null; } }
   if (typeof out.wsl_distro !== "string" || !WSL_DISTRO.test(out.wsl_distro)) out.wsl_distro = "";
   if (!KUBE_PROMPTS.includes(out.kube_prompt)) out.kube_prompt = "short";
   if (!WT_WINDOWS.includes(out.wt_window)) out.wt_window = "tabs";
@@ -3004,6 +3047,7 @@ function saveSettings(home, input, platform = process.platform) {
     next.kube_prompt = input.kube_prompt;
   }
   if (input.environments !== undefined) next.environments = checkEnvironments(input.environments);
+  if (input.groups !== undefined) next.groups = checkGroups(input.groups);
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
   return next;
@@ -3713,7 +3757,10 @@ function createUIHandler(opts) {
               if (exists && !body.replace) return json(res, 409, { error: `a client named "${name}" already exists`, exists: true });
               original = exists ? name : undefined;
             }
+            const before = original ? loadClientDirLenient(clientsDir).clients.find((c) => c.client === original) : undefined;
             const saved = saveClientProfile(clientsDir, data, original);
+            const had = new Set(groupsInUse(before ? [before] : []).map((g) => g.toLowerCase()));
+            try { rememberGroups(opts.home, groupsInUse([saved]).filter((g) => !had.has(g.toLowerCase()))); } catch { /* the list is a convenience */ }
             return json(res, 200, { ok: true, client: saved.client });
           } catch (e) {
             return json(res, 400, { error: e.message, problems: e.problems });
@@ -3981,6 +4028,7 @@ const UI_HTML = `<!DOCTYPE html>
     <button class="nav" data-view="accounts">Cloud accounts <span class="count" data-count="accounts"></span></button>
     <button class="nav" data-view="resources">Resources <span class="count" data-count="resources"></span></button>
     <button class="nav" data-view="environments">Environments</button>
+    <button class="nav" data-view="groups">Groups</button>
     <button class="nav" data-view="terminal">Terminal</button>
     <div class="nav-head">Demo</div>
     <button class="nav demo-nav" id="demo-toggle" type="button">Sample demo</button>
@@ -4158,6 +4206,8 @@ body.demo .topbar { border-bottom: 3px solid #8b6cf0; }
 .manage-bar .chip { margin-bottom: 6px; }
 .type-head { margin: 16px 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
 .type-head:first-of-type { margin-top: 4px; }
+.group-new { display: inline-flex; align-items: flex-end; gap: 8px; }
+.group-new .linkish { padding-bottom: 8px; white-space: nowrap; }
 .table tr.group-row th { background: var(--bg); color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; padding: 6px 8px; text-align: left; }
 .page-help { color: var(--muted); margin: 0 0 12px; max-width: 1100px; }
 .crumb-sep { color: var(--muted); margin: 0 8px; font-weight: 400; }
@@ -4212,13 +4262,29 @@ function uiBrowserApp() {
     eks: "EKS clusters", aks: "AKS clusters", gke: "GKE clusters" };
   const KINDS = { servers: ["ec2", "azure-vm", "gcp-vm"], databases: ["rds", "azure-db", "gcp-db"], kubernetes: ["eks", "aks", "gke"] };
   const VIEW_TITLE = { favorites: "Favorites", servers: "Servers", databases: "Databases", kubernetes: "Kubernetes clusters", all: "All resources",
-    clients: "Clients", client: "Client", accounts: "Cloud accounts", resources: "Resources", environments: "Environments", edit: "Client profile", overview: "Overview", terminal: "Terminal" };
+    clients: "Clients", client: "Client", accounts: "Cloud accounts", resources: "Resources", environments: "Environments", groups: "Groups", edit: "Client profile", overview: "Overview", terminal: "Terminal" };
   // Environments come from Settings; this is the list until they load.
   state.envs = [{ name: "dev" }, { name: "test" }, { name: "uat" }, { name: "staging" }, { name: "prod", prod: true }];
   // An account's environment choices: the list, plus its current value if
   // that was removed from the list, so editing never changes it silently.
   const envOptions = (cur) => state.envs.map((e) => [e.name, e.name + (e.prod ? " (production)" : "")])
     .concat(cur && !state.envs.some((e) => e.name === cur) ? [[cur, cur + " (not in list)"]] : []);
+  // Groups come from Settings > Groups. null until that list is first saved:
+  // then the groups resources already use stand in for it.
+  state.groupList = null;
+  const byName = (a, b) => a.localeCompare(b, undefined, { sensitivity: "base" });
+  const usedGroups = () => {
+    const m = new Map();
+    for (const r of state.resources) { const g = String(r.res.group || "").trim(); if (g && !m.has(g.toLowerCase())) m.set(g.toLowerCase(), g); }
+    return [...m.values()].sort(byName);
+  };
+  const groupNames = () => (state.groupList || usedGroups()).slice().sort(byName);
+  const NEW_GROUP = "\u0001new";
+  // A resource's group choices: no group, the list, its current value if it
+  // was removed from the list (so editing never changes it silently), new.
+  const groupOptions = (cur) => [["", "No group"]].concat(groupNames().map((g) => [g, g]))
+    .concat(cur && !groupNames().some((g) => g === cur) ? [[cur, cur + " (not in list)"]] : [])
+    .concat([[NEW_GROUP, "New group\u2026"]]);
   const CLOUD_LABEL = { aws: "AWS", azure: "Azure", gcp: "Google Cloud", oci: "Oracle Cloud" };
   const TYPES_BY_CLOUD = { aws: ["ec2", "rds", "eks"], azure: ["azure-vm", "azure-db", "aks"], gcp: ["gcp-vm", "gcp-db", "gke"], oci: [] };
   const TYPE_OPTION = { ec2: "EC2 instance", rds: "RDS database", eks: "EKS cluster", "azure-vm": "Azure VM", "azure-db": "Azure database (private endpoint)",
@@ -4318,11 +4384,11 @@ function uiBrowserApp() {
     }
     const navView = state.view === "edit" || state.view === "client" ? "clients" : state.view;
     for (const b of document.querySelectorAll(".nav")) b.classList.toggle("active", b.dataset.view === navView);
-    $("search").disabled = ["clients", "client", "edit", "terminal", "environments", "accounts", "resources"].includes(state.view);
-    if (state.view === "terminal" || state.view === "environments") {
+    $("search").disabled = ["clients", "client", "edit", "terminal", "environments", "groups", "accounts", "resources"].includes(state.view);
+    if (state.view === "terminal" || state.view === "environments" || state.view === "groups") {
       $("empty").hidden = true;
       $("prod-banner").hidden = true;
-      return state.view === "terminal" ? renderTerminal() : renderEnvironments();
+      return state.view === "terminal" ? renderTerminal() : state.view === "groups" ? renderGroupList() : renderEnvironments();
     }
     if (state.view === "accounts" || state.view === "resources") {
       $("empty").hidden = true;
@@ -4757,6 +4823,62 @@ function uiBrowserApp() {
     }
   }
 
+  // Settings > Groups: the group names offered when adding a resource.
+  function renderGroupList() {
+    const groups = $("groups");
+    const list = state.groupDraft || (state.groupDraft = groupNames().map((name) => ({ name })));
+    const used = (name) => state.resources.filter((r) => String(r.res.group || "").trim().toLowerCase() === name.trim().toLowerCase()).length;
+    const box = el("div", { class: "form" },
+      el("h2", null, "Groups"),
+      el("p", { class: "help" }, "The groups you can pick for a resource, such as Web tier or Data. Resource lists are shown by group. " +
+        (state.groupList ? "" : "This list starts with the groups your resources already use; save it to keep it. ") +
+        "Removing a group does not change resources that use it. Saved on this laptop only."));
+    const rows = el("div", { class: "env-list" });
+    list.forEach((g, i) => {
+      const count = el("span", { class: "note-muted" });
+      const show = () => { const n = g.name.trim() ? used(g.name) : 0; count.textContent = n ? "used by " + n + " resource" + (n === 1 ? "" : "s") : "not used"; };
+      show();
+      rows.append(el("div", { class: "env-row" },
+        // Updated in place: a re-render on blur would swallow a click on Save.
+        field("Name", g.name, (v) => { g.name = v; show(); }, { placeholder: "e.g. Web tier", width: "220px" }),
+        count,
+        el("span", { class: "spacer" }),
+        el("button", { class: "btn small danger", onclick: () => { list.splice(i, 1); render(); } }, "Remove")));
+    });
+    if (!list.length) rows.append(el("p", { class: "empty" }, "No groups yet. Add one, or pick New group when you add a resource."));
+    box.append(rows,
+      el("button", { class: "btn small", onclick: () => { list.push({ name: "" }); render(); } }, "Add group"),
+      el("div", { class: "form-actions env-actions" },
+        el("button", { class: "btn primary", onclick: saveGroupList }, "Save"),
+        el("button", { class: "btn", onclick: () => { state.groupDraft = null; render(); } }, "Undo changes")));
+    groups.replaceChildren(box);
+  }
+
+  async function saveGroupList() {
+    const list = state.groupDraft.map((g) => g.name.trim().replace(/\s+/g, " ")).filter(Boolean);
+    const seen = new Set();
+    for (const g of list) {
+      if (g.length > 40) return toast("Group \"" + g.slice(0, 40) + "\u2026\" is too long: use up to 40 characters.", true);
+      if (seen.has(g.toLowerCase())) return toast("Group \"" + g + "\" is listed twice.", true);
+      seen.add(g.toLowerCase());
+    }
+    if (state.demo) {
+      state.groupList = list;
+      state.groupDraft = null;
+      render();
+      return toast("Sample demo: changed for this demo only.");
+    }
+    try {
+      const view = await api("/api/settings", { method: "PUT", body: { groups: list } });
+      state.groupList = view.settings.groups;
+      state.groupDraft = null;
+      toast("Saved " + state.groupList.length + " group" + (state.groupList.length === 1 ? "" : "s") + ".");
+      render();
+    } catch (e) {
+      toast(e.message, true);
+    }
+  }
+
   // ---- Clients list and client detail ----
 
   const SIGNIN_LABEL = { sso: "AWS SSO", sts: "AWS temporary keys", azure: "Microsoft Entra ID", gcp: "Google account", oci: "Oracle Cloud sign-in" };
@@ -4875,7 +4997,7 @@ function uiBrowserApp() {
           try { data = await api("/api/reachability", { method: "POST", body: { account: name } }); } catch (e) { data = { signedIn: false, reason: e.message, instances: {} }; }
         }
         reach[name] = { pending: false, at: Date.now(), data };
-        if (!["clients", "edit", "terminal", "environments", "accounts", "resources", "overview"].includes(state.view)) render();
+        if (!["clients", "edit", "terminal", "environments", "groups", "accounts", "resources", "overview"].includes(state.view)) render();
       })();
     }
   }
@@ -5477,7 +5599,14 @@ function uiBrowserApp() {
         field("Account", r.account, (v) => { r.account = v; fitType(r); if (r.mode === "ssm-forward") prefillVia(r, !r.viaTyped); render(); }, { options: accountOptions }),
         field("Type", r.type, (v) => { r.type = v; render(); }, { options: types.map((t) => [t, TYPE_OPTION[t]]) }),
         field("Name", r.name, (v) => { r.name = v.toLowerCase(); }, { placeholder: "web-01", width: "150px" }),
-        field("Group (optional)", r.group, (v) => { r.group = v; }, { placeholder: "Web tier", width: "140px", onChange: render, hint: "Resources are listed by group" }),
+        r.groupNew
+          ? el("span", { class: "group-new" },
+            field("New group", r.group, (v) => { r.group = v; }, { placeholder: "Web tier", width: "140px", hint: "Added to Settings > Groups when you save" }),
+            el("button", { class: "linkish", onclick: () => { r.groupNew = false; r.group = r.groupWas || ""; render(); } }, "Pick from list"))
+          : field("Group (optional)", r.group || "", (v) => {
+            if (v === NEW_GROUP) { r.groupWas = r.group || ""; r.groupNew = true; r.group = ""; render(); setTimeout(() => { const f = document.querySelector(".group-new input"); if (f) f.focus(); }, 0); return; }
+            r.group = v; render();
+          }, { options: groupOptions(String(r.group || "")), hint: "Resources are listed by group. Edit the choices in Settings > Groups" }),
         el("button", { class: "btn small danger", onclick: () => { d.resources.splice(i, 1); render(); } }, "Remove"));
       const specific = el("div", { class: "fields" });
       const modeFields = () => {
@@ -5735,6 +5864,8 @@ function uiBrowserApp() {
       if (r.mode === "ssm-forward" && acct && r.via && (r.viaBy === "name" ? acct.bastion_name : acct.bastion) === String(r.via).trim()) delete r.via; // follows the bastion
       if (r.instanceBy === "name") { r.instance_name = r.instance_id; delete r.instance_id; }
       if (r.viaBy === "name") { r.via_name = r.via; delete r.via; }
+      delete r.groupNew; delete r.groupWas;
+      if (typeof r.group === "string") { r.group = r.group.trim().replace(/\s+/g, " "); if (!r.group) delete r.group; }
       if (r.type === "azure-vm" && r.vmBy === "name") {
         r.resource_id = r.vmName && r.vmGroup && acct && acct.subscription
           ? "/subscriptions/" + String(acct.subscription).trim() + "/resourceGroups/" + r.vmGroup + "/providers/Microsoft.Compute/virtualMachines/" + r.vmName : "";
@@ -6294,6 +6425,7 @@ function uiBrowserApp() {
     state.favorites = new Set(d.favorites);
     state.health = d.health;
     state.lastDemoHealth = d.health;
+    state.groupList = null;
     $("version").textContent = "sample";
   }
 
@@ -6337,6 +6469,7 @@ function uiBrowserApp() {
     try {
       const [data, favs, settings] = await Promise.all([api("/api/clients"), api("/api/favorites"), api("/api/settings").catch(() => null)]);
       if (settings && settings.settings.environments) state.envs = settings.settings.environments;
+      if (settings) state.groupList = Array.isArray(settings.settings.groups) ? settings.settings.groups : null;
       if (settings) state.doctorOnStart = settings.settings.doctor_on_start !== false;
       healthSeen = "";
       pollHealth();
@@ -6366,7 +6499,7 @@ function uiBrowserApp() {
     }
   }
 
-  for (const b of document.querySelectorAll(".nav[data-view]")) b.addEventListener("click", () => { state.view = b.dataset.view; state.envDraft = null; render(); });
+  for (const b of document.querySelectorAll(".nav[data-view]")) b.addEventListener("click", () => { state.view = b.dataset.view; state.envDraft = null; state.groupDraft = null; render(); });
   $("account").addEventListener("change", (e) => {
     state.account = e.target.value;
     const entry = state.accounts.find((a) => a.account.name === state.account);
@@ -6843,7 +6976,7 @@ module.exports = {
   doctor, formatReport, createUIHandler, startUI, saveFavorites, loadFavorites, main, UI_SCRIPT, UI_HTML,
   exportStarter, parseStarter, previewStarter, importStarter, starterFileName, STARTER_KIND,
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
-  kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, windowTitle, cleanTitle, KUBE_BASHRC, wslBrowser, WSL_BROWSER_SH, windowFor, wslProfileName, stripJsonComments, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
+  kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, windowTitle, cleanTitle, KUBE_BASHRC, wslBrowser, WSL_BROWSER_SH, windowFor, wslProfileName, stripJsonComments, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, checkGroups, groupsInUse, rememberGroups, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
   parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,
   findByNameTags, pickByNameTag, resolveInstance,
 };

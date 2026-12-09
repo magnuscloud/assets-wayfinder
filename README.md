@@ -78,6 +78,7 @@ Wayfinder works out the right account, role and path, then checks each step.
 | SSM status flags | Each server (and SSM forward database or cluster, via its bastion) shows whether its instance is running with the SSM agent online; **Check SSM** refreshes | 0.24 |
 | Starter export and import | **Export** on Clients (or `export`) writes one file with chosen client profiles, their accounts and resources, and your environments; others **Import** it (or `import <file>`) and the clients become their own to change | 0.31 |
 | Name tag or instance ID | A bastion host, EC2 server or SSM forward via instance can be given by its instance ID or its **Name** tag (looked up when you connect; none, one or several matches handled). Azure VMs can be entered as VM name + resource group instead of the full resource ID | 0.32 |
+| Groups list | Settings > **Groups** keeps the group names; the resource editor picks a resource's Group from a drop-down of them, or adds a new one | 0.33 |
 | Doctor on start | The UI runs doctor for every resource in the background when it starts; status on every list and on Settings > Resources with Problems only, Diagnose, Re-run doctor | 0.25 |
 
 Windows is the main target today; macOS and Linux work for the CLI and UI
@@ -660,6 +661,19 @@ Removing an environment leaves accounts that use it unchanged. The list is
 saved in `<home>/settings.json` as `environments`, so the CLI uses it too.
 
 ![Environments settings](docs/ui-environments.png)
+
+### Groups
+
+**Settings > Groups** holds the group names you can pick for a resource,
+such as Web tier or Data. When you add or edit a resource, **Group** is a
+drop-down of these names (plus **No group**); pick **New group...** to type
+a new one, which is added to the list when you save the client. Until you
+first save the list, it shows the groups your resources already use.
+Removing a group leaves resources that use it unchanged (the editor shows
+it as "not in list"). Saved in `<home>/settings.json` as `groups`; imported
+clients add their groups too.
+
+![Groups settings](docs/ui-group-list.png)
 
 From the list you can also add, edit, import or delete client profiles.
 Every save is validated and written as `<home>/clients/<client>.yaml`, so

@@ -1360,8 +1360,8 @@ test("planTerminal: default console, Windows Terminal, iTerm2 and Linux terminal
 test("settings: saved per laptop, only known choices accepted", async () => {
   const home = cliHome();
   const ENVS = [{ name: "dev" }, { name: "test" }, { name: "uat" }, { name: "staging" }, { name: "prod", prod: true }];
-  assert.deepEqual(w.loadSettings(home), { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", environments: ENVS, doctor_on_start: true });
-  assert.deepEqual(w.saveSettings(home, { shell: "git-bash", terminal: "windows-terminal" }, "win32"), { terminal: "windows-terminal", shell: "git-bash", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", environments: ENVS, doctor_on_start: true });
+  assert.deepEqual(w.loadSettings(home), { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", environments: ENVS, groups: null, doctor_on_start: true });
+  assert.deepEqual(w.saveSettings(home, { shell: "git-bash", terminal: "windows-terminal" }, "win32"), { terminal: "windows-terminal", shell: "git-bash", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", environments: ENVS, groups: null, doctor_on_start: true });
   assert.equal(w.saveSettings(home, { kube_prompt: "full" }).kube_prompt, "full");
   assert.throws(() => w.saveSettings(home, { kube_prompt: "fancy" }), /kube_prompt must be one of: short, full, off/);
   w.saveSettings(home, { kube_prompt: "short" });
@@ -1384,6 +1384,28 @@ test("settings: environments list is editable and decides production", async () 
   // A broken list in the file falls back to the defaults.
   fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify({ environments: "nope" }));
   assert.equal(w.loadSettings(home).environments.find((e) => e.prod).name, "prod");
+});
+
+test("settings: groups list keeps case, rejects repeats, and learns from saved clients", async () => {
+  const home = tmp();
+  assert.equal(w.loadSettings(home).groups, null);
+  assert.deepEqual(w.saveSettings(home, { groups: ["  Web   tier ", "Data"] }).groups, ["Web tier", "Data"]);
+  assert.throws(() => w.saveSettings(home, { groups: ["Data", "data"] }), /listed twice/);
+  assert.throws(() => w.saveSettings(home, { groups: ["x".repeat(41)] }), /1-40 characters/);
+  assert.deepEqual(w.saveSettings(home, { groups: [] }).groups, []);
+  // Never saved: the first client saved seeds the list with every group in use.
+  const fresh = tmp();
+  let r = await api2(fresh, "PUT", "/api/client", { client: { ...NEW_CLIENT, resources: [{ ...NEW_CLIENT.resources[0], group: "Billing" }] } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(w.loadSettings(fresh).groups, ["Billing"]);
+  // A group removed from the list stays out when the client is saved again
+  // unchanged, and a new group a client starts using is added.
+  w.saveSettings(fresh, { groups: ["Web"] });
+  r = await api2(fresh, "PUT", "/api/client", { client: { ...NEW_CLIENT, resources: [{ ...NEW_CLIENT.resources[0], group: "Billing" }] }, original: "globex" });
+  assert.deepEqual(w.loadSettings(fresh).groups, ["Web"]);
+  r = await api2(fresh, "PUT", "/api/client", { client: { ...NEW_CLIENT, resources: [{ ...NEW_CLIENT.resources[0], group: "Payments" }] }, original: "globex" });
+  assert.deepEqual(w.loadSettings(fresh).groups, ["Web", "Payments"]);
+  assert.deepEqual(w.groupsInUse([{ resources: [{ group: "b" }, { group: "A" }, { group: "a" }, {}] }]), ["A", "b"]);
 });
 
 test("ui: an environment marked production asks for a reason", async () => {
