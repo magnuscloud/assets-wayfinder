@@ -177,8 +177,8 @@ every command and option.
 
 A **Wayfinder** shortcut on your Windows desktop, with the Wayfinder icon,
 that pulls the latest version and starts the UI. Run the block for your setup
-once in **Windows PowerShell** (not as admin). Run it again if you move the
-repository.
+once, from the repository folder (no admin needed). Run it again if you move
+the repository.
 
 ### Windows (PowerShell)
 
@@ -199,29 +199,29 @@ $s.Save()
 
 ### WSL (Ubuntu)
 
-Node.js and git must be installed inside Ubuntu, and the repository cloned
-there. Set `$distro` and `$repo` to your distro name (`wsl -l -v`) and the
-repository's path inside WSL, then run this in Windows PowerShell:
+Node.js and git must be installed inside your WSL distro, with the
+repository cloned there. Run this in **bash inside WSL, from the repository
+folder**. It takes the repository path and distro name from where you run
+it:
 
-```powershell
-$distro = "Ubuntu"
-$repo   = "~/projects/others/assets-wayfinder"     # path inside WSL
+```bash
+repo="$(pwd)"
+distro="$WSL_DISTRO_NAME"
 # Windows cannot load an icon from inside WSL, so copy it to your Windows profile
-$icoDir = "$env:LOCALAPPDATA\Wayfinder"
-New-Item -ItemType Directory -Force $icoDir | Out-Null
-$src = wsl.exe -d $distro -- bash -c "wslpath -w $repo/docs/brand/wayfinder.ico"
-Copy-Item $src "$icoDir\wayfinder.ico" -Force
-$desk = [Environment]::GetFolderPath("Desktop")
-$s = (New-Object -ComObject WScript.Shell).CreateShortcut("$desk\Wayfinder (WSL).lnk")
-$s.TargetPath = "wsl.exe"
-$s.Arguments  = "-d $distro -- bash -ic `"cd $repo && git pull && node wayfinder.cjs ui; exec bash`""
-$s.IconLocation = "$icoDir\wayfinder.ico,0"
-$s.Save()
+win_dir="$(wslpath "$(cd /mnt/c && cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')")/Wayfinder"
+mkdir -p "$win_dir" && cp docs/brand/wayfinder.ico "$win_dir/"
+ico="$(wslpath -w "$win_dir/wayfinder.ico")"
+powershell.exe -NoProfile -Command "
+\$desk = [Environment]::GetFolderPath('Desktop')
+\$s = (New-Object -ComObject WScript.Shell).CreateShortcut(\"\$desk\\Wayfinder (WSL).lnk\")
+\$s.TargetPath = 'wsl.exe'
+\$s.Arguments = '-d $distro --cd \"$repo\" -- bash -ic \"git pull && node wayfinder.cjs ui; exec bash\"'
+\$s.IconLocation = '$ico,0'
+\$s.Save()"
 ```
 
 `bash -ic` starts an interactive shell, so a Node.js installed with asdf, nvm
-or similar (set up in `~/.bashrc`) is found. If the repository is on the
-Windows drive instead, use its WSL path, such as `/mnt/c/...`.
+or similar (set up in `~/.bashrc`) is found.
 
 ## Connecting to AWS
 
