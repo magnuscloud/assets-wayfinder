@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.36.0";
+const VERSION = "0.36.1";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -4256,6 +4256,9 @@ body.demo .topbar { border-bottom: 3px solid #8b6cf0; }
 .item-status-text { flex: 0 1 auto; max-width: 60%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .item-status.fail .item-status-text { color: var(--fail); font-weight: 600; } .item-status.warn .item-status-text { color: var(--warn); font-weight: 600; }
 .item-status-hint { flex: 1 1 0; min-width: 0; color: var(--text); background: #fff6e0; border-radius: 4px; padding: 2px 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item.item-error { border-color: #d64545; background: #fff5f5; box-shadow: 0 0 0 2px #f3b9ba; }
+.item-error-text { color: #8f1d20; font-weight: 600; margin-bottom: 8px; }
+.error .err-row { margin-top: 4px; } .error .err-row .linkish { color: #8f1d20; font-weight: 600; }
 .item.item-fail { border-color: #f3b9ba; background: #fffafa; } .item.item-warn { border-color: #f1d79c; background: #fffdf6; }
 .via-note { align-self: center; margin-top: 18px; }
 .manage-bar { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; max-width: 1100px; align-items: flex-end; }
@@ -5377,7 +5380,7 @@ function uiBrowserApp() {
     state.draftOriginal = c ? c.client : null;
     state.manageKey = null;
     state.draft = draftOf(c);
-    state.draftError = "";
+    state.draftError = ""; state.draftRowErrors = {};
     state.view = "edit";
     render();
   }
@@ -5422,7 +5425,7 @@ function uiBrowserApp() {
     state.draftOriginal = state.manageKey;
     state.draft = c ? draftOf(c) : null;
     state.draftBase = state.draft ? JSON.stringify(draftForSave()) : "";
-    state.draftError = "";
+    state.draftError = ""; state.draftRowErrors = {};
     if (state.manageAccount && !(state.draft && state.draft.accounts.some((a) => a.name === state.manageAccount))) state.manageAccount = "";
   }
   const manageDirty = () => !!(state.manageKey && state.draft && JSON.stringify(draftForSave()) !== state.draftBase);
@@ -5467,7 +5470,8 @@ function uiBrowserApp() {
     groups.append(el("p", { class: "help page-help" }, kind === "accounts"
       ? "Pick a client to see and edit only its AWS accounts, Azure subscriptions and Google Cloud projects. Changes are saved to the client's profile file."
       : "Pick a client, then an account, to see and edit only that account's servers, databases and clusters. Changes are saved to the client's profile file."), bar);
-    if (state.draftError) groups.append(el("div", { class: "error" }, state.draftError));
+    const errBox = saveErrorBox();
+    if (errBox) groups.append(errBox);
     const box = el("div");
     groups.append(box);
     if (kind === "resources") box.append(doctorBar(d));
@@ -5498,7 +5502,7 @@ function uiBrowserApp() {
       toast("Saved " + out.client + ".");
       render();
     } catch (e) {
-      state.draftError = e.message;
+      setSaveError(e.message);
       render();
       window.scrollTo(0, 0);
     }
@@ -5521,7 +5525,9 @@ function uiBrowserApp() {
     const d = state.draft;
     const groups = opts.into || $("groups");
     if (!opts.into) groups.replaceChildren();
-    if (state.draftError) groups.append(el("div", { class: "error" }, state.draftError));
+    // The Settings pages show the save error above their own bar.
+    const errBox = opts.into ? null : saveErrorBox();
+    if (errBox) groups.append(errBox);
     const hasAws = d.accounts.some((a) => cloudOf(a) === "aws");
 
     // Client and sign-in, one block per cloud the client uses.
@@ -5749,7 +5755,9 @@ function uiBrowserApp() {
         el("span", { class: "item-status-text" }, healthText(hk)),
         (state.healthInfo[hk] || {}).hint && hs !== "pass" ? el("span", { class: "item-status-hint", title: state.healthInfo[hk].hint }, state.healthInfo[hk].hint) : null,
         el("button", { class: "btn small", title: "Run doctor for this resource and show every check", onclick: () => runDoctor(r.account, r.name) }, "Diagnose")) : null;
-      (byType[g] = byType[g] || []).push(el("div", { class: "item" + (hs === "fail" ? " item-fail" : hs === "warn" ? " item-warn" : "") }, statusLine, common, specific));
+      const rowErr = (state.draftRowErrors || {})[i];
+      const errLine = rowErr ? el("div", { class: "item-error-text" }, "Not saved: " + rowErr.join("; ")) : null;
+      (byType[g] = byType[g] || []).push(el("div", { class: "item" + (rowErr ? " item-error" : hs === "fail" ? " item-fail" : hs === "warn" ? " item-warn" : ""), "data-res": String(i) }, errLine, statusLine, common, specific));
     });
     for (const g of groupKeys(Object.keys(byType))) {
       resources.append(el("h4", { class: "type-head" }, groupTitle(g) + " ", el("span", { class: "count" }, "(" + byType[g].length + ")")), ...byType[g]);
@@ -5797,14 +5805,14 @@ function uiBrowserApp() {
         state.draftOriginal = out.client;
         state.draft = draftOf(state.clients.find((c) => c.client === out.client));
       }
-      state.draftError = "";
+      state.draftError = ""; state.draftRowErrors = {};
       render();
       return true;
     } catch (e) {
-      state.draftError = e.message;
+      setSaveError(e.message);
       render();
       window.scrollTo(0, 0);
-      toast("Not saved, so Discover did not run: " + e.message, true);
+      toast("Not saved, so Discover did not run. See the problems above.", true);
       return false;
     }
   }
@@ -6022,7 +6030,66 @@ function uiBrowserApp() {
         if (r.mode === "bastion-forward" && acct && acct.jump_vm && r.via === acct.jump_vm) delete r.via;
       }
     }
+    // A row that was added but never filled in (no name and nothing that
+    // says which server, database or cluster) is left out of the file, so
+    // it can't block the save. saveIndex maps each saved resource back to
+    // its row in the draft, so save errors can point at the right row.
+    state.saveIndex = [];
+    d.resources = d.resources.filter((r, i) => {
+      const blank = !String(r.name || "").trim() && Object.keys(r).every((k) =>
+        ["name", "type", "account", "group", "mode", "db_auth", "os"].includes(k) || String(r[k] == null ? "" : r[k]).trim() === "");
+      if (!blank) state.saveIndex.push(i);
+      return !blank;
+    });
     return d;
+  }
+
+  // Turns the server's "resources[7] (name): ..." problems into words that
+  // name the row as it shows on the page, and remembers which rows to mark.
+  function resRowLabel(i) {
+    const r = state.draft && state.draft.resources[i];
+    if (!r) return "Resource " + (i + 1);
+    const same = state.draft.resources.filter((x) => x.account === r.account && x.type === r.type);
+    const type = TYPE_OPTION[r.type] || r.type || "resource";
+    return (r.name ? type + " \u201c" + r.name + "\u201d" : "New " + type + " (no name yet)") +
+      (same.length > 1 ? ", " + (same.indexOf(r) + 1) + " of " + same.length : "") + " in " + (r.account || "no account");
+  }
+  function setSaveError(msg) {
+    state.draftRowErrors = {};
+    const lines = String(msg || "").split("\n").map((line) => {
+      const m = /^(\s*-\s*)resources\[(\d+)\](?: \([^)]*\))?: (.*)$/.exec(line);
+      if (!m) return line;
+      const i = (state.saveIndex || [])[Number(m[2])];
+      const idx = i === undefined ? Number(m[2]) : i;
+      (state.draftRowErrors[idx] = state.draftRowErrors[idx] || []).push(m[3]);
+      return null;
+    }).filter((l) => l !== null);
+    const head = lines.filter((l) => !/^invalid client file:\s*$/.test(l));
+    state.draftError = head.length ? "Not saved:\n" + head.join("\n") : Object.keys(state.draftRowErrors).length ? "Not saved." : String(msg || "");
+  }
+  // The save error box: general problems as text, then one line per
+  // resource row with a problem; clicking it scrolls to the marked row.
+  function saveErrorBox() {
+    const rows = state.draftRowErrors || {};
+    const idxs = Object.keys(rows).map(Number).sort((a, b) => a - b);
+    if (!state.draftError && !idxs.length) return null;
+    const box = el("div", { class: "error" }, state.draftError);
+    if (idxs.length) box.append(el("div", null, "Fix the highlighted resource" + (idxs.length > 1 ? "s" : "") + " below, or remove " + (idxs.length > 1 ? "them" : "it") + ":"));
+    for (const i of idxs) {
+      box.append(el("div", { class: "err-row" }, el("button", { class: "linkish", onclick: () => showResRow(i) }, resRowLabel(i)),
+        ": " + rows[i].join("; ")));
+    }
+    return box;
+  }
+  function showResRow(i) {
+    let row = document.querySelector('[data-res="' + i + '"]');
+    const r = state.draft && state.draft.resources[i];
+    if (!row && r) {
+      if (state.view === "resources") { state.manageAccount = r.account && state.draft.accounts.some((a) => a.name === r.account) ? r.account : ""; state.problemsOnly = false; }
+      render();
+      row = document.querySelector('[data-res="' + i + '"]');
+    }
+    if (row) { row.scrollIntoView({ behavior: "smooth", block: "center" }); const f = row.querySelector("input, select"); if (f) f.focus({ preventScroll: true }); }
   }
 
   async function saveDraft() {
@@ -6044,7 +6111,7 @@ function uiBrowserApp() {
       render();
       refreshSignIn();
     } catch (e) {
-      state.draftError = e.message;
+      setSaveError(e.message);
       render();
       window.scrollTo(0, 0);
     }
