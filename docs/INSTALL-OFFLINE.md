@@ -84,11 +84,12 @@ shortcut on your desktop that starts the UI (no admin needed):
 
 ```powershell
 Copy-Item .\docs\brand\wayfinder.ico "$HOME\wayfinder\"
-$s = (New-Object -ComObject WScript.Shell).CreateShortcut("$HOME\Desktop\Wayfinder.lnk")
+$desk = [Environment]::GetFolderPath("Desktop")   # also finds a OneDrive desktop
+$s = (New-Object -ComObject WScript.Shell).CreateShortcut("$desk\Wayfinder.lnk")
 $s.TargetPath = "$env:LOCALAPPDATA\Programs\node\node.exe"
 $s.Arguments = "wayfinder.cjs ui"
 $s.WorkingDirectory = "$HOME\wayfinder"
-$s.IconLocation = "$HOME\wayfinder\wayfinder.ico"
+$s.IconLocation = "$HOME\wayfinder\wayfinder.ico,0"   # the ,0 is required
 $s.Save()
 ```
 
