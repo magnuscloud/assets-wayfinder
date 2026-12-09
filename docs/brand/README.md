@@ -2,8 +2,7 @@
 
 The symbol is a W drawn as one route: it starts at an open ring (where you
 are) and ends at a green dot (the private server, database or cluster you
-reach). The wordmark is "WAYFINDER" in Inter Bold capitals with wide letter
-spacing, converted to outlines so it looks the same everywhere without the
+reach). The wordmark is "Wayfinder" in Inter Bold, title case, converted to outlines so it looks the same everywhere without the
 font installed.
 
 ## Files
@@ -39,5 +38,4 @@ The SVG files are the masters. Make any other size from them.
 - Use the white lockup on dark or photo backgrounds, the pine one on light.
 - The end dot is always green. Do not recolor, stretch, rotate, outline or
   add effects to the symbol, and do not retype the wordmark in another font.
-- In running text, write the name as "Wayfinder". The capitals are only for
-  the logo.
+- In running text, write the name as "Wayfinder", the same as the logo.
