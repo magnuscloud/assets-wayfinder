@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.37.0";
+const VERSION = "0.38.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -4410,6 +4410,9 @@ function uiBrowserApp() {
   const TYPES_BY_CLOUD = { aws: ["ec2", "rds", "eks"], azure: ["azure-vm", "azure-db", "aks"], gcp: ["gcp-vm", "gcp-db", "gke"], oci: [] };
   const TYPE_OPTION = { ec2: "EC2 instance", rds: "RDS database", eks: "EKS cluster", "azure-vm": "Azure VM", "azure-db": "Azure database (private endpoint)",
     aks: "AKS cluster", "gcp-vm": "Google Cloud VM", "gcp-db": "Cloud SQL / database (private IP)", gke: "GKE cluster" };
+  // Category pages: what one item is called, for buttons and headings.
+  const KIND_NOUN = { servers: ["server", "servers"], databases: ["database", "databases"], kubernetes: ["Kubernetes cluster", "Kubernetes clusters"] };
+  const KIND_TYPES_HELP = { servers: "EC2 instances, Azure VMs and Google Cloud VMs", databases: "RDS, Azure and Google Cloud databases", kubernetes: "EKS, AKS and GKE clusters" };
   const ACTION = { ec2: "ssh", "azure-vm": "ssh", "gcp-vm": "ssh", rds: "db", "azure-db": "db", "gcp-db": "db", eks: "kube", aks: "kube", gke: "kube" };
   const cloudOf = (a) => (a && a.cloud) || "aws";
   // How an AWS account signs in: its own choice, else the client's default.
@@ -4516,6 +4519,14 @@ function uiBrowserApp() {
       $("prod-banner").hidden = true;
       return renderManage(state.view);
     }
+    // Servers, Databases and Kubernetes: Add or remove opens the same
+    // editor, limited to that page's resource types.
+    if (KINDS[state.view] && state.editKind === state.view && state.clients.length && !state.demo) {
+      $("empty").hidden = true;
+      $("prod-banner").hidden = true;
+      $("search").disabled = true;
+      return renderManage("resources", state.view);
+    }
     if (state.view === "clients" || state.view === "client" || state.view === "edit") {
       $("empty").hidden = true;
       $("prod-banner").hidden = true;
@@ -4541,15 +4552,25 @@ function uiBrowserApp() {
       groups.append(el("h3", null, "Active sessions"), sessionList());
       if (!rows.length) groups.append(el("h3", null, "Favorites"));
     }
+    const editBtn = KINDS[state.view] ? el("button", { class: "btn small", title: "Add, change or remove " + KIND_NOUN[state.view][1] + " in a client's profile",
+      onclick: () => {
+        if (state.demo) return toast("Sample demo: exit the sample demo to add or remove your own " + KIND_NOUN[state.view][1] + ".");
+        // Start from the saved profile, on the top bar's account if one is picked.
+        state.editKind = state.view; state.problemsOnly = false; state.draft = null; state.manageKey = null;
+        startManage(state.clientPick || (state.account && (state.accounts.find((x) => x.account.name === state.account) || {}).client) || state.clients[0].client);
+        state.manageAccount = state.account && state.draft && state.draft.accounts.some((x) => x.name === state.account) ? state.account : "";
+        render(); window.scrollTo(0, 0);
+      } }, "Add or remove " + KIND_NOUN[state.view][1]) : null;
     if (!rows.length) {
+      if (editBtn) groups.append(el("div", { class: "list-tools" }, editBtn));
       $("empty").textContent = state.view === "favorites"
         ? "No favorites yet. Open a resource list and click the star next to the ones you use often."
         : "No resources match.";
-      // Keep the sessions above the message.
+      // Keep the sessions (or the Add button) above the message.
       if (groups.childNodes.length) { groups.append(el("p", { class: "empty" }, $("empty").textContent)); $("empty").hidden = true; }
       return;
     }
-    groups.append(el("div", { class: "list-tools" }, ssmRefreshButton(rows), groupToggle()));
+    groups.append(el("div", { class: "list-tools" }, editBtn, ssmRefreshButton(rows), groupToggle()));
     ensureReach(rows);
     for (const g of groupKeys(rows.map((r) => groupKeyOf(r.res)))) {
       const inGroup = rows.filter((r) => groupKeyOf(r.res) === g)
@@ -5503,7 +5524,9 @@ function uiBrowserApp() {
     $("modal-cancel").onclick = () => { $("modal").hidden = true; if (onCancel) onCancel(); };
   }
 
-  function renderManage(kind) {
+  // kind is "accounts" or "resources" (the Settings pages). cat is set when
+  // a Servers, Databases or Kubernetes page edits only its own types.
+  function renderManage(kind, cat) {
     const groups = $("groups");
     groups.replaceChildren();
     if (!state.clients.length) {
@@ -5520,30 +5543,50 @@ function uiBrowserApp() {
       { options: state.clients.map((c) => [c.client, c.client]), width: "220px" });
     const bar = el("div", { class: "fields manage-bar" }, clientSel);
     if (kind === "resources") {
-      const named = d.accounts.filter((a) => a.name);
+      const inCat = (r) => !cat || KINDS[cat].includes(r.type);
+      const named = d.accounts.filter((a) => a.name && (!cat || TYPES_BY_CLOUD[cloudOf(a)].length));
+      if (cat && state.manageAccount && !named.some((a) => a.name === state.manageAccount)) state.manageAccount = "";
+      const noun = cat ? KIND_NOUN[cat][1] : "resources";
       bar.append(field("Account", state.manageAccount, (v) => { state.manageAccount = v; render(); },
-        { options: [["", "All accounts (" + d.resources.length + " resources)"]].concat(named.map((a) =>
-          [a.name, a.name + " (" + CLOUD_LABEL[cloudOf(a)] + ", " + d.resources.filter((r) => r.account === a.name).length + ")"])), width: "300px" }));
+        { options: [["", "All accounts (" + d.resources.filter(inCat).length + " " + noun + ")"]].concat(named.map((a) =>
+          [a.name, a.name + " (" + CLOUD_LABEL[cloudOf(a)] + ", " + d.resources.filter((r) => r.account === a.name && inCat(r)).length + ")"])), width: "300px" }));
+      if (cat) {
+        // Discover in the chosen account (or the only one), this page's types only.
+        const target = state.manageAccount || (named.length === 1 ? named[0].name : "");
+        bar.append(el("button", { class: "btn", title: target ? "Saves any changes, then finds " + noun + " in " + target : "Pick an account first",
+          disabled: !target, onclick: () => saveThenDiscover(target, false, cat) }, "Discover " + noun));
+      }
     }
     const dirty = manageDirty();
     bar.append(...[el("span", { class: "spacer" }),
       dirty ? el("span", { class: "chip part" }, "Unsaved changes") : null,
       el("button", { class: "btn primary", disabled: !dirty, onclick: saveManage }, "Save changes"),
       el("button", { class: "btn", disabled: !dirty, onclick: () => { startManage(state.manageKey); render(); } }, "Undo changes"),
-      el("button", { class: "btn", onclick: () => openClient(state.manageKey) }, "Client page")].filter(Boolean));
-    groups.append(el("p", { class: "help page-help" }, kind === "accounts"
+      cat ? el("button", { class: "btn", title: "Back to the " + KIND_NOUN[cat][1] + " list", onclick: () => leaveCategoryEdit(cat) }, "Done")
+        : el("button", { class: "btn", onclick: () => openClient(state.manageKey) }, "Client page")].filter(Boolean));
+    groups.append(el("p", { class: "help page-help" }, cat
+      ? "Add or remove " + KIND_NOUN[cat][1] + " for one client at a time. Only " + KIND_TYPES_HELP[cat] + " can be added here; other resources are in their own pages and in Settings > Resources. Changes are saved to the client's profile file."
+      : kind === "accounts"
       ? "Pick a client to see and edit only its AWS accounts, Azure subscriptions and Google Cloud projects. Changes are saved to the client's profile file."
       : "Pick a client, then an account, to see and edit only that account's servers, databases and clusters. Changes are saved to the client's profile file."), bar);
     const errBox = saveErrorBox();
     if (errBox) groups.append(errBox);
     const box = el("div");
     groups.append(box);
-    if (kind === "resources") box.append(doctorBar(d));
-    renderEditor({ only: kind, account: kind === "resources" ? state.manageAccount : "", into: box, problemsOnly: kind === "resources" && state.problemsOnly });
+    if (kind === "resources" && !cat) box.append(doctorBar(d));
+    renderEditor({ only: kind, kind: cat, account: kind === "resources" ? state.manageAccount : "", into: box, problemsOnly: kind === "resources" && !cat && state.problemsOnly });
     if (kind === "resources" && state.problemsOnly && !box.querySelector(".item")) box.append(el("p", { class: "empty" }, "No problems found in the last doctor run" + (state.manageAccount ? " for " + state.manageAccount : "") + "."));
     // Edits mark the page as changed without re-rendering every keystroke.
     box.addEventListener("input", refreshDirty);
     box.addEventListener("change", refreshDirty);
+  }
+
+  // Back to a category list; asks first when there are unsaved changes.
+  function leaveCategoryEdit(cat) {
+    const go = () => { state.editKind = null; startManage(state.manageKey); render(); };
+    if (!manageDirty()) return go();
+    modal({ title: "Discard unsaved changes?", text: "You have unsaved changes to " + state.manageKey + ". Save them first, or discard them and go back to the " + KIND_NOUN[cat][1] + " list.",
+      okLabel: "Discard changes", onOk: async () => go() });
   }
 
   function refreshDirty() {
@@ -5584,7 +5627,8 @@ function uiBrowserApp() {
   }
 
   // The client editor. opts.only shows just "accounts" or "resources" (the
-  // Settings pages); opts.account limits resources to one account.
+  // Settings pages); opts.account limits resources to one account; opts.kind
+  // ("servers", "databases" or "kubernetes") limits them to that category.
   function renderEditor(opts = {}) {
     const d = state.draft;
     const groups = opts.into || $("groups");
@@ -5710,19 +5754,24 @@ function uiBrowserApp() {
 
     // Resources
     const accountOptions = [["", "Choose…"]].concat(d.accounts.filter((a) => a.name && TYPES_BY_CLOUD[cloudOf(a)].length).map((a) => [a.name, a.name + " (" + CLOUD_LABEL[cloudOf(a)] + ")"]));
+    const kindTypes = opts.kind ? KINDS[opts.kind] : null;
     const resources = el("div", { class: "form" },
-      el("div", { class: "form-head" }, el("h2", null, "Resources"), groupToggle()),
-      el("p", { class: "help" }, "Pick the account first; the types follow its cloud. AWS: direct means your laptop reaches the database or cluster over the private network, " +
+      el("div", { class: "form-head" }, el("h2", null, opts.kind ? VIEW_TITLE[opts.kind] : "Resources"), groupToggle()),
+      el("p", { class: "help" }, opts.kind ? "Pick the account first; the type follows its cloud. " + ({
+        servers: "AWS servers connect with SSM Session Manager, Azure VMs through the account's Azure Bastion, Google Cloud VMs through IAP.",
+        databases: "AWS: direct means your laptop reaches the database over the private network, SSM forward tunnels through an SSM-managed instance (the via instance). Azure databases go direct or through the Bastion and a Linux jump VM.",
+        kubernetes: "AWS: direct means your laptop reaches the cluster over the private network, SSM forward tunnels through an SSM-managed instance (the via instance). AKS goes direct or through the Bastion and a Linux jump VM." }[opts.kind]) : "Pick the account first; the types follow its cloud. AWS: direct means your laptop reaches the database or cluster over the private network, " +
         "SSM forward tunnels through an SSM-managed instance (the via instance). Azure VMs connect through the account's Azure Bastion; Azure databases and AKS go direct or through the Bastion and a Linux jump VM. Google Cloud VMs connect through IAP."));
     const named = d.accounts.filter((a) => a.name);
     // Grouped by type (EC2, RDS, EKS, Azure VMs, ...), in the list order.
     const byType = {};
     d.resources.forEach((r, i) => {
       if (opts.account && r.account !== opts.account) return;
+      if (kindTypes && !kindTypes.includes(r.type)) return;
       if (opts.problemsOnly && !["warn", "fail"].includes(state.health[r.account + "/" + r.name])) return;
       if (!r.account && named.length === 1) r.account = named[0].name;
       fitType(r);
-      const types = TYPES_BY_CLOUD[cloudOf(draftAccount(r.account))];
+      const types = TYPES_BY_CLOUD[cloudOf(draftAccount(r.account))].filter((t) => !kindTypes || kindTypes.includes(t));
       const common = el("div", { class: "fields" },
         field("Account", r.account, (v) => { r.account = v; fitType(r); if (r.mode === "ssm-forward") prefillVia(r, !r.viaTyped); render(); }, { options: accountOptions }),
         field("Type", r.type, (v) => { r.type = v; render(); }, { options: types.map((t) => [t, TYPE_OPTION[t]]) }),
@@ -5829,9 +5878,12 @@ function uiBrowserApp() {
     resources.append(el("button", { class: "btn small", onclick: () => {
       const acct = named.length === 1 ? named[0] : null;
       const pick = opts.account ? draftAccount(opts.account) : acct;
-      d.resources.push({ type: TYPES_BY_CLOUD[cloudOf(pick)][0], name: "", account: pick ? pick.name : "" });
+      const cloudTypes = TYPES_BY_CLOUD[cloudOf(pick)];
+      d.resources.push({ type: (kindTypes && cloudTypes.find((t) => kindTypes.includes(t))) || cloudTypes[0], name: "", account: pick ? pick.name : "" });
       render();
-    } }, "Add resource"));
+    } }, opts.kind ? "Add " + KIND_NOUN[opts.kind][0] : "Add resource"));
+    if (opts.kind && !resources.querySelector(".item")) resources.querySelector("h2").after(el("p", { class: "empty" },
+      "No " + KIND_NOUN[opts.kind][1] + (opts.account ? " in " + opts.account : " for " + d.client) + " yet. Use Add " + KIND_NOUN[opts.kind][0] + " or Discover " + KIND_NOUN[opts.kind][1] + "."));
     groups.append(resources);
     if (opts.only) return;
 
@@ -5862,7 +5914,7 @@ function uiBrowserApp() {
       const out = await api("/api/client", { method: "PUT", body: { client: draftForSave(), original: state.draftOriginal || undefined } });
       await load();
       forgetSignIn(state.accounts.filter((a) => a.client === out.client).map((a) => a.account.name));
-      if (state.view === "accounts" || state.view === "resources") {
+      if (state.view === "accounts" || state.view === "resources" || (KINDS[state.view] && state.editKind === state.view)) {
         startManage(out.client);
         pickClient(out.client);
       } else {
@@ -5884,7 +5936,7 @@ function uiBrowserApp() {
   // Discover saves unsaved changes first, so a new or edited account can be
   // searched straight away. From the Cloud accounts page the finds show on
   // the Resources page.
-  async function saveThenDiscover(name, toResources) {
+  async function saveThenDiscover(name, toResources, kind) {
     if (state.demo) return toast("Sample: in real use Discover lists this account's servers, databases and clusters to add.");
     if (!name) return toast("Give the account a name first.", true);
     if (draftChanged()) {
@@ -5894,10 +5946,11 @@ function uiBrowserApp() {
     if (toResources) { state.manageAccount = name; state.view = "resources"; render(); }
     const a = draftAccount(name);
     if (!a) return toast("No account named " + name + " after saving.", true);
-    discoverInto(a);
+    discoverInto(a, kind);
   }
 
-  async function discoverInto(a) {
+  // kind limits the finds to one category (Servers, Databases or Kubernetes).
+  async function discoverInto(a, kind) {
     const saved = state.clients.find((c) => c.client === state.draftOriginal);
     if (!saved || !saved.accounts.some((x) => x.name === a.name)) {
       return toast("Save the client first, then sign in to " + (a.name || "the account") + " and use Discover.", true);
@@ -5924,10 +5977,11 @@ function uiBrowserApp() {
           el("span", { class: "note" }, already ? "already added" : it.note || "")));
       }
     };
+    if (kind) for (const k of ["servers", "databases", "clusters"]) if (k !== (kind === "kubernetes" ? "clusters" : kind)) found[k] = [];
     section("Servers", found.servers);
     section("Databases", found.databases);
     section("Kubernetes clusters", found.clusters);
-    if (!found.servers.length && !found.databases.length && !found.clusters.length) box.append(el("p", { class: "empty" }, "Nothing found in this account."));
+    if (!found.servers.length && !found.databases.length && !found.clusters.length) box.append(el("p", { class: "empty" }, kind ? "No " + KIND_NOUN[kind][1] + " found in this account." : "Nothing found in this account."));
     const text = "Tick the resources to add to " + a.name + ". You can rename them and set connection details after adding." +
       (found.problems.length ? " Skipped: " + found.problems.join("; ") : "");
     modal({
@@ -5935,7 +5989,7 @@ function uiBrowserApp() {
       onOk: async () => {
         const chosen = picks.filter((p) => p.cb.checked).map((p) => p.it);
         for (const it of chosen) state.draft.resources.push(JSON.parse(JSON.stringify(it.resource)));
-        toast(chosen.length ? "Added " + chosen.length + " resource(s). Review them, then Save client." : "Nothing selected.");
+        toast(chosen.length ? "Added " + chosen.length + " resource(s). Review them, then " + (state.view === "edit" ? "Save client." : "Save changes.") : "Nothing selected.");
         render();
       },
     });
@@ -6223,7 +6277,7 @@ function uiBrowserApp() {
     let row = document.querySelector('[data-res="' + i + '"]');
     const r = state.draft && state.draft.resources[i];
     if (!row && r) {
-      if (state.view === "resources") { state.manageAccount = r.account && state.draft.accounts.some((a) => a.name === r.account) ? r.account : ""; state.problemsOnly = false; }
+      if (state.view === "resources" || state.editKind === state.view) { state.manageAccount = r.account && state.draft.accounts.some((a) => a.name === r.account) ? r.account : ""; state.problemsOnly = false; }
       render();
       row = document.querySelector('[data-res="' + i + '"]');
     }
@@ -6821,7 +6875,7 @@ function uiBrowserApp() {
     }
   }
 
-  for (const b of document.querySelectorAll(".nav[data-view]")) b.addEventListener("click", () => { state.view = b.dataset.view; state.envDraft = null; state.groupDraft = null; render(); });
+  for (const b of document.querySelectorAll(".nav[data-view]")) b.addEventListener("click", () => { state.view = b.dataset.view; state.editKind = null; state.envDraft = null; state.groupDraft = null; render(); });
   $("account").addEventListener("change", (e) => {
     state.account = e.target.value;
     const entry = state.accounts.find((a) => a.account.name === state.account);

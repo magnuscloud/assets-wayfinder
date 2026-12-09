@@ -400,13 +400,29 @@ test("clients page has a sign in per client and a client page", () => {
 test("settings has Cloud accounts and Resources pages that reuse the client editor", () => {
   assert.match(w.UI_HTML, /data-view="accounts">Cloud accounts/);
   assert.match(w.UI_HTML, /data-view="resources">Resources/);
-  assert.match(w.UI_SCRIPT, /renderEditor\(\{ only: kind, account: kind === "resources" \? state\.manageAccount : "", into: box,/);
+  assert.match(w.UI_SCRIPT, /renderEditor\(\{ only: kind, kind: cat, account: kind === "resources" \? state\.manageAccount : "", into: box,/);
   // Saves go through the same API as the client editor, keyed by the client.
   assert.match(w.UI_SCRIPT, /api\("\/api\/client", \{ method: "PUT", body: \{ client: draftForSave\(\), original: state\.manageKey \} \}\)/);
   assert.match(w.UI_SCRIPT, /if \(opts\.account && r\.account !== opts\.account\) return;/);
   // Resources are grouped by type, with a heading and count per group.
   assert.match(w.UI_SCRIPT, /class: "type-head"/);
   assert.match(w.UI_SCRIPT, /class: "group-row"/);
+});
+
+test("Servers, Databases and Kubernetes pages add and remove only their own types", () => {
+  // Each category list has an Add or remove button that opens the shared
+  // editor limited to that category.
+  assert.match(w.UI_SCRIPT, /"Add or remove " \+ KIND_NOUN\[state\.view\]\[1\]/);
+  assert.match(w.UI_SCRIPT, /state\.editKind === state\.view && state\.clients\.length && !state\.demo\) \{[\s\S]{0,160}renderManage\("resources", state\.view\)/);
+  // Rows of other categories are hidden, the Type choices are only this
+  // category's types, and new rows start as this category's type.
+  assert.match(w.UI_SCRIPT, /if \(kindTypes && !kindTypes\.includes\(r\.type\)\) return;/);
+  assert.match(w.UI_SCRIPT, /TYPES_BY_CLOUD\[cloudOf\(draftAccount\(r\.account\)\)\]\.filter\(\(t\) => !kindTypes \|\| kindTypes\.includes\(t\)\)/);
+  assert.match(w.UI_SCRIPT, /type: \(kindTypes && cloudTypes\.find\(\(t\) => kindTypes\.includes\(t\)\)\) \|\| cloudTypes\[0\]/);
+  // Discover from a category page only offers that category.
+  assert.match(w.UI_SCRIPT, /saveThenDiscover\(target, false, cat\)/);
+  // Leaving the editor resets it; nav clicks leave edit mode.
+  assert.match(w.UI_SCRIPT, /state\.view = b\.dataset\.view; state\.editKind = null;/);
 });
 
 test("top bar has a client picker before the account picker", () => {
