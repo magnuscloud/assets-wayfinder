@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.34.1";
+const VERSION = "0.35.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -4255,8 +4255,6 @@ body.demo .topbar { border-bottom: 3px solid #8b6cf0; }
 .manage-bar .chip { margin-bottom: 6px; }
 .type-head { margin: 16px 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
 .type-head:first-of-type { margin-top: 4px; }
-.group-new { display: inline-flex; align-items: flex-end; gap: 8px; }
-.group-new .linkish { padding-bottom: 8px; white-space: nowrap; }
 .table tr.group-row th { background: var(--bg); color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; padding: 6px 8px; text-align: left; }
 .page-help { color: var(--muted); margin: 0 0 12px; max-width: 1100px; }
 .crumb-sep { color: var(--muted); margin: 0 8px; font-weight: 400; }
@@ -4328,12 +4326,11 @@ function uiBrowserApp() {
     return [...m.values()].sort(byName);
   };
   const groupNames = () => (state.groupList || usedGroups()).slice().sort(byName);
-  const NEW_GROUP = "\u0001new";
-  // A resource's group choices: no group, the list, its current value if it
-  // was removed from the list (so editing never changes it silently), new.
+  // A resource's group choices: no group, the list, and its current value if
+  // that was removed from the list (so editing never changes it silently).
+  // New groups are added in Settings > Groups only.
   const groupOptions = (cur) => [["", "No group"]].concat(groupNames().map((g) => [g, g]))
-    .concat(cur && !groupNames().some((g) => g === cur) ? [[cur, cur + " (not in list)"]] : [])
-    .concat([[NEW_GROUP, "New group\u2026"]]);
+    .concat(cur && !groupNames().some((g) => g === cur) ? [[cur, cur + " (not in list)"]] : []);
   const CLOUD_LABEL = { aws: "AWS", azure: "Azure", gcp: "Google Cloud", oci: "Oracle Cloud" };
   const TYPES_BY_CLOUD = { aws: ["ec2", "rds", "eks"], azure: ["azure-vm", "azure-db", "aks"], gcp: ["gcp-vm", "gcp-db", "gke"], oci: [] };
   const TYPE_OPTION = { ec2: "EC2 instance", rds: "RDS database", eks: "EKS cluster", "azure-vm": "Azure VM", "azure-db": "Azure database (private endpoint)",
@@ -4898,7 +4895,7 @@ function uiBrowserApp() {
         el("span", { class: "spacer" }),
         el("button", { class: "btn small danger", onclick: () => { list.splice(i, 1); render(); } }, "Remove")));
     });
-    if (!list.length) rows.append(el("p", { class: "empty" }, "No groups yet. Add one, or pick New group when you add a resource."));
+    if (!list.length) rows.append(el("p", { class: "empty" }, "No groups yet. Add the groups you want to pick for resources."));
     box.append(rows,
       el("button", { class: "btn small", onclick: () => { list.push({ name: "" }); render(); } }, "Add group"),
       el("div", { class: "form-actions env-actions" },
@@ -5652,14 +5649,8 @@ function uiBrowserApp() {
         field("Account", r.account, (v) => { r.account = v; fitType(r); if (r.mode === "ssm-forward") prefillVia(r, !r.viaTyped); render(); }, { options: accountOptions }),
         field("Type", r.type, (v) => { r.type = v; render(); }, { options: types.map((t) => [t, TYPE_OPTION[t]]) }),
         field("Name", r.name, (v) => { r.name = v.toLowerCase(); }, { placeholder: "web-01", width: "150px" }),
-        r.groupNew
-          ? el("span", { class: "group-new" },
-            field("New group", r.group, (v) => { r.group = v; }, { placeholder: "Web tier", width: "140px", hint: "Added to Settings > Groups when you save" }),
-            el("button", { class: "linkish", onclick: () => { r.groupNew = false; r.group = r.groupWas || ""; render(); } }, "Pick from list"))
-          : field("Group (optional)", r.group || "", (v) => {
-            if (v === NEW_GROUP) { r.groupWas = r.group || ""; r.groupNew = true; r.group = ""; render(); setTimeout(() => { const f = document.querySelector(".group-new input"); if (f) f.focus(); }, 0); return; }
-            r.group = v; render();
-          }, { options: groupOptions(String(r.group || "")), hint: "Resources are listed by group. Edit the choices in Settings > Groups" }),
+        field("Group (optional)", r.group || "", (v) => { r.group = v; render(); },
+          { options: groupOptions(String(r.group || "")), hint: "Resources are listed by group. The choices come from Settings > Groups" }),
         el("button", { class: "btn small danger", onclick: () => { d.resources.splice(i, 1); render(); } }, "Remove"));
       const specific = el("div", { class: "fields" });
       const modeFields = () => {
@@ -5983,7 +5974,6 @@ function uiBrowserApp() {
       if (r.mode === "ssm-forward" && acct && r.via && (r.viaBy === "name" ? acct.bastion_name : acct.bastion) === String(r.via).trim()) delete r.via; // follows the bastion
       if (r.instanceBy === "name") { r.instance_name = r.instance_id; delete r.instance_id; }
       if (r.viaBy === "name") { r.via_name = r.via; delete r.via; }
-      delete r.groupNew; delete r.groupWas;
       if (typeof r.group === "string") { r.group = r.group.trim().replace(/\s+/g, " "); if (!r.group) delete r.group; }
       if (r.type === "azure-vm" && r.vmBy === "name") {
         r.resource_id = r.vmName && r.vmGroup && acct && acct.subscription
