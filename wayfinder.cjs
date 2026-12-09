@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.31.0";
+const VERSION = "0.32.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -209,14 +209,14 @@ const KEYS = {
   client: ["version", "client", "auth", "accounts", "resources"],
   auth: ["method", "sso"],
   sso: ["start_url", "region"],
-  account: ["name", "cloud", "id", "region", "role", "signin", "subscription", "tenant", "project", "tenancy", "compartment", "env", "bastion", "bastion_group", "jump_vm"],
-  resource: ["name", "type", "account", "group", "instance_id", "resource_id", "instance", "zone", "os", "endpoint", "port", "engine", "db_user",
-    "db_auth", "secret_id", "cluster", "resource_group", "location", "mode", "via", "local_port"],
+  account: ["name", "cloud", "id", "region", "role", "signin", "subscription", "tenant", "project", "tenancy", "compartment", "env", "bastion", "bastion_name", "bastion_group", "jump_vm"],
+  resource: ["name", "type", "account", "group", "instance_id", "instance_name", "resource_id", "instance", "zone", "os", "endpoint", "port", "engine", "db_user",
+    "db_auth", "secret_id", "cluster", "resource_group", "location", "mode", "via", "via_name", "local_port"],
 };
 // Keys each cloud's accounts may use, and keys each non-AWS resource type
 // may use (AWS types keep their own checks below).
 const ACCOUNT_KEYS = {
-  aws: ["name", "cloud", "id", "region", "role", "signin", "env", "bastion"],
+  aws: ["name", "cloud", "id", "region", "role", "signin", "env", "bastion", "bastion_name"],
   azure: ["name", "cloud", "subscription", "tenant", "env", "bastion", "bastion_group", "jump_vm"],
   gcp: ["name", "cloud", "project", "env"],
   oci: ["name", "cloud", "tenancy", "region", "compartment", "env"],
@@ -237,6 +237,10 @@ const RE = {
   accountId: /^[0-9]{12}$/,
   region: /^[a-z]{2}(-gov|-iso[a-z]?)?-[a-z]+-[0-9]$/,
   instance: /^(i|mi)-[0-9a-f]{8,17}$/,
+  // An EC2 Name tag value, matched exactly. Commas, quotes, backslashes and
+  // the * ? wildcards are left out so the value passes safely to the AWS
+  // CLI's filter; no leading or trailing space.
+  nameTag: /^(?! )[^,"'*?\\\x00-\x1f]{1,256}(?<! )$/,
   role: /^[A-Za-z0-9+=,.@_-]{1,64}$/,
   host: /^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/,
   guid: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
@@ -312,6 +316,7 @@ function validateClient(c) {
   if (!accounts.length) add("at least one account is required");
   const accountNames = new Set();
   const bastions = new Map();
+  const bastionNames = new Map(); // AWS: the bastion host's Name tag
   const jumpVms = new Map(); // Azure: the account's default jump VM (a resource name)
   const cloudOfAccount = new Map();
   accounts.forEach((a, i) => {
@@ -357,9 +362,13 @@ function validateClient(c) {
     if (a.signin !== undefined && a.signin !== AUTH_SSO && a.signin !== AUTH_STS) add(`${where}: signin must be "sso" or "sts", got "${str(a.signin)}"`);
     if ((a.signin || auth.method) === AUTH_SSO && !a.role) add(`${where}: role (the SSO permission set) is required with sso sign-in`);
     if (a.role && !RE.role.test(str(a.role))) add(`${where}: role "${str(a.role)}" has characters AWS does not allow`);
-    if (a.bastion !== undefined) {
-      if (!RE.instance.test(str(a.bastion))) add(`${where}: bastion "${str(a.bastion)}" is not an EC2 or managed instance ID`);
+    if (a.bastion !== undefined && a.bastion_name !== undefined) add(`${where}: set bastion (an instance ID) or bastion_name (its Name tag), not both`);
+    else if (a.bastion !== undefined) {
+      if (!RE.instance.test(str(a.bastion))) add(`${where}: bastion "${str(a.bastion)}" is not an EC2 or managed instance ID (to use the instance's Name tag, set bastion_name instead)`);
       else bastions.set(a.name, a.bastion);
+    } else if (a.bastion_name !== undefined) {
+      if (!RE.nameTag.test(str(a.bastion_name))) add(`${where}: bastion_name "${str(a.bastion_name)}" is not a usable Name tag (no commas, quotes, backslashes, * or ?, and no leading or trailing spaces)`);
+      else bastionNames.set(a.name, a.bastion_name);
     }
   });
 
@@ -392,17 +401,23 @@ function validateClient(c) {
       if (r[p] !== undefined && !(Number.isInteger(r[p]) && r[p] >= 1 && r[p] <= 65535)) add(`${where}: ${p} must be between 1 and 65535`);
     }
     const azureForwardable = r.type === "azure-db" || r.type === "aks";
-    if (r.via !== undefined && !azureForwardable && !RE.instance.test(str(r.via))) add(`${where}: via "${str(r.via)}" is not an EC2 or managed instance ID`);
+    if (r.via !== undefined && !azureForwardable && !RE.instance.test(str(r.via))) add(`${where}: via "${str(r.via)}" is not an EC2 or managed instance ID (to use the instance's Name tag, set via_name instead)`);
+    if (r.via_name !== undefined && !RE.nameTag.test(str(r.via_name))) add(`${where}: via_name "${str(r.via_name)}" is not a usable Name tag (no commas, quotes, backslashes, * or ?, and no leading or trailing spaces)`);
+    if (r.via !== undefined && r.via_name !== undefined) add(`${where}: set via (an instance ID) or via_name (its Name tag), not both`);
     if (r.endpoint !== undefined && !RE.host.test(str(r.endpoint))) add(`${where}: endpoint must be a hostname without scheme or port`);
 
     const checkMode = () => {
       const mode = modeOf(r);
       if (mode === MODE_DIRECT) {
-        if (r.via !== undefined) add(`${where}: via is only used with mode ssm-forward`);
+        if (r.via !== undefined || r.via_name !== undefined) add(`${where}: ${r.via !== undefined ? "via" : "via_name"} is only used with mode ssm-forward`);
       } else if (mode === MODE_SSM_FORWARD) {
-        // The account's bastion host is the default tunnel instance.
-        if (r.via === undefined && bastions.has(r.account)) r.via = bastions.get(r.account);
-        if (r.via === undefined) add(`${where}: via (an SSM-managed instance in the VPC) is required for mode ssm-forward, or set a bastion on the account`);
+        // The account's bastion host (by ID or Name tag) is the default
+        // tunnel instance.
+        if (r.via === undefined && r.via_name === undefined) {
+          if (bastions.has(r.account)) r.via = bastions.get(r.account);
+          else if (bastionNames.has(r.account)) r.via_name = bastionNames.get(r.account);
+        }
+        if (r.via === undefined && r.via_name === undefined) add(`${where}: via (an SSM-managed instance in the VPC, by ID) or via_name (by Name tag) is required for mode ssm-forward, or set a bastion on the account`);
       } else {
         add(`${where}: mode must be "direct" or "ssm-forward"`);
       }
@@ -426,10 +441,14 @@ function validateClient(c) {
     };
     switch (r.type) {
       case "ec2":
-        if (!RE.instance.test(str(r.instance_id))) add(`${where}: instance_id "${str(r.instance_id)}" is not an EC2 or managed instance ID`);
-        if (r.mode !== undefined || r.via !== undefined) add(`${where}: mode and via do not apply to ec2`);
+        if (r.instance_id !== undefined && r.instance_name !== undefined) add(`${where}: set instance_id or instance_name (the Name tag), not both`);
+        else if (r.instance_name !== undefined) {
+          if (!RE.nameTag.test(str(r.instance_name))) add(`${where}: instance_name "${str(r.instance_name)}" is not a usable Name tag (no commas, quotes, backslashes, * or ?, and no leading or trailing spaces)`);
+        } else if (!RE.instance.test(str(r.instance_id))) add(`${where}: instance_id "${str(r.instance_id)}" is not an EC2 or managed instance ID (or set instance_name to find it by its Name tag)`);
+        if (r.mode !== undefined || r.via !== undefined || r.via_name !== undefined) add(`${where}: mode and via do not apply to ec2`);
         break;
       case "rds":
+        if (r.instance_name !== undefined) add(`${where}: instance_name does not apply to rds`);
         if (r.endpoint === undefined) add(`${where}: endpoint is required for rds`);
         if (r.port === undefined) add(`${where}: port is required for rds`);
         if (r.db_auth !== undefined && r.db_auth !== "iam" && r.db_auth !== "secret") add(`${where}: db_auth must be "iam" or "secret"`);
@@ -437,6 +456,7 @@ function validateClient(c) {
         checkMode();
         break;
       case "eks":
+        if (r.instance_name !== undefined) add(`${where}: instance_name does not apply to eks`);
         if (!r.cluster) add(`${where}: cluster is required for eks`);
         checkMode();
         break;
@@ -577,7 +597,10 @@ function clientToYaml(c) {
   // An SSM forward via that is just the account's bastion host is left out,
   // so the resource keeps following the bastion when it changes.
   const bastion = new Map(c.accounts.filter((a) => a.bastion).map((a) => [a.name, a.bastion]));
-  list("resources", (c.resources || []).map((r) => (r.mode === MODE_SSM_FORWARD && r.via && r.via === bastion.get(r.account) ? { ...r, via: undefined } : r)), KEYS.resource);
+  const bastionName = new Map(c.accounts.filter((a) => a.bastion_name).map((a) => [a.name, a.bastion_name]));
+  list("resources", (c.resources || []).map((r) => (r.mode !== MODE_SSM_FORWARD ? r
+    : r.via && r.via === bastion.get(r.account) ? { ...r, via: undefined }
+    : r.via_name && r.via_name === bastionName.get(r.account) ? { ...r, via_name: undefined } : r)), KEYS.resource);
   return lines.join("\n") + "\n";
 }
 
@@ -1189,6 +1212,101 @@ function hostChecker(deps, add) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// AWS instances by Name tag
+//
+// An EC2 instance, a bastion host or a via instance can be named by its ID
+// (instance_id, bastion, via) or by its Name tag (instance_name,
+// bastion_name, via_name). A Name tag is looked up when it is used, with a
+// read-only ec2 describe-instances call. Tags are not unique, so a lookup
+// can find no instance, one, or several:
+//  - none: an error that names the tag and the account's region;
+//  - one: that instance;
+//  - several, one of them running: the running one, with a note;
+//  - several running: an error listing them, since Wayfinder cannot tell
+//    which one is meant.
+// Terminated instances are never matched.
+// ---------------------------------------------------------------------------
+
+const instanceRef = (id, name) => (id ? { id: String(id) } : name ? { name: String(name) } : null);
+const ec2Ref = (r) => instanceRef(r.instance_id, r.instance_name);
+const viaRef = (r) => instanceRef(r.via, r.via_name);
+const refLabel = (ref) => (!ref ? "" : ref.id ? ref.id : `Name tag "${ref.name}"`);
+// The instance a resource's SSM session goes to: the EC2 instance itself,
+// or the via instance of an SSM forward database or cluster.
+const ssmRefOf = (r) => (r.type === "ec2" ? ec2Ref(r) : (r.type === "rds" || r.type === "eks") && modeOf(r) === MODE_SSM_FORWARD ? viaRef(r) : null);
+
+// Finds the live instances carrying each Name tag. Returns a Map from tag
+// value to [{ id, state, ip }]. Throws when the call fails.
+async function findByNameTags(deps, env, names) {
+  const found = new Map(names.map((n) => [n, []]));
+  for (let i = 0; i < names.length; i += 100) {
+    const part = names.slice(i, i + 100);
+    let r;
+    try {
+      r = await deps.runner.run(env, "aws", ["ec2", "describe-instances", "--filters", `Name=tag:Name,Values=${part.join(",")}`,
+        "Name=instance-state-name,Values=pending,running,stopping,stopped", "--output", "json"], { timeoutMs: 60000 });
+    } catch (e) {
+      throw new Error(e.message);
+    }
+    if (r.code !== 0) throw new Error(firstLine(r.stderr) || "ec2 describe-instances failed");
+    let data;
+    try { data = JSON.parse(r.stdout || "{}"); } catch { throw new Error("could not read the EC2 response"); }
+    for (const rsv of data.Reservations || []) {
+      for (const inst of rsv.Instances || []) {
+        const tag = (inst.Tags || []).find((t) => t.Key === "Name");
+        if (tag && found.has(tag.Value)) found.get(tag.Value).push({ id: inst.InstanceId, state: (inst.State && inst.State.Name) || "", ip: inst.PrivateIpAddress || "" });
+      }
+    }
+  }
+  return found;
+}
+
+// Picks the instance a Name tag means, from findByNameTags' matches.
+// Returns { id, note? } or { error, hint }.
+function pickByNameTag(name, matches, account) {
+  const where = `${account.name} (${account.region})`;
+  const list = (ms) => ms.map((m) => `${m.id} (${[m.state, m.ip].filter(Boolean).join(", ")})`).join(", ");
+  if (!matches || !matches.length) {
+    return { error: `no EC2 instance in ${where} has the Name tag "${name}"`,
+      hint: "Check the tag's spelling and case, and the account's region, or identify the instance by its ID" };
+  }
+  if (matches.length === 1) return { id: matches[0].id };
+  const running = matches.filter((m) => m.state === "running");
+  if (running.length === 1) {
+    return { id: running[0].id, note: `${matches.length} instances in ${where} have the Name tag "${name}"; using ${running[0].id}, the only one running` };
+  }
+  return { error: `${matches.length} instances in ${where} have the Name tag "${name}": ${list(matches)}`,
+    hint: `Wayfinder cannot tell which one you mean. Identify it by instance ID instead, or ask the client to give each instance a unique Name tag` };
+}
+
+// Resolves an instance reference to an instance ID. An ID is returned as it
+// is; a Name tag is looked up. Returns { id, note? } or { error, hint }.
+async function resolveInstance(deps, env, account, ref) {
+  if (!ref) return { error: "no instance is set" };
+  if (ref.id) return { id: ref.id };
+  let found;
+  try {
+    found = await findByNameTags(deps, env, [ref.name]);
+  } catch (e) {
+    return { error: `could not look up the Name tag "${ref.name}": ${e.message}`,
+      hint: containsAny(e.message, "AccessDenied", "UnauthorizedOperation", "not authorized") ? "Your role needs ec2:DescribeInstances to find instances by Name tag, or identify the instance by its ID" : undefined };
+  }
+  return pickByNameTag(ref.name, found.get(ref.name), account);
+}
+
+// For commands: resolves the reference and prints what was found, or the
+// error. Returns the instance ID, or "" when there is none to use.
+async function instanceIdFor(deps, io, env, account, ref) {
+  const got = await resolveInstance(deps, env, account, ref);
+  if (got.error) {
+    io.err(`Could not find the instance: ${got.error}.\n${got.hint ? got.hint + ".\n" : ""}`);
+    return "";
+  }
+  if (ref.name) io.out(got.note ? `Note: ${got.note}.\n` : `Name tag "${ref.name}" is ${got.id}.\n`);
+  return got.id;
+}
+
 /**
  * Runs every check for an account, or for one resource in it.
  * deps: { home, runner, net, getenv }
@@ -1317,6 +1435,17 @@ async function doctor(deps, client, account, resource) {
     add({ section, name, status: PASS, detail: `online, agent ${ii.AgentVersion}` });
   }
 
+  // An instance named by its Name tag is looked up first; the lookup is a
+  // check of its own, so a tag that matches no instance, or several, shows.
+  async function checkInstance(section, label, ref) {
+    if (ref.id) return checkManaged(section, `${label} ${ref.id}`, ref.id);
+    const got = await resolveInstance(deps, env, account, ref);
+    if (got.error) return add({ section, name: `Name tag "${ref.name}"`, status: FAIL, detail: got.error, hint: got.hint });
+    add({ section, name: `Name tag "${ref.name}"`, status: got.note ? WARN : PASS, detail: got.note || `"${ref.name}" is ${got.id}`,
+      hint: got.note ? "Identify the instance by its ID, or give each instance a unique Name tag, so a stopped twin is never picked" : undefined });
+    await checkManaged(section, `${label} ${got.id}`, got.id);
+  }
+
   for (const res of resources) {
     const section = `${res.type.toUpperCase()} ${res.name}`;
     const needsSignIn = (name) => {
@@ -1324,10 +1453,10 @@ async function doctor(deps, client, account, resource) {
       return signedIn;
     };
     if (res.type === "ec2") {
-      if (needsSignIn("SSM agent")) await checkManaged(section, `SSM agent on ${res.instance_id}`, res.instance_id);
+      if (needsSignIn("SSM agent")) await checkInstance(section, "SSM agent on", ec2Ref(res));
     } else if (res.type === "rds") {
       if (modeOf(res) === MODE_SSM_FORWARD) {
-        if (needsSignIn("Tunnel instance")) await checkManaged(section, `Tunnel instance ${res.via}`, res.via);
+        if (needsSignIn("Tunnel instance")) await checkInstance(section, "Tunnel instance", viaRef(res));
         add({ section, name: "Database port", status: SKIP, detail: "reached through the tunnel instance; checked when the tunnel opens" });
       } else {
         await checkHost(section, res.endpoint, res.port, { wantPrivate: true,
@@ -1364,7 +1493,7 @@ async function doctor(deps, client, account, resource) {
         add({ section, name: "Public endpoint", status: WARN, detail: "the cluster also has a public endpoint; Wayfinder still uses the private one" });
       }
       if (modeOf(res) === MODE_SSM_FORWARD) {
-        if (needsSignIn("Tunnel instance")) await checkManaged(section, `Tunnel instance ${res.via}`, res.via);
+        if (needsSignIn("Tunnel instance")) await checkInstance(section, "Tunnel instance", viaRef(res));
       } else if (!endpoint) {
         add({ section, name: "API server", status: SKIP, detail: "endpoint unknown until sign-in works (or set endpoint in the client file)" });
       } else {
@@ -1773,8 +1902,10 @@ async function sshCommand(deps, io, opts, client, account, res) {
   if (!await confirmAndAudit(deps, io, opts, client, account, res, "ssh")) return 1;
   if (!await ensureSignedIn(deps, io, client, account)) return 1;
   const env = awsEnv(writeAwsConfig(deps.home, client), account);
-  io.out(`Opening a shell on ${res.name} (${res.instance_id}) in ${account.name}. Type exit to close it.\n`);
-  const code = await deps.runner.interactive(env, "aws", ["ssm", "start-session", "--target", res.instance_id]);
+  const target = await instanceIdFor(deps, io, env, account, ec2Ref(res));
+  if (!target) return 1;
+  io.out(`Opening a shell on ${res.name} (${target}) in ${account.name}. Type exit to close it.\n`);
+  const code = await deps.runner.interactive(env, "aws", ["ssm", "start-session", "--target", target]);
   if (code !== 0) io.err(`The session ended with an error. Run: node wayfinder.cjs doctor ${account.name} ${res.name}\n`);
   return code === 0 ? 0 : 1;
 }
@@ -1816,8 +1947,10 @@ async function dbCommand(deps, io, opts, client, account, res) {
     io.out("\nThis database is reached directly over the private network; no tunnel is needed.\n");
     return 0;
   }
-  io.out(`\nOpening a tunnel through ${res.via}. Keep this window open while you work; press Ctrl+C to close the tunnel.\n\n`);
-  const code = await deps.runner.interactive(env, "aws", ["ssm", "start-session", "--target", res.via,
+  const via = await instanceIdFor(deps, io, env, account, viaRef(res));
+  if (!via) return 1;
+  io.out(`\nOpening a tunnel through ${via}. Keep this window open while you work; press Ctrl+C to close the tunnel.\n\n`);
+  const code = await deps.runner.interactive(env, "aws", ["ssm", "start-session", "--target", via,
     "--document-name", "AWS-StartPortForwardingSessionToRemoteHost",
     "--parameters", `host=${res.endpoint},portNumber=${res.port},localPortNumber=${port}`]);
   if (code !== 0) io.err(`The tunnel closed with an error. Run: node wayfinder.cjs doctor ${account.name} ${res.name}\n`);
@@ -1931,8 +2064,10 @@ async function kubeCommand(deps, io, opts, client, account, res) {
     cluster.tlsServerName = cluster.endpoint;
     server = `https://localhost:${port}`;
     if (!opts.print) {
-      io.out(`Opening a tunnel to the ${res.cluster} API through ${res.via} on localhost:${port}...\n`);
-      tunnel = deps.runner.background(env, "aws", ["ssm", "start-session", "--target", res.via,
+      const via = await instanceIdFor(deps, io, env, account, viaRef(res));
+      if (!via) return 1;
+      io.out(`Opening a tunnel to the ${res.cluster} API through ${via} on localhost:${port}...\n`);
+      tunnel = deps.runner.background(env, "aws", ["ssm", "start-session", "--target", via,
         "--document-name", "AWS-StartPortForwardingSessionToRemoteHost",
         "--parameters", `host=${cluster.endpoint},portNumber=443,localPortNumber=${port}`]);
       if (!await (deps.waitForPort || waitForPort)(port, 30000)) {
@@ -2653,13 +2788,16 @@ function toResourceName(raw, taken) {
 // it checks the instances its resources connect through (EC2 instances, and
 // the via/bastion instance of SSM forward databases and clusters): the EC2
 // state and the SSM agent's ping status. Nothing else is called.
+// Instances named by Name tag are looked up first; their results are keyed
+// "name:<tag>" (with the instance ID found, or why none was picked).
+const ssmKey = (ref) => (!ref ? "" : ref.id ? ref.id : "name:" + ref.name);
 function ssmTargets(client, account) {
-  const ids = new Set();
+  const keys = new Set();
   for (const r of resourcesIn(client, account.name)) {
-    if (r.type === "ec2" && r.instance_id) ids.add(r.instance_id);
-    else if ((r.type === "rds" || r.type === "eks") && modeOf(r) === MODE_SSM_FORWARD && r.via) ids.add(r.via);
+    const k = ssmKey(ssmRefOf(r));
+    if (k) keys.add(k);
   }
-  return [...ids];
+  return [...keys];
 }
 
 async function reachability(deps, client, account) {
@@ -2671,15 +2809,35 @@ async function reachability(deps, client, account) {
   out.signedIn = true;
   if (!ids.length) return out;
   const env = awsEnv(writeAwsConfig(deps.home, client), account);
+  // Name tags first: each one becomes an instance ID, or an error.
+  const named = ids.filter((k) => k.startsWith("name:"));
+  const byName = {};
+  if (named.length) {
+    let found = null;
+    try { found = await findByNameTags(deps, env, named.map((k) => k.slice(5))); } catch (e) { out.problems.push(`EC2 Name tags: ${e.message}`); }
+    for (const k of named) {
+      const got = found ? pickByNameTag(k.slice(5), found.get(k.slice(5)), account) : { error: "could not look up the Name tag" };
+      byName[k] = got;
+    }
+  }
+  const realIds = [...new Set(ids.filter((k) => !k.startsWith("name:")).concat(Object.values(byName).filter((g) => g.id).map((g) => g.id)))];
+  const finish = () => {
+    for (const [k, got] of Object.entries(byName)) {
+      out.instances[k] = got.id ? { ...(out.instances[got.id] || { state: "", ping: "", lastPing: "" }), id: got.id, note: got.note || "" }
+        : { state: "", ping: "", lastPing: "", error: got.error };
+    }
+    return out;
+  };
+  if (!realIds.length) return finish();
   const call = async (label, args) => {
     let r;
     try { r = await deps.runner.run(env, "aws", [...args, "--output", "json"], { timeoutMs: 60000 }); } catch (e) { out.problems.push(`${label}: ${e.message}`); return null; }
     if (r.code !== 0) { out.problems.push(`${label}: ${firstLine(r.stderr)}`); return null; }
     try { return JSON.parse(r.stdout || "{}"); } catch { out.problems.push(`${label}: could not read the response`); return null; }
   };
-  for (const id of ids) out.instances[id] = { state: "", ping: "", lastPing: "" };
+  for (const id of realIds) out.instances[id] = { state: "", ping: "", lastPing: "" };
   const chunks = [];
-  for (let i = 0; i < ids.length; i += 40) chunks.push(ids.slice(i, i + 40));
+  for (let i = 0; i < realIds.length; i += 40) chunks.push(realIds.slice(i, i + 40));
   await Promise.all(chunks.map(async (part) => {
     const [ssm, ec2] = await Promise.all([
       call("SSM", ["ssm", "describe-instance-information", "--filters", `Key=InstanceIds,Values=${part.join(",")}`]),
@@ -2694,7 +2852,7 @@ async function reachability(deps, client, account) {
     }
     if (ssm) for (const id of part) if (!out.instances[id].ping) out.instances[id].ping = "NotRegistered";
   }));
-  return out;
+  return finish();
 }
 
 async function discover(deps, client, account) {
@@ -2732,7 +2890,7 @@ async function discover(deps, client, account) {
       const status = managed.get(i.InstanceId) || "not managed";
       push(out.servers, { type: "ec2", name: tag ? tag.Value : i.InstanceId, instance_id: i.InstanceId },
         [i.InstanceId, tag ? tag.Value : "", i.PrivateIpAddress || ""].filter(Boolean).join("  "),
-        status === "Online" ? "" : `SSM: ${status}`, existing.some((r) => r.instance_id === i.InstanceId));
+        status === "Online" ? "" : `SSM: ${status}`, existing.some((r) => r.type === "ec2" && (r.instance_id === i.InstanceId || (tag && r.instance_name === tag.Value))));
     }
   }
   // Without IAM auth the password comes from Secrets Manager: the
@@ -4105,10 +4263,12 @@ function uiBrowserApp() {
   const isProd = (a) => a.env === "prod" || a.env === "production" || state.envs.some((e) => e.prod && e.name === a.env);
   const accountOf = (r) => state.accounts.find((a) => a.account.name === r.account).account;
 
+  // An instance named by ID, or by its Name tag (looked up at connect).
+  const instLabel = (id, name) => id || (name ? "Name tag \u201c" + name + "\u201d" : "?");
   function describe(res) {
-    const via = res.mode === "ssm-forward" ? " via " + res.via : "";
+    const via = res.mode === "ssm-forward" ? " via " + instLabel(res.via, res.via_name) : "";
     const win = res.os === "windows" ? "  (Windows, RDP)" : "";
-    if (res.type === "ec2") return res.instance_id;
+    if (res.type === "ec2") return instLabel(res.instance_id, res.instance_name);
     if (res.type === "rds") return res.endpoint + ":" + res.port + via;
     if (res.type === "eks") return "cluster " + res.cluster + via;
     if (res.type === "azure-vm") return String(res.resource_id || "").split("/").pop() + " in " + (String(res.resource_id || "").split("/")[4] || "?") + " via Bastion" + win;
@@ -4688,8 +4848,11 @@ function uiBrowserApp() {
   // for a minute per account.
   const reach = {};
   const SSM_STOPPED = ["stopped", "stopping", "terminated", "shutting-down"];
-  const ssmTargetOf = (res) => (res.type === "ec2" ? res.instance_id
-    : (res.type === "rds" || res.type === "eks") && res.mode === "ssm-forward" ? res.via : "");
+  // The key reachability results use: the instance ID, or "name:<tag>" for
+  // an instance named by its Name tag (looked up on the server).
+  const refKey = (id, name) => id || (name ? "name:" + name : "");
+  const ssmTargetOf = (res) => (res.type === "ec2" ? refKey(res.instance_id, res.instance_name)
+    : (res.type === "rds" || res.type === "eks") && res.mode === "ssm-forward" ? refKey(res.via, res.via_name) : "");
 
   function ensureReach(rows, force) {
     const accounts = [...new Set(rows.filter((r) => ssmTargetOf(r.res)).map((r) => r.account))];
@@ -4721,12 +4884,17 @@ function uiBrowserApp() {
     const id = ssmTargetOf(r.res);
     if (!id) return null;
     const via = r.res.type !== "ec2";
-    const what = via ? "Via instance " + id : "Instance " + id;
+    const byName = id.startsWith("name:");
     const rc = reach[r.account];
+    const found = byName && rc && rc.data && (rc.data.instances || {})[id];
+    const shown = byName ? "\u201c" + id.slice(5) + "\u201d" + (found && found.id ? " (" + found.id + ")" : "") : id;
+    const what = via ? "Via instance " + shown : "Instance " + shown;
     if (!rc || !rc.data) return { cls: "unknown", text: rc && rc.pending ? "Checking SSM\u2026" : "SSM not checked yet" };
     const d = rc.data;
     if (!d.signedIn) return { cls: "unknown", text: "Not signed in to " + r.account + (d.reason ? " (" + d.reason + ")" : "") + ", so SSM was not checked" };
     const i = (d.instances || {})[id];
+    if (i && i.error) return { cls: "fail", text: "Name tag lookup: " + i.error };
+    if (i && i.note && i.ping === "Online") return { cls: "warn", text: what + " is " + (i.state || "up") + " and its SSM agent is online. " + i.note };
     if (!i || (!i.state && !i.ping)) return { cls: "unknown", text: "Could not check " + what + ((d.problems || []).length ? ": " + d.problems.join("; ") : "") };
     if (SSM_STOPPED.includes(i.state)) return { cls: "fail", text: what + " is " + i.state };
     if (i.ping === "Online") return { cls: "pass", text: what + " is " + (i.state || "up") + " and its SSM agent is online" };
@@ -4756,7 +4924,7 @@ function uiBrowserApp() {
   function connectionOf(res, a) {
     const rdp = res.os === "windows" ? " (Remote Desktop)" : "";
     if (res.type === "ec2") return "SSM Session Manager" + rdp;
-    if (res.type === "rds" || res.type === "eks") return res.mode === "ssm-forward" ? "SSM forward via " + (res.via || "?") : "Direct (private network)";
+    if (res.type === "rds" || res.type === "eks") return res.mode === "ssm-forward" ? "SSM forward via " + instLabel(res.via, res.via_name) : "Direct (private network)";
     if (res.type === "azure-vm") return "Azure Bastion" + (a && a.bastion ? " " + a.bastion : " (not set)") + rdp;
     if (res.type === "gcp-vm") return "IAP tunnel" + rdp;
     if (res.type === "azure-db" || res.type === "aks") return res.mode === "bastion-forward" ? "Bastion" + (a && a.bastion ? " " + a.bastion : "") + " + jump VM " + (res.via || (a && a.jump_vm) || "?") : "Direct (private network)";
@@ -4956,7 +5124,7 @@ function uiBrowserApp() {
           el("small", null, CLOUD_LABEL[cloudOf(a)] + " \u00b7 " + (accountIdOf(a) || "no ID"))),
         el("td", null, cloudOf(a) === "aws" || cloudOf(a) === "oci" ? a.region : cloudOf(a) === "azure" ? (a.tenant || "") : ""),
         el("td", null, SIGNIN_LABEL[signinKind(c, a)], a.role ? el("small", null, "Role " + a.role) : null),
-        el("td", { class: "mono" }, cloudOf(a) === "azure" ? [a.bastion, a.bastion_group].filter(Boolean).join(" in ") : a.bastion || ""),
+        el("td", { class: "mono" }, cloudOf(a) === "azure" ? [a.bastion, a.bastion_group].filter(Boolean).join(" in ") : a.bastion || (a.bastion_name ? instLabel("", a.bastion_name) : "")),
         el("td", { title: s && !s.ok ? s.reason || "" : s && s.who || "" }, !s || s.ok === undefined ? el("span", { class: "chip" }, "Checking\u2026")
           : s.ok ? el("span", { class: "chip ok" }, "Signed in") : el("span", { class: "chip off" }, "Not signed in")),
         el("td", { class: "actions" },
@@ -5039,11 +5207,24 @@ function uiBrowserApp() {
     if (c) {
       const d = JSON.parse(JSON.stringify({ client: c.client, auth: { method: c.auth || "sso", sso: c.sso || { start_url: "", region: "" } },
         accounts: c.accounts.map((a) => cloudOf(a) === "aws" ? { ...a, signin: signinOf({ auth: c.auth || "sso" }, a) } : a), resources: c.resources }));
+      // In the draft an AWS instance is one value plus how it is named:
+      // bastion + bastionBy, instance_id + instanceBy, via + viaBy, where By
+      // is "name" for a Name tag. draftForSave turns them back into the
+      // file's keys (bastion_name, instance_name, via_name).
+      for (const a of d.accounts) if (a.bastion_name) { a.bastion = a.bastion_name; a.bastionBy = "name"; delete a.bastion_name; }
+      for (const r of d.resources) {
+        if (r.instance_name) { r.instance_id = r.instance_name; r.instanceBy = "name"; delete r.instance_name; }
+        if (r.via_name) { r.via = r.via_name; r.viaBy = "name"; delete r.via_name; }
+        // An Azure VM can also be entered as its name and resource group.
+        if (r.type === "azure-vm" && r.resource_id) { const p = String(r.resource_id).split("/"); r.vmName = p[8] || ""; r.vmGroup = p[4] || ""; }
+      }
       // SSM forward resources that use their account's bastion host keep
       // following it when the bastion changes.
       for (const r of d.resources) {
         const a = d.accounts.find((x) => x.name === r.account);
-        if (r.mode === "ssm-forward" && a && a.bastion && (!r.via || r.via === a.bastion)) { r.via = a.bastion; r.viaFromBastion = true; }
+        if (r.mode === "ssm-forward" && a && a.bastion && (!r.via || (r.via === a.bastion && (r.viaBy || "id") === (a.bastionBy || "id")))) {
+          r.via = a.bastion; r.viaBy = a.bastionBy; r.viaFromBastion = true;
+        }
       }
       return d;
     }
@@ -5231,7 +5412,7 @@ function uiBrowserApp() {
           field("Sign-in", a.signin || d.auth.method, (v) => { a.signin = v; render(); }, { options: [["sso", "AWS SSO (client's)"], ["sts", "Temporary keys (STS)"]] }),
           field((a.signin || d.auth.method) === "sso" ? "Role (permission set)" : "Role (optional)", a.role, (v) => { a.role = v; }, { placeholder: "ReadOnlyEngineer", width: "170px" }),
           field("Environment", a.env, (v) => { a.env = v; }, { options: envOptions(a.env) }),
-          field("Bastion host (optional)", a.bastion, (v) => { a.bastion = v; }, { placeholder: "i-0abc...", width: "190px",
+          ...instanceFields("Bastion host (optional)", a, "bastion", "bastionBy", {
             onChange: () => { for (const r of d.resources) if (r.account === a.name && r.mode === "ssm-forward") prefillVia(r); render(); },
             hint: "SSM-managed instance used for SSM forward connections in this account" }));
       } else if (cloud === "azure") {
@@ -5303,14 +5484,15 @@ function uiBrowserApp() {
         specific.append(field("Connection", r.mode || "direct", (v) => { r.mode = v; if (v === "ssm-forward") prefillVia(r, !r.viaTyped); render(); }, { options: [["direct", "Direct (private network)"], ["ssm-forward", "SSM forward"]] }));
         if (r.mode === "ssm-forward") {
           const b = bastionOf(r.account);
-          specific.append(field("Via instance", r.via, (v) => {
-            r.via = v.trim();
+          const typed = () => {
             r.viaTyped = true;
-            r.viaFromBastion = !!b && r.via === b;
-          }, { placeholder: b || "i-0abc...", width: "190px", hint: b ? "Defaults to the account's bastion host" : "" }));
+            r.viaFromBastion = !!b && String(r.via || "").trim() === b.v && (r.viaBy || "id") === b.by;
+          };
+          specific.append(...instanceFields("Via instance", r, "via", "viaBy", { onInput: typed, onBy: () => { typed(); render(); },
+            hint: b ? "Defaults to the account's bastion host" : "", placeholder: b && (r.viaBy || "id") === b.by ? b.v : "" }));
           specific.append(el("span", { class: "note-muted via-note" }, r.viaFromBastion ? "Bastion host of " + r.account
             : b ? "" : "Tip: set a bastion host on the account (Cloud accounts) to fill this in"));
-          if (b && !r.viaFromBastion && r.via) specific.append(el("button", { class: "linkish via-note", onclick: () => { r.viaTyped = false; prefillVia(r, true); render(); } }, "Use bastion " + b));
+          if (b && !r.viaFromBastion && r.via) specific.append(el("button", { class: "linkish via-note", onclick: () => { r.viaTyped = false; prefillVia(r, true); render(); } }, "Use bastion " + instLabel(b.by === "name" ? "" : b.v, b.by === "name" ? b.v : "")));
         }
       };
       // Azure databases and clusters: direct, or through Azure Bastion and
@@ -5328,7 +5510,8 @@ function uiBrowserApp() {
       const engines = [["", "Choose…"], ["postgres", "PostgreSQL"], ["mysql", "MySQL"], ["mariadb", "MariaDB"], ["aurora-postgresql", "Aurora PostgreSQL"], ["aurora-mysql", "Aurora MySQL"], ["sqlserver", "SQL Server"], ["oracle", "Oracle"]];
       const osField = () => field("Operating system", r.os || "linux", (v) => { r.os = v === "linux" ? undefined : v; }, { options: [["linux", "Linux (shell)"], ["windows", "Windows (Remote Desktop)"]] });
       if (r.type === "ec2") {
-        specific.append(field("Instance ID", r.instance_id, (v) => { r.instance_id = v; }, { placeholder: "i-0abc1234def567890", width: "210px" }));
+        specific.append(...instanceFields("Instance", r, "instance_id", "instanceBy", { onBy: render }));
+        if (r.instanceBy === "name") specific.append(el("span", { class: "note-muted via-note" }, "Looked up when you connect; if several instances share the tag, Wayfinder uses the running one or asks for the ID"));
       } else if (r.type === "rds") {
         specific.append(
           field("Endpoint", r.endpoint, (v) => { r.endpoint = v; }, { placeholder: "orders.xxxx.ap-south-1.rds.amazonaws.com", width: "320px" }),
@@ -5343,7 +5526,15 @@ function uiBrowserApp() {
         specific.append(field("Cluster name", r.cluster, (v) => { r.cluster = v; }, { placeholder: "acme-prod-main", width: "200px" }));
         modeFields();
       } else if (r.type === "azure-vm") {
-        specific.append(field("VM resource ID", r.resource_id, (v) => { r.resource_id = v; }, { placeholder: "/subscriptions/.../resourceGroups/rg-app/providers/Microsoft.Compute/virtualMachines/app-01", width: "520px" }), osField());
+        specific.append(field("Identify by", r.vmBy || "id", (v) => { r.vmBy = v === "id" ? undefined : v; render(); },
+          { options: [["id", "Resource ID"], ["name", "VM name + resource group"]], hint: "Name and resource group make the resource ID from the account's subscription" }));
+        if (r.vmBy === "name") {
+          specific.append(
+            field("VM name", r.vmName, (v) => { r.vmName = v.trim(); }, { placeholder: "app-01", width: "160px" }),
+            field("Resource group", r.vmGroup, (v) => { r.vmGroup = v.trim(); }, { placeholder: "rg-app", width: "160px" }), osField());
+        } else {
+          specific.append(field("VM resource ID", r.resource_id, (v) => { r.resource_id = v; }, { placeholder: "/subscriptions/.../resourceGroups/rg-app/providers/Microsoft.Compute/virtualMachines/app-01", width: "520px" }), osField());
+        }
         if (!(draftAccount(r.account) || {}).bastion) specific.append(el("span", { class: "note" }, "Set the Azure Bastion on this account to connect."));
       } else if (r.type === "gcp-vm") {
         specific.append(
@@ -5498,9 +5689,22 @@ function uiBrowserApp() {
   }
 
   // The account's bastion host, used to prefill SSM forward connections.
+  // Returns { v, by } (by is "id" or "name"), or null.
   function bastionOf(name) {
     const a = draftAccount(name);
-    return a && cloudOf(a) === "aws" && a.bastion ? String(a.bastion).trim() : "";
+    return a && cloudOf(a) === "aws" && a.bastion && String(a.bastion).trim() ? { v: String(a.bastion).trim(), by: a.bastionBy || "id" } : null;
+  }
+  // An AWS instance field with a choice of how to name it: by instance ID
+  // or by its Name tag. obj[key] is the value, obj[byKey] is "name" for a
+  // Name tag (left out for an ID).
+  function instanceFields(label, obj, key, byKey, opts = {}) {
+    const byName = obj[byKey] === "name";
+    return [
+      field(label, byName ? "name" : "id", (v) => { obj[byKey] = v === "name" ? "name" : undefined; (opts.onBy || render)(); },
+        { options: [["id", "By instance ID"], ["name", "By Name tag"]], hint: "Name tag: the instance's \u201cName\u201d tag, looked up when you connect" }),
+      field(byName ? "Name tag" : "Instance ID", obj[key], (v) => { obj[key] = v.trim(); if (opts.onInput) opts.onInput(); },
+        { placeholder: opts.placeholder || (byName ? "bastion-01" : "i-0abc1234def567890"), width: "210px", onChange: opts.onChange, hint: opts.hint || "" }),
+    ];
   }
   // Fills an SSM forward resource's via instance from its account's bastion
   // host: when empty, when it already follows the bastion, or when force is
@@ -5508,8 +5712,8 @@ function uiBrowserApp() {
   // and the via was not typed by hand).
   function prefillVia(r, force) {
     const b = bastionOf(r.account);
-    if (b && (force || !r.via || r.viaFromBastion)) { r.via = b; r.viaFromBastion = true; }
-    else if (!b && r.viaFromBastion) { r.via = ""; r.viaFromBastion = false; }
+    if (b && (force || !r.via || r.viaFromBastion)) { r.via = b.v; r.viaBy = b.by === "name" ? "name" : undefined; r.viaFromBastion = true; }
+    else if (!b && r.viaFromBastion) { r.via = ""; r.viaBy = undefined; r.viaFromBastion = false; }
   }
 
   // Linux Azure VMs in an account, as options for a jump VM.
@@ -5520,7 +5724,23 @@ function uiBrowserApp() {
 
   function draftForSave() {
     const d = JSON.parse(JSON.stringify(state.draft));
-    const ACCOUNT_KEEP = { aws: ["id", "region", "role", "signin", "bastion"], azure: ["cloud", "subscription", "tenant", "bastion", "bastion_group", "jump_vm"], gcp: ["cloud", "project"], oci: ["cloud", "tenancy", "region", "compartment"] };
+    // Back to the file's keys: a Name tag goes in bastion_name,
+    // instance_name or via_name; an Azure VM given by name and resource
+    // group becomes its resource ID.
+    for (const a of d.accounts) {
+      if (cloudOf(a) === "aws" && a.bastionBy === "name") { a.bastion_name = a.bastion; delete a.bastion; }
+    }
+    for (const r of d.resources) {
+      const acct = d.accounts.find((a) => a.name === r.account);
+      if (r.mode === "ssm-forward" && acct && r.via && (r.viaBy === "name" ? acct.bastion_name : acct.bastion) === String(r.via).trim()) delete r.via; // follows the bastion
+      if (r.instanceBy === "name") { r.instance_name = r.instance_id; delete r.instance_id; }
+      if (r.viaBy === "name") { r.via_name = r.via; delete r.via; }
+      if (r.type === "azure-vm" && r.vmBy === "name") {
+        r.resource_id = r.vmName && r.vmGroup && acct && acct.subscription
+          ? "/subscriptions/" + String(acct.subscription).trim() + "/resourceGroups/" + r.vmGroup + "/providers/Microsoft.Compute/virtualMachines/" + r.vmName : "";
+      }
+    }
+    const ACCOUNT_KEEP = { aws: ["id", "region", "role", "signin", "bastion", "bastion_name"], azure: ["cloud", "subscription", "tenant", "bastion", "bastion_group", "jump_vm"], gcp: ["cloud", "project"], oci: ["cloud", "tenancy", "region", "compartment"] };
     for (const a of d.accounts) {
       const keep = ["name", "env"].concat(ACCOUNT_KEEP[cloudOf(a)]);
       for (const k of Object.keys(a)) if (!keep.includes(k)) delete a[k];
@@ -5533,17 +5753,15 @@ function uiBrowserApp() {
       for (const a of d.accounts) if (a.signin === d.auth.method) delete a.signin;
     }
     for (const r of d.resources) {
-      const keep = { ec2: ["instance_id"], rds: ["endpoint", "port", "engine", "db_user", "db_auth", "secret_id", "mode", "via", "local_port"],
-        eks: ["cluster", "endpoint", "mode", "via"], "azure-vm": ["resource_id", "os"], "gcp-vm": ["instance", "zone", "os"],
+      const keep = { ec2: ["instance_id", "instance_name"], rds: ["endpoint", "port", "engine", "db_user", "db_auth", "secret_id", "mode", "via", "via_name", "local_port"],
+        eks: ["cluster", "endpoint", "mode", "via", "via_name"], "azure-vm": ["resource_id", "os"], "gcp-vm": ["instance", "zone", "os"],
         "azure-db": ["endpoint", "port", "engine", "db_user", "db_auth", "mode", "via", "local_port"], "gcp-db": ["endpoint", "port", "engine", "db_user", "db_auth"],
         aks: ["cluster", "resource_group", "mode", "via", "local_port"], gke: ["cluster", "location"] }[r.type] || [];
       for (const k of Object.keys(r)) if (!["name", "type", "account", "group"].includes(k) && !keep.includes(k)) delete r[k];
       if (TYPES_BY_CLOUD.aws.includes(r.type)) {
-        if (r.mode !== "ssm-forward") { delete r.via; delete r.local_port; }
-        // A via that is the account's bastion host is left out of the file,
-        // so the resource keeps following the bastion when it changes.
-        const acct = d.accounts.find((a) => a.name === r.account);
-        if (r.mode === "ssm-forward" && acct && acct.bastion && String(r.via || "").trim() === String(acct.bastion).trim()) delete r.via;
+        // A via that is the account's bastion host was left out above, so
+        // the resource keeps following the bastion when it changes.
+        if (r.mode !== "ssm-forward") { delete r.via; delete r.via_name; delete r.local_port; }
         if (r.mode === "direct") delete r.mode;
         if (r.db_auth !== "secret") delete r.secret_id;
       } else {
@@ -6263,7 +6481,7 @@ function resolveHome(io, flag) {
 
 function describeResource(r) {
   const parts = [];
-  if (r.type === "ec2") parts.push(r.instance_id);
+  if (r.type === "ec2") parts.push(refLabel(ec2Ref(r)));
   if (r.type === "rds") parts.push(`${r.endpoint}:${r.port}`, modeOf(r));
   if (r.type === "eks") parts.push(`cluster ${r.cluster}`, modeOf(r));
   if (r.type === "azure-vm") parts.push(r.resource_id.split("/").slice(-1)[0] + ` (group ${r.resource_id.split("/")[4]})`, r.os === "windows" ? "windows" : "linux");
@@ -6627,6 +6845,7 @@ module.exports = {
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
   kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, windowTitle, cleanTitle, KUBE_BASHRC, wslBrowser, WSL_BROWSER_SH, windowFor, wslProfileName, stripJsonComments, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
   parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,
+  findByNameTags, pickByNameTag, resolveInstance,
 };
 
 if (require.main === module) {

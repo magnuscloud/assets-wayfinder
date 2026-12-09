@@ -2203,3 +2203,172 @@ test("starter: UI export, preview and import", async () => {
   r = await api2(to, "POST", "/api/import/preview", { text: "nonsense" });
   assert.equal(r.status, 400);
 });
+
+// ---------- AWS instances by Name tag ----------
+
+const BY_NAME = `
+version: 1
+client: acme
+auth:
+  method: sts
+accounts:
+  - name: acme-dev
+    id: "111111111111"
+    region: eu-west-1
+    bastion_name: jump-host
+resources:
+  - name: web
+    type: ec2
+    account: acme-dev
+    instance_name: web server 01
+  - name: db
+    type: rds
+    account: acme-dev
+    endpoint: db.example.internal
+    port: 5432
+    mode: ssm-forward
+  - name: db2
+    type: rds
+    account: acme-dev
+    endpoint: db2.example.internal
+    port: 5432
+    mode: ssm-forward
+    via_name: other-jump
+  - name: k
+    type: eks
+    account: acme-dev
+    cluster: dev-main
+    mode: ssm-forward
+`;
+const ec2Out = (...insts) => JSON.stringify({ Reservations: [{ Instances: insts.map(([id, name, state, ip]) => ({ InstanceId: id, State: { Name: state }, PrivateIpAddress: ip, Tags: [{ Key: "Name", Value: name }] })) }] });
+function byNameHome() {
+  const home = tmp();
+  fs.mkdirSync(path.join(home, "clients"));
+  fs.writeFileSync(path.join(home, "clients", "acme.yaml"), BY_NAME);
+  return home;
+}
+
+test("name tag: bastion_name, instance_name and via_name validate; via follows the bastion's Name tag", () => {
+  const c = w.parseClient(BY_NAME);
+  assert.equal(c.resources[0].instance_name, "web server 01");
+  assert.equal(c.resources[1].via_name, "jump-host");
+  assert.equal(c.resources[1].via, undefined);
+  assert.equal(c.resources[2].via_name, "other-jump");
+  assert.equal(c.resources[3].via_name, "jump-host");
+  // Written back, the via that is just the bastion is left out.
+  const yaml = w.clientToYaml(c);
+  assert.match(yaml, /bastion_name: "jump-host"/);
+  assert.match(yaml, /instance_name: "web server 01"/);
+  assert.match(yaml, /via_name: "other-jump"/);
+  assert.equal((yaml.match(/via_name/g) || []).length, 1);
+  assert.deepEqual(w.parseClient(yaml).resources, c.resources);
+
+  const bad = (from, to, msg) => assert.throws(() => w.parseClient(BY_NAME.replace(from, to)), msg);
+  bad("bastion_name: jump-host", "bastion_name: jump-host\n    bastion: i-0fed9876cba543210", /bastion \(an instance ID\) or bastion_name \(its Name tag\), not both/);
+  bad("bastion_name: jump-host", "bastion_name: 'a,b'", /not a usable Name tag/);
+  bad("bastion_name: jump-host", "bastion_name: web*", /not a usable Name tag/);
+  bad("instance_name: web server 01", "instance_name: web\n    instance_id: i-0abc1234def567890", /instance_id or instance_name/);
+  bad("via_name: other-jump", "via_name: other-jump\n    via: i-0abc1234def567890", /via \(an instance ID\) or via_name/);
+  bad("    cluster: dev-main\n    mode: ssm-forward", "    cluster: dev-main\n    via_name: x", /via_name is only used with mode ssm-forward/);
+  bad("instance_name: web server 01", "instance_id: web-01", /or set instance_name to find it by its Name tag/);
+});
+
+test("name tag: lookup finds one, picks the only running one of several, or refuses", async () => {
+  const account = { name: "acme-dev", region: "eu-west-1" };
+  const deps = (out, code = 0) => ({ runner: fakeRunner([["aws ec2 describe-instances", { stdout: out, code, stderr: code ? "An error occurred (UnauthorizedOperation)" : "" }]]) });
+  let d = deps(ec2Out(["i-0aaa1111bbb222333", "jump-host", "running", "10.0.0.5"]));
+  assert.deepEqual(await w.resolveInstance(d, {}, account, { name: "jump-host" }), { id: "i-0aaa1111bbb222333" });
+  assert.equal(d.runner.calls[0].line, "aws ec2 describe-instances --filters Name=tag:Name,Values=jump-host Name=instance-state-name,Values=pending,running,stopping,stopped --output json");
+  // An ID needs no lookup.
+  d = deps("{}");
+  assert.deepEqual(await w.resolveInstance(d, {}, account, { id: "i-0abc1234def567890" }), { id: "i-0abc1234def567890" });
+  assert.equal(d.runner.calls.length, 0);
+  // None.
+  let got = await w.resolveInstance(deps("{}"), {}, account, { name: "jump-host" });
+  assert.match(got.error, /no EC2 instance in acme-dev \(eu-west-1\) has the Name tag "jump-host"/);
+  // Several, one running.
+  got = await w.resolveInstance(deps(ec2Out(["i-0aaa1111bbb222333", "jump-host", "stopped"], ["i-0bbb1111bbb222333", "jump-host", "running"])), {}, account, { name: "jump-host" });
+  assert.equal(got.id, "i-0bbb1111bbb222333");
+  assert.match(got.note, /2 instances .* using i-0bbb1111bbb222333, the only one running/);
+  // Several running: refused, with the list.
+  got = await w.resolveInstance(deps(ec2Out(["i-0aaa1111bbb222333", "jump-host", "running", "10.0.0.5"], ["i-0bbb1111bbb222333", "jump-host", "running", "10.0.0.6"])), {}, account, { name: "jump-host" });
+  assert.equal(got.id, undefined);
+  assert.match(got.error, /2 instances .*i-0aaa1111bbb222333 \(running, 10\.0\.0\.5\), i-0bbb1111bbb222333 \(running, 10\.0\.0\.6\)/);
+  assert.match(got.hint, /Identify it by instance ID/);
+  // No permission.
+  got = await w.resolveInstance(deps("", 254), {}, account, { name: "jump-host" });
+  assert.match(got.error, /could not look up the Name tag/);
+  assert.match(got.hint, /ec2:DescribeInstances/);
+});
+
+test("name tag: ssh, db and kube look up the instance before connecting", async () => {
+  const home = byNameHome();
+  const runner = () => fakeRunner([
+    ["aws sts", { stdout: CALLER_DEV }],
+    ["aws ec2 describe-instances --filters Name=tag:Name,Values=web server 01", { stdout: ec2Out(["i-0abc1234def567890", "web server 01", "running"]) }],
+    ["aws ec2 describe-instances --filters Name=tag:Name,Values=jump-host", { stdout: ec2Out(["i-0fed9876cba543210", "jump-host", "running"]) }],
+    ["aws ec2 describe-instances --filters Name=tag:Name,Values=other-jump", { stdout: ec2Out(["i-0aaa1111bbb222333", "other-jump", "running"], ["i-0bbb1111bbb222333", "other-jump", "running"]) }],
+    ["aws rds generate-db-auth-token", { stdout: "token\n" }],
+    ["aws eks describe-cluster", { stdout: JSON.stringify({ cluster: { endpoint: "https://ABC.gr7.eu-west-1.eks.amazonaws.com", version: "1.31", certificateAuthority: { data: "Q0E=" } } }) }],
+  ]);
+  let r = await cli(["ssh", "acme-dev", "web"], home, { runner: runner() });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Name tag "web server 01" is i-0abc1234def567890/);
+  assert.equal(r.runner.interactiveCalls[0].line, "aws ssm start-session --target i-0abc1234def567890");
+
+  r = await cli(["db", "acme-dev", "db"], home, { runner: runner() });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.runner.interactiveCalls[0].line, /^aws ssm start-session --target i-0fed9876cba543210 /);
+
+  // Two running instances share the tag: nothing is opened.
+  r = await cli(["db", "acme-dev", "db2"], home, { runner: runner() });
+  assert.equal(r.code, 1);
+  assert.match(r.err, /2 instances in acme-dev \(eu-west-1\) have the Name tag "other-jump"/);
+  assert.equal(r.runner.interactiveCalls.length, 0);
+
+  r = await cli(["kube", "acme-dev", "k"], home, { runner: runner(), waitForPort: async () => true });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.runner.backgroundCalls[0].line, /^aws ssm start-session --target i-0fed9876cba543210 /);
+});
+
+test("name tag: doctor shows the lookup; reachability keys results by Name tag", async () => {
+  const c = w.parseClient(BY_NAME);
+  const a = c.accounts[0];
+  const runner = fakeRunner([
+    ["aws --version", { stdout: "aws-cli/2.22.1" }],
+    ["aws sts", { stdout: CALLER_DEV }],
+    ["aws ssm describe-instance-information", { stdout: JSON.stringify({ InstanceInformationList: [{ InstanceId: "i-0abc1234def567890", PingStatus: "Online", AgentVersion: "3.3.0" }] }) }],
+    ["aws ec2 describe-instances --filters Name=tag:Name,Values=web server 01 ", { stdout: ec2Out(["i-0abc1234def567890", "web server 01", "running"]) }],
+    ["aws ec2 describe-instances --filters Name=tag:Name,Values=", { stdout: ec2Out(["i-0abc1234def567890", "web server 01", "running"], ["i-0fed9876cba543210", "jump-host", "running"], ["i-0fed9876cba54321f", "jump-host", "running"]) }],
+    ["aws ec2 describe-instances --filters Name=instance-id", { stdout: ec2Out(["i-0abc1234def567890", "web server 01", "running"]) }],
+  ]);
+  const deps = { home: tmp(), runner, net: fakeNet(), getenv: () => undefined };
+  const rep = await w.doctor(deps, c, a, c.resources[0]);
+  assert.equal(find(rep, 'Name tag "web server 01"').status, "pass");
+  assert.equal(find(rep, "SSM agent on i-0abc1234def567890").status, "pass");
+
+  assert.deepEqual(w.ssmTargets(c, a).sort(), ["name:jump-host", "name:other-jump", "name:web server 01"]);
+  const r = await w.reachability(deps, c, a);
+  assert.equal(r.instances["name:web server 01"].id, "i-0abc1234def567890");
+  assert.equal(r.instances["name:web server 01"].ping, "Online");
+  assert.match(r.instances["name:jump-host"].error, /2 instances/);
+  assert.match(r.instances["name:other-jump"].error, /no EC2 instance/);
+  for (const call of runner.calls) assert.match(call.line, /^aws (--version|sts get-caller-identity|ssm describe-instance-information|ec2 describe-instances) ?/);
+});
+
+test("name tag: saved from the UI as bastion_name, instance_name and via_name", async () => {
+  const home = tmp();
+  const body = JSON.parse(JSON.stringify(NEW_CLIENT));
+  body.accounts[0].bastion_name = "jump-host";
+  body.resources[0].mode = "ssm-forward";
+  body.resources.push({ type: "ec2", name: "web", account: "globex-prod", instance_name: "web-01" });
+  const r = await api2(home, "PUT", "/api/client", { client: body });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const text = fs.readFileSync(path.join(home, "clients", "globex.yaml"), "utf8");
+  assert.match(text, /bastion_name: "jump-host"/);
+  assert.match(text, /instance_name: "web-01"/);
+  assert.doesNotMatch(text, /via/);
+  // The editor offers both ways.
+  assert.match(w.UI_SCRIPT, /"By instance ID"\], \["name", "By Name tag"\]/);
+  assert.match(w.UI_SCRIPT, /"VM name \+ resource group"/);
+});

@@ -25,6 +25,8 @@ accounts:
     role: DeveloperAccess     # SSO permission set
     env: dev
     bastion: i-0fed9876cba543210  # optional: default tunnel instance for ssm-forward
+    # or by its Name tag, looked up when you connect:
+    # bastion_name: jump-host
   - name: acme-prod
     id: "222222222222"
     region: ap-south-1
@@ -41,7 +43,7 @@ resources:
   - name: web-01
     type: ec2
     account: acme-prod
-    instance_id: i-0abc1234def567890
+    instance_id: i-0abc1234def567890   # or instance_name: web-01 (its Name tag)
     group: Web tier
 
   # RDS reached directly over the private network.
@@ -74,7 +76,7 @@ resources:
     cluster: acme-prod-main
 
   # EKS with no direct route: tunnel to the API through the account's bastion host
-  # (set via: <instance-id> to use a different SSM-managed instance).
+  # (set via: <instance-id>, or via_name: <Name tag>, to use a different SSM-managed instance).
   - name: eks-dev
     type: eks
     account: acme-dev

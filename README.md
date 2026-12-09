@@ -77,6 +77,7 @@ Wayfinder works out the right account, role and path, then checks each step.
 | Resource groups | Resource lists (Servers, Databases, Kubernetes, All, client page, Settings > Resources) are grouped by each resource's **Group**, with Ungrouped last; **Group by: Type** switches to type headings | 0.22 |
 | SSM status flags | Each server (and SSM forward database or cluster, via its bastion) shows whether its instance is running with the SSM agent online; **Check SSM** refreshes | 0.24 |
 | Starter export and import | **Export** on Clients (or `export`) writes one file with chosen client profiles, their accounts and resources, and your environments; others **Import** it (or `import <file>`) and the clients become their own to change | 0.31 |
+| Name tag or instance ID | A bastion host, EC2 server or SSM forward via instance can be given by its instance ID or its **Name** tag (looked up when you connect; none, one or several matches handled). Azure VMs can be entered as VM name + resource group instead of the full resource ID | 0.32 |
 | Doctor on start | The UI runs doctor for every resource in the background when it starts; status on every list and on Settings > Resources with Problems only, Diagnose, Re-run doctor | 0.25 |
 
 Windows is the main target today; macOS and Linux work for the CLI and UI
@@ -709,7 +710,9 @@ and Google Cloud) for complete, commented files. Files go in
   - `aws`: `id` (12 digits, in quotes), `region`, `role` (the SSO permission
     set), optional `signin` (`sso` or `sts`) when the account differs from
     `auth.method`, optional `bastion`: an SSM-managed instance in the VPC that any
-    `ssm-forward` resource without its own `via` tunnels through.
+    `ssm-forward` resource without its own `via` tunnels through. Give it by
+    instance ID (`bastion: i-0abc...`) or by its Name tag
+    (`bastion_name: jump-host`), not both.
   - `azure`: `subscription`, `tenant` (ID or domain), optional `bastion` and
     `bastion_group` (needed for Azure VMs and `bastion-forward`), optional
     `jump_vm`: the `azure-vm` resource that `bastion-forward` resources
@@ -721,9 +724,9 @@ and Google Cloud) for complete, commented files. Files go in
 
 | Cloud | Type | Fields |
 |---|---|---|
-| AWS | `ec2` | `instance_id` |
-| AWS | `rds` | `endpoint`, `port`, `engine`, `db_user`, `db_auth` (`iam` or `secret` with `secret_id`), `mode`, `via`, `local_port` |
-| AWS | `eks` | `cluster`, `mode`, `via`, optional `endpoint` |
+| AWS | `ec2` | `instance_id`, or `instance_name` (the Name tag) |
+| AWS | `rds` | `endpoint`, `port`, `engine`, `db_user`, `db_auth` (`iam` or `secret` with `secret_id`), `mode`, `via` or `via_name`, `local_port` |
+| AWS | `eks` | `cluster`, `mode`, `via` or `via_name`, optional `endpoint` |
 | Azure | `azure-vm` | `resource_id`, optional `os: windows` |
 | Azure | `azure-db` | `endpoint`, `port`, `engine`, `db_user`, `db_auth` (`token` or `password`), `mode`, `via`, `local_port` |
 | Azure | `aks` | `cluster`, `resource_group`, `mode`, `via`, `local_port` |
@@ -736,6 +739,26 @@ and Google Cloud) for complete, commented files. Files go in
   VPC, or `mode: ssm-forward` to tunnel through an SSM-managed instance.
   Azure `azure-db` and `aks` use `mode: direct` (default) or
   `mode: bastion-forward` with `via` naming a Linux `azure-vm` jump VM.
+
+  **Name tag or instance ID (AWS).** `instance_name`, `via_name` and
+  `bastion_name` name an instance by its `Name` tag instead of its ID. In the
+  editor each of these fields has a **By instance ID / By Name tag** choice.
+  Wayfinder looks the tag up (`ec2 describe-instances`, so the role needs
+  `ec2:DescribeInstances`) each time you connect, run doctor or check SSM:
+  - no live instance has the tag: nothing opens, and the error names the tag
+    and the account's region;
+  - one instance has it: that instance is used;
+  - several have it and exactly one is running: the running one is used,
+    with a note (doctor shows a warning);
+  - several are running: nothing opens, and the error lists their IDs and
+    private IPs. Use the instance ID instead, or ask the client for unique
+    Name tags.
+
+  The match is exact and case-sensitive; commas, quotes, backslashes and the
+  `*` `?` wildcards are not accepted. Managed (`mi-`) instances have no EC2
+  Name tag, so give those by ID. For Azure VMs the editor also takes the VM
+  name and resource group and builds `resource_id` from the account's
+  subscription. Google Cloud VMs are already named by instance name and zone.
 
 Wayfinder reads plain block YAML (maps, lists, values, comments). Anchors,
 `{ }` maps and multi-line strings are rejected with a line number. Unknown
