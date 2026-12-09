@@ -12,16 +12,48 @@ For Azure, Google Cloud or a laptop without internet, see the
 [full quick start](#quick-start-windows-powershell) and
 [docs/INSTALL-OFFLINE.md](docs/INSTALL-OFFLINE.md).
 
+**Prerequisites** (install them where Wayfinder runs: tools installed in
+Windows don't count inside WSL, and the other way round):
+
+| Tool | Needed for | Check with |
+| --- | --- | --- |
+| Node.js 18 or later | Running Wayfinder | `node --version` |
+| git | Getting and updating Wayfinder | `git --version` |
+| AWS CLI **v2** | Sign-in (SSO or STS) and every AWS call | `aws --version` shows `aws-cli/2.` |
+| AWS Session Manager plugin | Server shells, RDS and EKS tunnels | `session-manager-plugin` says it installed successfully |
+| kubectl | EKS clusters | `kubectl version --client` |
+
 ### Windows PowerShell
 
 ```powershell
-# 1. Install once (then close and reopen PowerShell)
+# 1. Install once (accept the admin prompts)
 winget install --id OpenJS.NodeJS.LTS -e
+winget install --id Git.Git -e
 winget install --id Amazon.AWSCLI -e
 winget install --id Amazon.SessionManagerPlugin -e
 winget install --id Kubernetes.kubectl -e
-winget install --id Git.Git -e
+```
 
+**Close PowerShell and open a new window**, so it sees the new tools. Then
+check them:
+
+```powershell
+node --version; git --version; aws --version; session-manager-plugin; kubectl version --client
+```
+
+If `session-manager-plugin` is not found, install it with AWS's own
+installer and open a new PowerShell window again:
+
+```powershell
+$f = "$env:TEMP\SessionManagerPluginSetup.exe"
+Invoke-WebRequest https://s3.amazonaws.com/session-manager-downloads/plugin/latest/windows/SessionManagerPluginSetup.exe -OutFile $f
+Start-Process $f -Wait
+```
+
+Wayfinder also looks in its default folder
+(`C:\Program Files\Amazon\SessionManagerPlugin\bin`) if it is not on PATH.
+
+```powershell
 # 2. Get Wayfinder
 cd $HOME
 git clone https://github.com/magnuscloud/wayfinder.git
@@ -34,15 +66,18 @@ node wayfinder.cjs ui
 ### WSL (Ubuntu)
 
 ```bash
-# 1. Install once
+# 1. Install once (x86_64; on ARM use the arm64 / aarch64 downloads)
 curl -fsSL https://deb.nodesource.com/setup_lts.x | sudo -E bash -
 sudo apt-get install -y nodejs git unzip
 curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o /tmp/awscliv2.zip
-unzip -q /tmp/awscliv2.zip -d /tmp && sudo /tmp/aws/install
+unzip -qo /tmp/awscliv2.zip -d /tmp && sudo /tmp/aws/install --update
 curl -fsSL https://s3.amazonaws.com/session-manager-downloads/plugin/latest/ubuntu_64bit/session-manager-plugin.deb -o /tmp/ssm.deb
 sudo dpkg -i /tmp/ssm.deb
 curl -fsSLo /tmp/kubectl "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
 sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+
+# Check: every line should print a version (Node 18 or later, aws-cli/2.x)
+hash -r; node --version; git --version; aws --version; session-manager-plugin; kubectl version --client
 
 # 2. Get Wayfinder (in your Linux home, not under /mnt/c)
 cd ~
@@ -53,11 +88,15 @@ cd wayfinder
 node wayfinder.cjs ui
 ```
 
+In WSL, Connect and Sign in open a Windows Terminal tab, so keep Windows
+Terminal installed (it comes with Windows 11).
+
 `ui` opens Wayfinder in your browser (from WSL, your Windows browser). If no
 tab opens, use the link it prints. Then go to **Clients**, **Add client** (or
-**Import** a starter file from a colleague), and **Sign in**. Later, update
-and start with `git pull && node wayfinder.cjs ui` (PowerShell: `git pull;
-node wayfinder.cjs ui`). Press Ctrl+C to stop.
+**Import** a starter file from a colleague), and **Sign in**. **Diagnose**
+on any resource (or `node wayfinder.cjs doctor <account>`) checks the tools
+and every step. Later, update and start with `git pull && node wayfinder.cjs
+ui` (PowerShell: `git pull; node wayfinder.cjs ui`). Press Ctrl+C to stop.
 
 Private, keyless access to client cloud resources.
 
