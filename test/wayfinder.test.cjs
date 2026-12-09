@@ -2372,3 +2372,26 @@ test("name tag: saved from the UI as bastion_name, instance_name and via_name", 
   assert.match(w.UI_SCRIPT, /"By instance ID"\], \["name", "By Name tag"\]/);
   assert.match(w.UI_SCRIPT, /"VM name \+ resource group"/);
 });
+
+test("name tag: Discover searches instances by part of a Name tag or ID, read-only", async () => {
+  const c = w.parseClient(BY_NAME);
+  const a = c.accounts[0];
+  const runner = fakeRunner([
+    ["aws sts", { stdout: CALLER_DEV }],
+    ["aws ec2 describe-instances", { stdout: ec2Out(["i-0aaa1111bbb222333", "jump-host", "stopped", "10.0.0.4"], ["i-0aaa1111bbb222334", "jump-host", "running", "10.0.0.5"], ["i-0bbb1111bbb222333", "web server 01", "running"]) }],
+    ["aws ssm describe-instance-information", { stdout: JSON.stringify({ InstanceInformationList: [{ InstanceId: "i-0aaa1111bbb222334", PingStatus: "Online" }] }) }],
+  ]);
+  const deps = { home: tmp(), runner, net: fakeNet(), getenv: () => undefined };
+  let r = await w.searchInstances(deps, c, a, "JUMP");
+  assert.equal(r.total, 2);
+  assert.deepEqual(r.instances.map((i) => [i.id, i.state, i.sameName, i.ssm]), [
+    ["i-0aaa1111bbb222334", "running", 2, "Online"], ["i-0aaa1111bbb222333", "stopped", 2, "not managed"]]);
+  r = await w.searchInstances(deps, c, a, "0bbb");
+  assert.deepEqual(r.instances.map((i) => i.name), ["web server 01"]);
+  r = await w.searchInstances(deps, c, a, "");
+  assert.equal(r.total, 3);
+  for (const call of runner.calls) assert.match(call.line, /^aws (sts get-caller-identity|ssm describe-instance-information|ec2 describe-instances) /);
+  const off = fakeRunner([["aws sts", { code: 255, stderr: "The SSO session has expired" }]]);
+  await assert.rejects(w.searchInstances({ ...deps, runner: off }, c, a, "x"), /sign in to acme-dev first/);
+  assert.match(w.UI_SCRIPT, /api\("\/api\/instances"/);
+});
