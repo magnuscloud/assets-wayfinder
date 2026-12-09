@@ -2511,3 +2511,11 @@ test("Windows Terminal tabs open with the chosen shell's profile, not the defaul
   }
   assert.equal(w.windowFor({ terminal: "console", shell: "powershell", environments: [] }, "kube", "win32", noPwsh, wt).choice, "console");
 });
+
+test("Windows Terminal tabs start in the folder Wayfinder was started from", () => {
+  const have = finder({ wt: "C:\\wt.exe" });
+  const plan = w.planTerminal("win32", "windows-terminal", "n", "s", ["kube"], "h", have, { profile: "Windows PowerShell", cwd: "C:\\1. Arivu\\Git\\wayfinder" });
+  assert.deepEqual(plan.args.slice(3, 7), ["--profile", "Windows PowerShell", "--startingDirectory", "C:\\1. Arivu\\Git\\wayfinder"]);
+  assert.equal(w.planTerminal("win32", "windows-terminal", "n", "s", ["kube"], "h", have, { cwd: "C:\\a;b" }).args.includes("--startingDirectory"), false);
+  assert.equal(w.planTerminal("win32", "windows-terminal", "n", "s", ["kube"], "h", have, {}).args.includes("--startingDirectory"), false);
+});

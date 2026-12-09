@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.38.1";
+const VERSION = "0.38.2";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -3317,7 +3317,10 @@ function planTerminal(platform, choice, node, script, args, home, find, options 
       // process's environment, so the Wayfinder folder goes on the command line.
       if (/[;"]/.test(home)) throw new Error("the Wayfinder folder path has characters Windows Terminal cannot pass on");
       const profile = options.profile && !/[;"]/.test(options.profile) ? ["--profile", options.profile] : [];
-      return { file: wt, args: ["-w", wtWindow(options), "new-tab", ...profile, ...wtLook(options), node, script, "--home", home, ...args], verbatim: false };
+      // The tab starts in the folder Wayfinder was started from, not the
+      // profile's starting folder (often the home folder).
+      const dir = options.cwd && !/[;"]/.test(options.cwd) ? ["--startingDirectory", options.cwd] : [];
+      return { file: wt, args: ["-w", wtWindow(options), "new-tab", ...profile, ...dir, ...wtLook(options), node, script, "--home", home, ...args], verbatim: false };
     }
     const q = (s) => `"${s}"`;
     return { file: "cmd.exe", args: ["/d", "/s", "/c", `"start "${cleanTitle(options.title) || "Wayfinder"}" ${q(node)} ${q(script)} ${args.map(q).join(" ")}"`], verbatim: true, comspec: true };
@@ -3628,7 +3631,7 @@ function launchTerminal(args, env, choice = "auto", options = {}) {
     if (typeof (env[k] ?? process.env[k]) === "string") keepEnv[k] = env[k] ?? process.env[k];
   }
   const opts = choice === "wsl-wt" ? { ...options, keepEnv, path: env.PATH || process.env.PATH, cwd: process.cwd(),
-    launcher: path.join(env.WAYFINDER_HOME, "state", `launch-${crypto.randomBytes(6).toString("hex")}.sh`) } : options;
+    launcher: path.join(env.WAYFINDER_HOME, "state", `launch-${crypto.randomBytes(6).toString("hex")}.sh`) } : { ...options, cwd: process.cwd() };
   const plan = planTerminal(process.platform, choice, process.execPath, __filename, args, env.WAYFINDER_HOME, findProgram, opts);
   for (const [f, text] of Object.entries(plan.files || {})) {
     fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });

@@ -586,6 +586,8 @@ node wayfinder.cjs kube acme-prod eks-main --shell cmd   # just this once
   PowerShell 7, Command Prompt or Git Bash; `auto` = PowerShell 7 if
   installed, else Windows PowerShell), not Windows Terminal's default
   profile, so the tab's name, icon and colours match that shell.
+  From 0.38.2 the tab starts in the folder you started Wayfinder from,
+  not the profile's starting folder.
 - **Which window is which** (0.16, shorter in 0.17): every Connect window
   or tab is titled with the resource name first and its environment, such
   as `gspp-eks (pdev)`, `SSH web-01 (dev)` or `DB orders (dev)`, and
