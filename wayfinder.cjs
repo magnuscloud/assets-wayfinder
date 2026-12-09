@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.35.0";
+const VERSION = "0.36.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -2972,7 +2972,8 @@ async function discover(deps, client, account) {
 // ---------------------------------------------------------------------------
 
 const TERMINAL_CHOICES = {
-  win32: [["auto", "Default console window"], ["windows-terminal", "Windows Terminal"]],
+  win32: [["auto", "Windows Terminal if installed, else the default console window"], ["windows-terminal", "Windows Terminal"],
+    ["console", "Default console window (a new window each time)"]],
   darwin: [["auto", "Terminal"], ["iterm", "iTerm2"]],
   linux: [["auto", "System default (Windows Terminal when running in WSL)"], ["windows-terminal", "Windows Terminal (when running in WSL)"],
     ["gnome-terminal", "GNOME Terminal"], ["konsole", "Konsole"], ["xterm", "xterm"]],
@@ -3352,7 +3353,7 @@ function settingsView(home, platform = process.platform, find = findProgram, dis
   const wslDistros = key === "win32" && find("wsl") ? distros(find("wsl")) : [];
   const have = (kind, v) => {
     if (v === "wsl") return wslDistros.length > 0;
-    if (v === "auto" || v === "cmd") return true;
+    if (v === "auto" || v === "cmd" || v === "console") return true;
     if (v === "git-bash") return !!findGitBash(find);
     if (v === "windows-terminal") return !!find("wt");
     if (v === "iterm") return true;
@@ -3401,8 +3402,15 @@ function windowFor(settings, action, platform = process.platform, find = findPro
     return { choice: "wsl-wt", options: { wt: wtPath, distro, profile }, wt: wtPath, distro, profile,
       note: profile ? `Windows Terminal, profile "${profile}"` : `Windows Terminal, default profile (no profile found for WSL distribution ${distro})` };
   }
-  if (platformKey(platform) !== "win32" || action !== "kube" || settings.shell !== "wsl") return plain("");
+  if (platformKey(platform) !== "win32" || settings.terminal === "console") return plain("");
   const wtPath = find("wt");
+  if (action !== "kube" || settings.shell !== "wsl") {
+    // "auto" on Windows: Windows Terminal when installed, so Connect opens
+    // tabs in one window (wt_window) instead of a new console window each
+    // time; else the default console window.
+    if (settings.terminal === "auto" && wtPath) return { choice: "windows-terminal", options: {}, note: "" };
+    return plain("");
+  }
   if (!wtPath) {
     return plain("Windows Terminal (wt.exe) was not found, so WSL opened in the plain console window, which uses the small console font. " +
       "Install Windows Terminal (Microsoft Store or winget install Microsoft.WindowsTerminal) to get your WSL profile's font.");

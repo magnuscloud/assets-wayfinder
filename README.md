@@ -551,7 +551,7 @@ UI under **Settings**, **Terminal**, or from the CLI:
 
 | Setting | What it controls | Windows | macOS | Linux |
 |---|---|---|---|---|
-| `terminal` | The window the UI's Connect and Sign in buttons open | `auto` (default console window), `windows-terminal` | `auto` (Terminal), `iterm` | `auto` (Windows Terminal when in WSL), `windows-terminal` (WSL only), `gnome-terminal`, `konsole`, `xterm` |
+| `terminal` | The window the UI's Connect and Sign in buttons open | `auto` (Windows Terminal if installed, else default console window), `windows-terminal`, `console` | `auto` (Terminal), `iterm` | `auto` (Windows Terminal when in WSL), `windows-terminal` (WSL only), `gnome-terminal`, `konsole`, `xterm` |
 | `shell` | The shell `kube` opens with `KUBECONFIG` set | `auto` (PowerShell 7, else Windows PowerShell), `pwsh`, `powershell`, `cmd`, `git-bash`, `wsl` | `auto` (your login shell), `zsh`, `bash` | `auto`, `bash`, `zsh` |
 | `wsl_distro` | Windows only: the WSL distribution the `wsl` shell opens | empty = your default distribution, or a name from `wsl -l` | | |
 
@@ -573,6 +573,12 @@ node wayfinder.cjs kube acme-prod eks-main --shell cmd   # just this once
   `wt_window` to `new` (Settings, Terminal, or
   `node wayfinder.cjs settings wt-window new`) to get a new window each
   time. The plain console window cannot hold tabs.
+- **Tabs by default on Windows** (0.36): `auto` on Windows now uses
+  Windows Terminal when it is installed, so every Connect (Kubernetes,
+  SSH, database) and Sign in opens as a tab in the one `wayfinder` window
+  instead of a new console window each time. Without Windows Terminal it
+  falls back to the default console window. Choose `console` to keep a
+  separate console window for each connection.
 - **Which window is which** (0.16, shorter in 0.17): every Connect window
   or tab is titled with the resource name first and its environment, such
   as `gspp-eks (pdev)`, `SSH web-01 (dev)` or `DB orders (dev)`, and

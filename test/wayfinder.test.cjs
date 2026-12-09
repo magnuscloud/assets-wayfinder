@@ -1369,7 +1369,7 @@ test("settings: saved per laptop, only known choices accepted", async () => {
   assert.throws(() => w.saveSettings(home, { terminal: "calc.exe" }, "win32"), /terminal must be one of/);
   const view = w.settingsView(home, "win32", finder({ wt: "C:\\wt.exe" }), () => []);
   assert.equal(view.settings.shell, "git-bash");
-  assert.deepEqual(view.terminal.map((c) => [c.value, c.found]), [["auto", true], ["windows-terminal", true]]);
+  assert.deepEqual(view.terminal.map((c) => [c.value, c.found]), [["auto", true], ["windows-terminal", true], ["console", true]]);
   assert.equal(view.shell.find((c) => c.value === "pwsh").found, false);
 });
 
@@ -1474,8 +1474,13 @@ test("WSL kube connections open in Windows Terminal with the distribution's prof
   assert.equal(w.windowFor({ ...settings, wsl_distro: "Alpine" }, "kube", "win32", have, wt).options.profile, "");
   assert.equal(w.windowFor({ ...settings, wsl_distro: "Alpine" }, "kube", "win32", have, { ...wt, profiles: () => [] }).options.profile, "Alpine");
   // Other connections, other shells, or no Windows Terminal: the chosen window.
-  assert.deepEqual(w.windowFor(settings, "ssh", "win32", have, wt), { choice: "auto", options: {}, note: "" });
-  assert.deepEqual(w.windowFor({ ...settings, shell: "pwsh" }, "kube", "win32", have, wt), { choice: "auto", options: {}, note: "" });
+  // auto: Windows Terminal (tabs in one window) when installed, else the console.
+  assert.deepEqual(w.windowFor(settings, "ssh", "win32", have, wt), { choice: "windows-terminal", options: {}, note: "" });
+  assert.deepEqual(w.windowFor({ ...settings, shell: "pwsh" }, "kube", "win32", have, wt), { choice: "windows-terminal", options: {}, note: "" });
+  assert.deepEqual(w.windowFor({ ...settings, shell: "pwsh" }, "kube", "win32", finder({}), wt), { choice: "auto", options: {}, note: "" });
+  assert.deepEqual(w.windowFor({ ...settings, shell: "pwsh", terminal: "console" }, "kube", "win32", have, wt), { choice: "console", options: {}, note: "" });
+  assert.deepEqual(w.windowFor({ ...settings, terminal: "console" }, "kube", "win32", have, wt), { choice: "console", options: {}, note: "" });
+  assert.equal(w.planTerminal("win32", "console", "n", "s", ["kube"], "h", have).file, "cmd.exe");
   const noWt = w.windowFor(settings, "kube", "win32", finder({}), wt);
   assert.equal(noWt.choice, "auto");
   assert.match(noWt.note, /Windows Terminal \(wt.exe\) was not found.*small console font/);
