@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.29.0";
+const VERSION = "0.30.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -181,8 +181,8 @@ const MODE_SSM_FORWARD = "ssm-forward"; // tunnel through an SSM-managed instanc
 const MODE_BASTION_FORWARD = "bastion-forward"; // Azure: tunnel through Azure Bastion and a jump VM
 
 // Clouds and the resource types each one offers. An account is AWS unless
-// it says cloud: azure or cloud: gcp.
-const CLOUDS = ["aws", "azure", "gcp"];
+// it says cloud: azure, gcp or oci (Oracle Cloud; sign-in only so far).
+const CLOUDS = ["aws", "azure", "gcp", "oci"];
 const cloudOf = (account) => account.cloud || "aws";
 // How an AWS account signs in: its own signin key, else the client's
 // auth.method. A client has at most one org SSO (auth.sso); every account
@@ -193,10 +193,14 @@ const ssoAccounts = (client) => client.accounts.filter((a) => signinOf(client, a
 // share one az config folder, so one sign-in per tenant covers them all.
 const tenantKey = (a) => String(a.tenant || "").toLowerCase();
 const azureTenantAccounts = (client) => client.accounts.filter((a, i, all) => cloudOf(a) === "azure" && all.findIndex((b) => cloudOf(b) === "azure" && tenantKey(b) === tenantKey(a)) === i);
+// Oracle Cloud accounts have sign-in and doctor; their resources come later.
+const ociTenancyKey = (a) => String(a.tenancy || "").toLowerCase();
+const ociTenancyAccounts = (client) => client.accounts.filter((a, i, all) => cloudOf(a) === "oci" && all.findIndex((b) => cloudOf(b) === "oci" && ociTenancyKey(b) === ociTenancyKey(a)) === i);
 const TYPES_BY_CLOUD = {
   aws: ["ec2", "rds", "eks"],
   azure: ["azure-vm", "azure-db", "aks"],
   gcp: ["gcp-vm", "gcp-db", "gke"],
+  oci: [],
 };
 // What Connect does for each resource type.
 const ACTION_BY_TYPE = { ec2: "ssh", "azure-vm": "ssh", "gcp-vm": "ssh", rds: "db", "azure-db": "db", "gcp-db": "db", eks: "kube", aks: "kube", gke: "kube" };
@@ -205,7 +209,7 @@ const KEYS = {
   client: ["version", "client", "auth", "accounts", "resources"],
   auth: ["method", "sso"],
   sso: ["start_url", "region"],
-  account: ["name", "cloud", "id", "region", "role", "signin", "subscription", "tenant", "project", "env", "bastion", "bastion_group", "jump_vm"],
+  account: ["name", "cloud", "id", "region", "role", "signin", "subscription", "tenant", "project", "tenancy", "compartment", "env", "bastion", "bastion_group", "jump_vm"],
   resource: ["name", "type", "account", "group", "instance_id", "resource_id", "instance", "zone", "os", "endpoint", "port", "engine", "db_user",
     "db_auth", "secret_id", "cluster", "resource_group", "location", "mode", "via", "local_port"],
 };
@@ -215,6 +219,7 @@ const ACCOUNT_KEYS = {
   aws: ["name", "cloud", "id", "region", "role", "signin", "env", "bastion"],
   azure: ["name", "cloud", "subscription", "tenant", "env", "bastion", "bastion_group", "jump_vm"],
   gcp: ["name", "cloud", "project", "env"],
+  oci: ["name", "cloud", "tenancy", "region", "compartment", "env"],
 };
 const COMMON_RESOURCE_KEYS = ["name", "type", "account", "group"];
 const TYPE_KEYS = {
@@ -239,6 +244,9 @@ const RE = {
   azureName: /^[A-Za-z0-9][A-Za-z0-9._()-]{0,89}$/,
   azureVmId: /^\/subscriptions\/([0-9a-f-]{36})\/resourceGroups\/[A-Za-z0-9._()-]{1,90}\/providers\/Microsoft\.Compute\/virtualMachines\/[A-Za-z0-9._-]{1,64}$/i,
   gcpProject: /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/,
+  ociTenancy: /^[a-z][a-z0-9-]{0,98}$/i,
+  ociRegion: /^[a-z]{2}(-[a-z]+)+-[0-9]$/,
+  ociCompartment: /^ocid1\.(compartment|tenancy)\.[a-z0-9]+\.[a-z0-9-]*\.[a-z0-9]+$/,
   gcpName: /^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$/,
   gcpZone: /^[a-z]+-[a-z]+[0-9]+-[a-z]$/,
   gcpLocation: /^[a-z]+-[a-z]+[0-9]+(-[a-z])?$/,
@@ -314,7 +322,7 @@ function validateClient(c) {
     accountNames.add(a.name);
     const cloud = a.cloud === undefined ? "aws" : a.cloud;
     if (!CLOUDS.includes(cloud)) {
-      add(`${where}: cloud must be aws, azure or gcp, got "${str(a.cloud)}"`);
+      add(`${where}: cloud must be aws, azure, gcp or oci, got "${str(a.cloud)}"`);
       return;
     }
     cloudOfAccount.set(a.name, cloud);
@@ -338,6 +346,12 @@ function validateClient(c) {
       if (!RE.gcpProject.test(str(a.project))) add(`${where}: project must be a Google Cloud project ID, like acme-prod-123`);
       return;
     }
+    if (cloud === "oci") {
+      if (!RE.ociTenancy.test(str(a.tenancy))) add(`${where}: tenancy must be the client's Oracle Cloud tenancy name (what you type on the OCI sign-in page), like acmecorp`);
+      if (!RE.ociRegion.test(str(a.region))) add(`${where}: region "${str(a.region)}" is not an Oracle Cloud region, like us-ashburn-1`);
+      if (a.compartment !== undefined && !RE.ociCompartment.test(str(a.compartment))) add(`${where}: compartment must be a compartment OCID, like ocid1.compartment.oc1..aaaa...`);
+      return;
+    }
     if (typeof a.id !== "string" || !RE.accountId.test(a.id)) add(`${where}: id must be a 12-digit AWS account ID in quotes, like "123456789012"`);
     if (!RE.region.test(str(a.region))) add(`${where}: region "${str(a.region)}" is not an AWS region`);
     if (a.signin !== undefined && a.signin !== AUTH_SSO && a.signin !== AUTH_STS) add(`${where}: signin must be "sso" or "sts", got "${str(a.signin)}"`);
@@ -358,6 +372,7 @@ function validateClient(c) {
     const where = `resources[${i}] (${str(r.name)})`;
     unknown(r, KEYS.resource, where);
     const cloud = cloudOfAccount.get(r.account);
+    if (cloud === "oci") return add(`${where}: Oracle Cloud accounts support sign-in and doctor only for now; resources in ${r.account} come in a later version`);
     if (cloud && TYPES_BY_CLOUD[cloud].includes(r.type) === false && Object.values(TYPES_BY_CLOUD).some((t) => t.includes(r.type))) {
       add(`${where}: type ${r.type} does not belong in ${cloud} account ${r.account}; use ${TYPES_BY_CLOUD[cloud].join(", ")}`);
     }
@@ -1853,11 +1868,12 @@ async function kubeCommand(deps, io, opts, client, account, res) {
 //    ID or Google sign-in token as the password when db_auth is token.
 // ---------------------------------------------------------------------------
 
-const CLOUD_TOOL = { azure: "az", gcp: "gcloud" };
-const CLOUD_NAME = { aws: "AWS", azure: "Azure", gcp: "Google Cloud" };
+const CLOUD_TOOL = { azure: "az", gcp: "gcloud", oci: "oci" };
+const CLOUD_NAME = { aws: "AWS", azure: "Azure", gcp: "Google Cloud", oci: "Oracle Cloud" };
+const CLI_NAME = { azure: "Azure CLI", gcp: "Google Cloud CLI", oci: "OCI CLI" };
 
 function cloudStateDir(home, client, cloud) {
-  const dir = path.join(home, "state", client.client, cloud === "azure" ? "azure" : "gcloud");
+  const dir = path.join(home, "state", client.client, { azure: "azure", gcp: "gcloud", oci: "oci" }[cloud]);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   return dir;
 }
@@ -1878,6 +1894,19 @@ function cloudEnv(deps, client, account) {
       AZURE_CLIENT_ID: null, AZURE_CLIENT_SECRET: null, AZURE_TENANT_ID: null, AZURE_USERNAME: null, AZURE_PASSWORD: null,
     };
   }
+  if (cloud === "oci") {
+    // One session profile per tenancy, in the client's own OCI config file.
+    // OCI_CLI_AUTH=security_token makes every oci command use that session.
+    return {
+      OCI_CLI_CONFIG_FILE: path.join(dir, "config"),
+      OCI_CLI_PROFILE: ociProfile(account),
+      OCI_CLI_AUTH: "security_token",
+      OCI_CLI_REGION: account.region,
+      OCI_CLI_RC_FILE: path.join(dir, "oci_cli_rc"),
+      OCI_CLI_KEY_FILE: null, OCI_CLI_USER: null, OCI_CLI_FINGERPRINT: null, OCI_CLI_TENANCY: null,
+      OCI_CLI_SECURITY_TOKEN_FILE: null, OCI_CLI_DELEGATION_TOKEN_FILE: null,
+    };
+  }
   return {
     CLOUDSDK_CONFIG: dir,
     CLOUDSDK_CORE_PROJECT: account.project,
@@ -1890,11 +1919,64 @@ function cloudEnv(deps, client, account) {
 }
 
 const parseJSON = (s, fallback = null) => { try { return JSON.parse(s); } catch { return fallback; } };
+
+// ---- Oracle Cloud sign-in ----
+// `oci session authenticate` signs in through the browser and writes a
+// session token that lasts 1 hour; OCI lets it be refreshed for up to 24
+// hours. Wayfinder refreshes it while it is under OCI_MAX_SESSION_MS old
+// (12 hours, the team's rule), then asks for a new sign-in.
+const OCI_MAX_SESSION_MS = 12 * 3600 * 1000;
+const OCI_REFRESH_BEFORE_MS = 20 * 60 * 1000;
+const ociProfile = (account) => "wf-" + ociTenancyKey(account).replace(/[^a-z0-9-]/g, "-");
+const ociStampFile = (home, client, account) => path.join(cloudStateDir(home, client, "oci"), ociProfile(account) + ".signed-in");
+function ociSignedInAt(home, client, account) {
+  try { return Number(fs.readFileSync(ociStampFile(home, client, account), "utf8").trim()) || 0; } catch { return 0; }
+}
+// "Session is valid until 2026-12-09 01:10:00" -> ms, or 0.
+function ociValidUntil(text) {
+  const m = /valid until\s+(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})/i.exec(text || "");
+  if (!m) return 0;
+  const t = Date.parse(m[1] + "T" + m[2]);
+  return Number.isFinite(t) ? t : 0;
+}
+
+async function whoAmIOci(deps, client, account, env) {
+  const now = (deps.now || Date.now)();
+  const signedAt = ociSignedInAt(deps.home, client, account);
+  if (signedAt && now - signedAt >= OCI_MAX_SESSION_MS) return { ok: false, reason: "session is over 12 hours old; sign in again" };
+  let out;
+  try {
+    out = await deps.runner.run(env, "oci", ["session", "validate", "--local"]);
+  } catch (e) {
+    return { ok: false, reason: e.message === "oci not found" ? "OCI CLI not found" : e.message };
+  }
+  const text = (out.stdout || "") + (out.stderr || "");
+  if (out.code !== 0) {
+    if (containsAny(text, "could not find config file", "not found", "No such file")) return { ok: false, reason: "not signed in" };
+    if (containsAny(text, "expired")) return { ok: false, reason: "session expired" };
+    return { ok: false, reason: firstLine(out.stderr || out.stdout) || "not signed in" };
+  }
+  // Refresh a session that is about to end, while it is under 12 hours old.
+  // When the end time cannot be read, refresh at most every 40 minutes.
+  const until = ociValidUntil(text);
+  const refreshedFile = ociStampFile(deps.home, client, account).replace(/\.signed-in$/, ".refreshed");
+  let refreshedAt = signedAt;
+  try { refreshedAt = Math.max(signedAt, Number(fs.readFileSync(refreshedFile, "utf8").trim()) || 0); } catch { /* none yet */ }
+  const due = until ? until - now < OCI_REFRESH_BEFORE_MS : now - refreshedAt > 40 * 60 * 1000;
+  if (signedAt && due && now - signedAt < OCI_MAX_SESSION_MS) {
+    try {
+      const o = await deps.runner.run(env, "oci", ["session", "refresh"]);
+      if (o.code === 0) fs.writeFileSync(refreshedFile, String(now), { mode: 0o600 });
+    } catch { /* validate again next time */ }
+  }
+  return { ok: true, arn: `tenancy ${account.tenancy} (${account.region})` };
+}
 const azSub = (account) => ["--subscription", account.subscription];
 
 async function whoAmICloud(deps, client, account) {
   const cloud = cloudOf(account);
   const env = cloudEnv(deps, client, account);
+  if (cloud === "oci") return whoAmIOci(deps, client, account, env);
   const tool = CLOUD_TOOL[cloud];
   let out;
   try {
@@ -1932,7 +2014,19 @@ async function loginCloud(deps, io, client, account, opts = {}) {
   const cloud = cloudOf(account);
   const env = cloudEnv(deps, client, account);
   let code;
-  if (cloud === "azure") {
+  if (cloud === "oci") {
+    if (opts.deviceCode) {
+      io.err("Oracle Cloud has no device code sign-in. Sign in on a laptop with a browser: node wayfinder.cjs login " + account.name + "\n");
+      return 1;
+    }
+    io.out(`Signing in to Oracle Cloud for ${client.client} (tenancy ${account.tenancy}, ${account.region}). A browser window will open; sign in there, then come back here.\n` +
+      "Wayfinder keeps the session refreshed for up to 12 hours.\n");
+    const dir = cloudStateDir(deps.home, client, "oci");
+    // authenticate creates the profile, so it must not be told to use it yet.
+    code = await deps.runner.interactive({ ...env, OCI_CLI_PROFILE: null, OCI_CLI_AUTH: null, OCI_CLI_CONFIG_FILE: null }, "oci", ["session", "authenticate", "--region", account.region, "--tenancy-name", account.tenancy,
+      "--profile-name", ociProfile(account), "--config-location", env.OCI_CLI_CONFIG_FILE, "--token-location", path.join(dir, "sessions")]);
+    if (code === 0) fs.writeFileSync(ociStampFile(deps.home, client, account), String((deps.now || Date.now)()), { mode: 0o600 });
+  } else if (cloud === "azure") {
     io.out(`Signing in to ${client.client} (Entra tenant ${account.tenant}). ${opts.deviceCode ? "Follow the device code steps below." : "A browser window or the Windows sign-in prompt will open."}\n`);
     code = await deps.runner.interactive(env, "az", ["login", "--tenant", account.tenant, ...(opts.deviceCode ? ["--use-device-code"] : []), "--output", "none"]);
   } else {
@@ -2162,7 +2256,7 @@ async function doctorCloud(deps, client, account, resource) {
   const proxy = getenv("HTTPS_PROXY") || getenv("https_proxy") || "";
   const has = (t) => resources.some((r) => r.type === t);
   const tool = CLOUD_TOOL[cloud];
-  const toolName = cloud === "azure" ? "Azure CLI" : "Google Cloud CLI";
+  const toolName = CLI_NAME[cloud];
   let env;
   try {
     env = cloudEnv(deps, client, account);
@@ -2175,7 +2269,13 @@ async function doctorCloud(deps, client, account, resource) {
   let toolOk = false;
   if (!deps.runner.lookPath(tool)) {
     add({ section: SEC_TOOLS, name: toolName, status: FAIL, detail: "not found",
-      hint: cloud === "azure" ? "Install the Azure CLI (MSI installer on Windows) and open a new terminal" : "Install the Google Cloud CLI and open a new terminal" });
+      hint: cloud === "azure" ? "Install the Azure CLI (MSI installer on Windows) and open a new terminal"
+        : cloud === "oci" ? "Install the OCI CLI (Oracle's Windows installer script or pip install oci-cli) and open a new terminal" : "Install the Google Cloud CLI and open a new terminal" });
+  } else if (cloud === "oci") {
+    let o;
+    try { o = await deps.runner.run(env, "oci", ["--version"]); } catch { o = { code: 1, stdout: "", stderr: "" }; }
+    add({ section: SEC_TOOLS, name: toolName, status: o.code === 0 ? PASS : WARN, detail: o.code === 0 ? `version ${firstLine(o.stdout) || "unknown"}` : "found, but `oci --version` failed" });
+    toolOk = o.code === 0;
   } else {
     let o;
     try { o = await deps.runner.run(env, tool, cloud === "azure" ? ["version", "--output", "json"] : ["version", "--format", "json"]); } catch { o = { code: 1, stdout: "", stderr: "" }; }
@@ -2217,7 +2317,9 @@ async function doctorCloud(deps, client, account, resource) {
   // so only reachability is checked.
   const section = `Path to ${CLOUD_NAME[cloud]} sign-in and management`;
   if (proxy) add({ section, name: "HTTPS proxy", status: PASS, detail: `set; ${tool} sends requests through ${redactProxy(proxy)}` });
-  const hosts = cloud === "azure"
+  const hosts = cloud === "oci"
+    ? [`login.${account.region}.oraclecloud.com`, `auth.${account.region}.oraclecloud.com`, `identity.${account.region}.oci.oraclecloud.com`]
+    : cloud === "azure"
     ? ["login.microsoftonline.com", "management.azure.com"]
     : ["oauth2.googleapis.com", "compute.googleapis.com"].concat(has("gcp-vm") ? ["tunnel.cloudproxy.app"] : [], has("gke") ? ["container.googleapis.com"] : [],
       resources.some((r) => r.type === "gcp-db" && r.db_auth === "token") ? ["sqladmin.googleapis.com"] : []);
@@ -2332,6 +2434,7 @@ function gkePrivateEndpoint(c) {
 // clusters. Read-only list calls only.
 async function discoverCloud(deps, client, account) {
   const cloud = cloudOf(account);
+  if (cloud === "oci") throw new Error("discovery for Oracle Cloud comes in a later version; this version signs in and runs doctor only");
   const who = await whoAmICloud(deps, client, account);
   if (!who.ok) throw new Error(`sign in to ${account.name} first (${who.reason})`);
   const env = cloudEnv(deps, client, account);
@@ -3816,8 +3919,8 @@ function uiBrowserApp() {
   // that was removed from the list, so editing never changes it silently.
   const envOptions = (cur) => state.envs.map((e) => [e.name, e.name + (e.prod ? " (production)" : "")])
     .concat(cur && !state.envs.some((e) => e.name === cur) ? [[cur, cur + " (not in list)"]] : []);
-  const CLOUD_LABEL = { aws: "AWS", azure: "Azure", gcp: "Google Cloud" };
-  const TYPES_BY_CLOUD = { aws: ["ec2", "rds", "eks"], azure: ["azure-vm", "azure-db", "aks"], gcp: ["gcp-vm", "gcp-db", "gke"] };
+  const CLOUD_LABEL = { aws: "AWS", azure: "Azure", gcp: "Google Cloud", oci: "Oracle Cloud" };
+  const TYPES_BY_CLOUD = { aws: ["ec2", "rds", "eks"], azure: ["azure-vm", "azure-db", "aks"], gcp: ["gcp-vm", "gcp-db", "gke"], oci: [] };
   const TYPE_OPTION = { ec2: "EC2 instance", rds: "RDS database", eks: "EKS cluster", "azure-vm": "Azure VM", "azure-db": "Azure database (private endpoint)",
     aks: "AKS cluster", "gcp-vm": "Google Cloud VM", "gcp-db": "Cloud SQL / database (private IP)", gke: "GKE cluster" };
   const ACTION = { ec2: "ssh", "azure-vm": "ssh", "gcp-vm": "ssh", rds: "db", "azure-db": "db", "gcp-db": "db", eks: "kube", aks: "kube", gke: "kube" };
@@ -3828,7 +3931,7 @@ function uiBrowserApp() {
   const ssoAccountsOf = (c) => c.accounts.filter((a) => signinOf(c, a) === "sso");
   const connectLabel = (res) => (ACTION[res.type] === "ssh" ? (res.os === "windows" ? "Remote Desktop" : "Connect")
     : res.type === "rds" || res.mode === "bastion-forward" ? "Open tunnel" : ACTION[res.type] === "db" ? "Get details" : "Connect");
-  const whereOf = (a) => ({ aws: () => a.region, azure: () => "Azure", gcp: () => "GCP " + a.project }[cloudOf(a)]());
+  const whereOf = (a) => ({ aws: () => a.region, azure: () => "Azure", gcp: () => "GCP " + a.project, oci: () => "OCI " + a.region }[cloudOf(a)]());
   const $ = (id) => document.getElementById(id);
 
   function el(tag, attrs, ...children) {
@@ -4354,7 +4457,7 @@ function uiBrowserApp() {
 
   // ---- Clients list and client detail ----
 
-  const SIGNIN_LABEL = { sso: "AWS SSO", sts: "AWS temporary keys", azure: "Microsoft Entra ID", gcp: "Google account" };
+  const SIGNIN_LABEL = { sso: "AWS SSO", sts: "AWS temporary keys", azure: "Microsoft Entra ID", gcp: "Google account", oci: "Oracle Cloud sign-in" };
   const signinKind = (c, a) => cloudOf(a) === "aws" ? (signinOf(c, a) || "sso") : cloudOf(a);
   const TYPE_SHORT = { ec2: "EC2", rds: "RDS", eks: "EKS", "azure-vm": "Azure VM", "azure-db": "Azure DB", aks: "AKS", "gcp-vm": "GCP VM", "gcp-db": "Cloud SQL", gke: "GKE" };
   // Resource lists are grouped by the resources' Group (default) or by type.
@@ -4505,7 +4608,7 @@ function uiBrowserApp() {
   }
 
   const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
-  const accountIdOf = (a) => ({ aws: a.id, azure: a.subscription, gcp: a.project }[cloudOf(a)] || "");
+  const accountIdOf = (a) => ({ aws: a.id, azure: a.subscription, gcp: a.project, oci: a.tenancy && "tenancy " + a.tenancy }[cloudOf(a)] || "");
 
   // How a resource is reached, in words.
   function connectionOf(res, a) {
@@ -4565,10 +4668,17 @@ function uiBrowserApp() {
     const tenants = {};
     for (const a of c.accounts.filter((x) => cloudOf(x) === "azure")) (tenants[String(a.tenant || "").toLowerCase()] = tenants[String(a.tenant || "").toLowerCase()] || []).push(a);
     for (const list of Object.values(tenants)) {
-      targets.push({ label: "Entra ID" + (list[0].tenant ? " \u00b7 " + list[0].tenant : ""), sub: plural(list.length, "subscription") + ": " + list.map((a) => a.name).join(", "),
+      targets.push({ label: "Microsoft Entra ID" + (list[0].tenant ? " \u00b7 " + list[0].tenant : ""), sub: plural(list.length, "subscription") + ": " + list.map((a) => a.name).join(", "),
         accounts: list.map((a) => a.name), run: () => signIn(list[0].name) });
     }
-    for (const a of c.accounts.filter((x) => signinKind(c, x) !== "sso" && cloudOf(x) !== "azure")) {
+    // Oracle Cloud: one browser sign-in per tenancy.
+    const tenancies = {};
+    for (const a of c.accounts.filter((x) => cloudOf(x) === "oci")) (tenancies[String(a.tenancy || "").toLowerCase()] = tenancies[String(a.tenancy || "").toLowerCase()] || []).push(a);
+    for (const list of Object.values(tenancies)) {
+      targets.push({ label: "Oracle Cloud" + (list[0].tenancy ? " \u00b7 " + list[0].tenancy : ""), sub: plural(list.length, "account") + ": " + list.map((a) => a.name).join(", "),
+        accounts: list.map((a) => a.name), run: () => signIn(list[0].name) });
+    }
+    for (const a of c.accounts.filter((x) => signinKind(c, x) !== "sso" && cloudOf(x) !== "azure" && cloudOf(x) !== "oci")) {
       targets.push({ label: a.name, sub: SIGNIN_LABEL[signinKind(c, a)], accounts: [a.name], run: () => signIn(a.name) });
     }
     return targets;
@@ -4677,6 +4787,8 @@ function uiBrowserApp() {
     if (az.length) row("Microsoft Entra ID", az.map((a) => a.name + (a.tenant ? " \u00b7 tenant " + a.tenant : "")).join(", ") + "  (browser sign-in, one per tenant)");
     const gc = c.accounts.filter((a) => cloudOf(a) === "gcp");
     if (gc.length) row("Google account", gc.map((a) => a.name).join(", ") + "  (browser sign-in, covers all projects)");
+    const oc = c.accounts.filter((a) => cloudOf(a) === "oci");
+    if (oc.length) row("Oracle Cloud sign-in", oc.map((a) => a.name + (a.tenancy ? " \u00b7 tenancy " + a.tenancy : "")).join(", ") + "  (browser sign-in, one per tenancy, kept up to 12 hours)");
     row("Profile file", (state.folder ? state.folder.replace(/[\\/]+$/, "") + (state.folder.includes("\\") ? "\\" : "/") : "") + c.file);
     signin.append(kv);
     const targets = el("div", { class: "targets" });
@@ -4699,7 +4811,7 @@ function uiBrowserApp() {
       atb.append(el("tr", null,
         el("td", { class: "strong nowrap" }, a.name, " ", el("span", { class: "badge" + (isProd(a) ? " prod" : "") }, a.env || "-"),
           el("small", null, CLOUD_LABEL[cloudOf(a)] + " \u00b7 " + (accountIdOf(a) || "no ID"))),
-        el("td", null, cloudOf(a) === "aws" ? a.region : cloudOf(a) === "azure" ? (a.tenant || "") : ""),
+        el("td", null, cloudOf(a) === "aws" || cloudOf(a) === "oci" ? a.region : cloudOf(a) === "azure" ? (a.tenant || "") : ""),
         el("td", null, SIGNIN_LABEL[signinKind(c, a)], a.role ? el("small", null, "Role " + a.role) : null),
         el("td", { class: "mono" }, cloudOf(a) === "azure" ? [a.bastion, a.bastion_group].filter(Boolean).join(" in ") : a.bastion || ""),
         el("td", { title: s && !s.ok ? s.reason || "" : s && s.who || "" }, !s || s.ok === undefined ? el("span", { class: "chip" }, "Checking\u2026")
@@ -4707,7 +4819,7 @@ function uiBrowserApp() {
         el("td", { class: "actions" },
           el("button", { class: "btn small", onclick: () => signIn(a.name) }, s && s.ok ? "Sign in again" : "Sign in"),
           el("button", { class: "btn small", title: "Check tools, network and sign-in for " + a.name, onclick: () => runDoctor(a.name) }, "Diagnose"),
-          el("button", { class: "btn small", title: "Find servers, databases and clusters in " + a.name, onclick: () => discoverFromDetail(c, a) }, "Discover"))));
+          cloudOf(a) === "oci" ? null : el("button", { class: "btn small", title: "Find servers, databases and clusters in " + a.name, onclick: () => discoverFromDetail(c, a) }, "Discover"))));
     }
     at.append(atb);
     acc.append(c.accounts.length ? el("div", { class: "table-wrap" }, at) : el("p", { class: "empty" }, "No accounts yet. Use Edit client to add one."));
@@ -4893,7 +5005,7 @@ function uiBrowserApp() {
   // Keeps a resource's type valid for its account's cloud.
   function fitType(r) {
     const types = TYPES_BY_CLOUD[cloudOf(draftAccount(r.account))];
-    if (!types.includes(r.type)) {
+    if (types.length && !types.includes(r.type)) {
       const kind = Object.keys(KINDS).find((k) => KINDS[k].includes(r.type));
       r.type = types.find((t) => kind && KINDS[kind].includes(t)) || types[0];
     }
@@ -4913,6 +5025,7 @@ function uiBrowserApp() {
     const usesSso = d.accounts.some((a) => cloudOf(a) === "aws" && (a.signin || d.auth.method) === "sso");
     const azureAccounts = d.accounts.filter((a) => cloudOf(a) === "azure");
     const gcpAccounts = d.accounts.filter((a) => cloudOf(a) === "gcp");
+    const ociAccounts = d.accounts.filter((a) => cloudOf(a) === "oci");
     const cloudBlock = (title, help, ...rest) => el("div", { class: "signin-cloud" }, el("h3", null, title), el("p", { class: "help" }, help), ...rest);
     const blocks = [];
     if (hasAws) blocks.push(cloudBlock("AWS",
@@ -4939,6 +5052,13 @@ function uiBrowserApp() {
     }
     if (gcpAccounts.length) blocks.push(cloudBlock("Google Cloud",
       "Google account: you sign in with your client Google identity in the browser (gcloud auth login). One sign-in covers every project of this client."));
+    if (ociAccounts.length) {
+      const tenancies = [...new Set(ociAccounts.map((a) => String(a.tenancy || "").trim()).filter(Boolean))];
+      blocks.push(cloudBlock("Oracle Cloud",
+        "Oracle Cloud sign-in: you sign in to the client's tenancy in the browser (oci session authenticate), once per tenancy. " +
+        "OCI sessions last 1 hour; Wayfinder refreshes them for up to 12 hours. Connecting to OCI servers, databases and OKE comes in a later version.",
+        el("dl", { class: "kv" }, el("dt", null, "Tenancies"), el("dd", null, tenancies.length ? tenancies.join(", ") : "none set yet"))));
+    }
     if (opts.only !== "resources") groups.append(el("div", { class: "form" },
       el("h2", null, opts.only ? "Sign-in" : "Client and sign-in"),
       opts.only ? null : el("div", { class: "fields" },
@@ -4948,7 +5068,7 @@ function uiBrowserApp() {
     // Accounts
     const accounts = el("div", { class: "form" },
       el("h2", null, "Cloud accounts"),
-      el("p", { class: "help" }, "One entry per AWS account, Azure subscription or Google Cloud project. Accounts in a production environment ask for a reason before connecting. ",
+      el("p", { class: "help" }, "One entry per AWS account, Azure subscription, Google Cloud project or Oracle Cloud tenancy and region. Accounts in a production environment ask for a reason before connecting. ",
         el("button", { class: "linkish", onclick: () => { state.view = "environments"; render(); } }, "Edit the environment list")));
     d.accounts.forEach((a, i) => {
       const cloud = cloudOf(a);
@@ -4957,9 +5077,9 @@ function uiBrowserApp() {
           a.cloud = v;
           for (const r of d.resources) if (r.account === a.name) fitType(r);
           render();
-        }, { options: [["aws", "AWS account"], ["azure", "Azure subscription"], ["gcp", "Google Cloud project"]] }),
+        }, { options: [["aws", "AWS account"], ["azure", "Azure subscription"], ["gcp", "Google Cloud project"], ["oci", "Oracle Cloud tenancy"]] }),
         // Re-render when the name is finished, so resource account lists update.
-        field("Name", a.name, (v) => { a.name = v.toLowerCase(); }, { placeholder: cloud === "aws" ? "acme-prod" : cloud === "azure" ? "acme-azure-prod" : "acme-gcp-dev", width: "150px", onChange: render }),
+        field("Name", a.name, (v) => { a.name = v.toLowerCase(); }, { placeholder: cloud === "aws" ? "acme-prod" : cloud === "azure" ? "acme-azure-prod" : cloud === "oci" ? "acme-oci-prod" : "acme-gcp-dev", width: "150px", onChange: render }),
       ];
       if (cloud === "aws") {
         fields.push(
@@ -4980,14 +5100,21 @@ function uiBrowserApp() {
           field("Bastion resource group", a.bastion_group, (v) => { a.bastion_group = v; }, { placeholder: "rg-network-hub", width: "150px" }),
           field("Jump VM (optional)", a.jump_vm || "", (v) => { a.jump_vm = v || undefined; render(); }, { options: jumpVmOptions(a.name, "None"),
             hint: "Linux VM used for 'Through Bastion + jump VM' databases and clusters in this account" }));
+      } else if (cloud === "oci") {
+        fields.push(
+          field("Tenancy name", a.tenancy, (v) => { a.tenancy = v; }, { placeholder: "acmecorp", width: "160px", hint: "What you type on the OCI sign-in page" }),
+          field("Region", a.region, (v) => { a.region = v; }, { placeholder: "us-ashburn-1", width: "140px" }),
+          field("Compartment OCID (optional)", a.compartment || "", (v) => { a.compartment = v || undefined; }, { placeholder: "ocid1.compartment.oc1..aaaa...", width: "260px" }),
+          field("Environment", a.env, (v) => { a.env = v; }, { options: envOptions(a.env) }));
       } else {
         fields.push(
           field("Project ID", a.project, (v) => { a.project = v; }, { placeholder: "acme-dev-123", width: "170px" }),
           field("Environment", a.env, (v) => { a.env = v; }, { options: envOptions(a.env) }));
       }
-      fields.push(
+      if (cloud !== "oci") fields.push(
         el("button", { class: "btn small", title: "Saves any changes, then finds this account's servers, databases and clusters in " + CLOUD_LABEL[cloud],
-          onclick: () => saveThenDiscover(a.name, opts.only === "accounts") }, "Discover"),
+          onclick: () => saveThenDiscover(a.name, opts.only === "accounts") }, "Discover"));
+      fields.push(
         el("button", { class: "btn small danger", onclick: () => {
           const owned = d.resources.filter((r) => a.name && r.account === a.name).length;
           const remove = () => { d.accounts.splice(i, 1); d.resources = d.resources.filter((r) => !a.name || r.account !== a.name); render(); };
@@ -4999,7 +5126,8 @@ function uiBrowserApp() {
     });
     accounts.append(el("button", { class: "btn small", onclick: () => {
       const last = d.accounts[d.accounts.length - 1];
-      d.accounts.push(last && cloudOf(last) !== "aws" ? { name: "", cloud: cloudOf(last), env: "dev", tenant: last.tenant }
+      d.accounts.push(last && cloudOf(last) === "oci" ? { name: "", cloud: "oci", env: "dev", tenancy: last.tenancy, region: last.region }
+        : last && cloudOf(last) !== "aws" ? { name: "", cloud: cloudOf(last), env: "dev", tenant: last.tenant }
         : { name: "", cloud: "aws", id: "", region: last ? last.region : "", role: "", signin: d.auth.method, env: "dev" });
       render();
     } }, "Add account"));
@@ -5007,7 +5135,7 @@ function uiBrowserApp() {
     if (opts.only === "accounts") return;
 
     // Resources
-    const accountOptions = [["", "Choose…"]].concat(d.accounts.filter((a) => a.name).map((a) => [a.name, a.name + " (" + CLOUD_LABEL[cloudOf(a)] + ")"]));
+    const accountOptions = [["", "Choose…"]].concat(d.accounts.filter((a) => a.name && TYPES_BY_CLOUD[cloudOf(a)].length).map((a) => [a.name, a.name + " (" + CLOUD_LABEL[cloudOf(a)] + ")"]));
     const resources = el("div", { class: "form" },
       el("div", { class: "form-head" }, el("h2", null, "Resources"), groupToggle()),
       el("p", { class: "help" }, "Pick the account first; the types follow its cloud. AWS: direct means your laptop reaches the database or cluster over the private network, " +
@@ -5249,7 +5377,7 @@ function uiBrowserApp() {
 
   function draftForSave() {
     const d = JSON.parse(JSON.stringify(state.draft));
-    const ACCOUNT_KEEP = { aws: ["id", "region", "role", "signin", "bastion"], azure: ["cloud", "subscription", "tenant", "bastion", "bastion_group", "jump_vm"], gcp: ["cloud", "project"] };
+    const ACCOUNT_KEEP = { aws: ["id", "region", "role", "signin", "bastion"], azure: ["cloud", "subscription", "tenant", "bastion", "bastion_group", "jump_vm"], gcp: ["cloud", "project"], oci: ["cloud", "tenancy", "region", "compartment"] };
     for (const a of d.accounts) {
       const keep = ["name", "env"].concat(ACCOUNT_KEEP[cloudOf(a)]);
       for (const k of Object.keys(a)) if (!keep.includes(k)) delete a[k];
@@ -5400,6 +5528,7 @@ function uiBrowserApp() {
           { name: "stark-azure-prod", cloud: "azure", subscription: "5d3c2b1a-0f9e-4d8c-b7a6-958473625140", tenant: "starklogistics.onmicrosoft.com", env: "prod",
             bastion: "bas-stark-hub", bastion_group: "rg-hub" },
           { name: "stark-gcp-dev", cloud: "gcp", project: "stark-dev-2207", env: "dev" },
+          { name: "stark-oci-dev", cloud: "oci", tenancy: "starklogistics", region: "uk-london-1", env: "dev" },
         ], resources: [] },
     ];
     const add = (client, r) => clients.find((c) => c.client === client).resources.push(r);
@@ -5645,7 +5774,7 @@ function uiBrowserApp() {
     const prodAccounts = state.accounts.filter((a) => isProd(a.account)).length;
     groups.append(el("div", { class: "tiles" },
       tile("Clients", state.clients.length, state.clients.filter((c) => c.accounts.some((a) => cloudOf(a) !== "aws")).length + " multi-cloud · " + state.clients.filter((c) => c.accounts.some((a) => signinOf(c, a) === "sts")).length + " using pasted STS"),
-      tile("Cloud accounts", state.accounts.length, ["aws", "azure", "gcp"].map((c) => state.accounts.filter((a) => cloudOf(a.account) === c).length + " " + (c === "gcp" ? "GCP" : CLOUD_LABEL[c])).join(" · ")),
+      tile("Cloud accounts", state.accounts.length, ["aws", "azure", "gcp", "oci"].map((c) => state.accounts.filter((a) => cloudOf(a.account) === c).length + " " + (c === "gcp" ? "GCP" : c === "oci" ? "OCI" : CLOUD_LABEL[c])).join(" · ")),
       tile("Resources", all.length, Object.keys(KINDS).map((k) => all.filter((r) => KINDS[k].includes(r.res.type)).length + " " + k).join(" · ")),
       state.demo
         ? tile("Healthy", all.length ? Math.round((counts.pass / all.length) * 100) + "%" : "-", counts.warn + " warnings · " + counts.fail + " failing", counts.fail ? "bad" : "")
@@ -6000,7 +6129,7 @@ async function main(argv, io) {
       for (const c of clients) {
         for (const a of c.accounts) {
           if (args[0] && a.name !== args[0]) continue;
-          const where = { aws: () => `${a.id}, ${a.region}`, azure: () => `Azure subscription ${a.subscription}`, gcp: () => `GCP project ${a.project}` }[cloudOf(a)]();
+          const where = { aws: () => `${a.id}, ${a.region}`, azure: () => `Azure subscription ${a.subscription}`, gcp: () => `GCP project ${a.project}`, oci: () => `OCI tenancy ${a.tenancy}, ${a.region}` }[cloudOf(a)]();
           io.out(`${a.name}  (client ${c.client}, ${where}, ${isProd(a, prodEnvs(home())) ? "PROD" : a.env || "no env"})\n`);
           for (const t of TYPES_BY_CLOUD[cloudOf(a)]) {
             const rs = resourcesIn(c, a.name).filter((r) => r.type === t);
@@ -6180,8 +6309,8 @@ async function main(argv, io) {
         // It also signs in once to each Entra tenant of the client's Azure
         // accounts (one az login covers every subscription in a tenant).
         const byClient = cmd === "login" && !clients.some((c) => c.accounts.some((a) => a.name === pos[0])) ? clients.find((c) => c.client === pos[0]) : null;
-        const targets = byClient ? [...ssoAccounts(byClient).slice(0, 1), ...azureTenantAccounts(byClient)] : [];
-        if (byClient && !targets.length) throw new Error(`client ${byClient.client} has no SSO or Azure accounts; sign in per account: node wayfinder.cjs login <account>`);
+        const targets = byClient ? [...ssoAccounts(byClient).slice(0, 1), ...azureTenantAccounts(byClient), ...ociTenancyAccounts(byClient)] : [];
+        if (byClient && !targets.length) throw new Error(`client ${byClient.client} has no SSO, Azure or Oracle Cloud accounts; sign in per account: node wayfinder.cjs login <account>`);
         const { client, account } = byClient ? { client: byClient, account: targets[0] } : findAccount(clients, pos[0]);
         if (byClient) {
           code = 0;

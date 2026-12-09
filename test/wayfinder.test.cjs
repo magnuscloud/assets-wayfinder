@@ -712,7 +712,7 @@ test("one sso per client: login <client> signs in once; login on an STS account 
   fs.writeFileSync(path.join(home, "clients", "acme.yaml"), MINIMAL);
   r = await cli(["login", "acme"], home);
   assert.equal(r.code, 1);
-  assert.match(r.err, /no SSO or Azure accounts/);
+  assert.match(r.err, /no SSO, Azure or Oracle Cloud accounts/);
 });
 
 test("one sso per client: saving drops a redundant signin and an unused SSO block", () => {
@@ -1989,4 +1989,95 @@ test("kube aks bastion-forward: a tunnel that does not open shows what az said",
   const { code, err } = await cli(["kube", "globex-azure-prod", "aks-ops", "--reason", "INC-5"], home, { runner, waitForPort: async () => false });
   assert.equal(code, 1);
   assert.match(err, /The tunnel did not open\. The tunnel tool said:\n  WARNING: x\n  KeyError: 'dnsName'/);
+});
+
+// ---------- Oracle Cloud (sign-in only) ----------
+
+function ociHome() {
+  const home = multiHome();
+  const f = path.join(home, "clients", "globex.yaml");
+  fs.writeFileSync(f, fs.readFileSync(f, "utf8").replace("accounts:\n", "accounts:\n  - name: globex-oci-prod\n    cloud: oci\n    tenancy: globexcorp\n    region: us-ashburn-1\n    env: prod\n" +
+    "  - name: globex-oci-dev\n    cloud: oci\n    tenancy: globexcorp\n    region: uk-london-1\n    compartment: ocid1.compartment.oc1..aaaaaaaabbbbbbbb\n    env: dev\n"));
+  return home;
+}
+const ociRunner = (validate = { stdout: "Session is valid until 2099-01-01 00:00:00" }) => fakeRunner([
+  ["oci session validate", validate],
+  ["oci session refresh", { stdout: "Session refreshed" }],
+  ["oci --version", { stdout: "3.50.1" }],
+  ["az account show", { stdout: AZ_ACCOUNT }],
+], ["oci", "az"]);
+
+test("oci: accounts parse; bad region, compartment and resources are reported", () => {
+  const home = ociHome();
+  const c = w.loadClientDir(path.join(home, "clients"))[0];
+  const oci = c.accounts.filter((a) => a.cloud === "oci");
+  assert.deepEqual(oci.map((a) => a.name), ["globex-oci-prod", "globex-oci-dev"]);
+  const text = fs.readFileSync(path.join(home, "clients", "globex.yaml"), "utf8");
+  assert.throws(() => w.parseClient(text.replace("region: us-ashburn-1", "region: ashburn")), /region "ashburn" is not an Oracle Cloud region/);
+  assert.throws(() => w.parseClient(text.replace("compartment: ocid1.compartment.oc1..aaaaaaaabbbbbbbb", "compartment: prod")), /compartment must be a compartment OCID/);
+  assert.throws(() => w.parseClient(text.replace("    tenancy: globexcorp\n    region: us-ashburn-1\n", "    tenancy: globexcorp\n    region: us-ashburn-1\n    subscription: x\n")), /subscription does not apply to oci accounts/);
+  assert.throws(() => w.parseClient(text.replace(/resources:\n/, "resources:\n  - name: vm1\n    type: ec2\n    account: globex-oci-prod\n    instance_id: i-0abc1234def567890\n")), /Oracle Cloud accounts support sign-in and doctor only/);
+});
+
+test("login oci: browser session for the tenancy in the client's own OCI config", async () => {
+  const home = ociHome();
+  const runner = ociRunner();
+  const { code, out } = await cli(["login", "globex-oci-prod"], home, { runner });
+  assert.equal(code, 0);
+  const dir = path.join(home, "state", "globex", "oci");
+  assert.equal(runner.interactiveCalls[0].line, `oci session authenticate --region us-ashburn-1 --tenancy-name globexcorp --profile-name wf-globexcorp --config-location ${path.join(dir, "config")} --token-location ${path.join(dir, "sessions")}`);
+  assert.equal(runner.interactiveCalls[0].env.OCI_CLI_PROFILE, null);
+  const v = runner.calls.find((c) => c.line.startsWith("oci session validate"));
+  assert.equal(v.env.OCI_CLI_PROFILE, "wf-globexcorp");
+  assert.equal(v.env.OCI_CLI_AUTH, "security_token");
+  assert.equal(v.env.OCI_CLI_CONFIG_FILE, path.join(dir, "config"));
+  assert.ok(fs.existsSync(path.join(dir, "wf-globexcorp.signed-in")));
+  assert.match(out, /Signed in to globex-oci-prod as tenancy globexcorp/);
+  const dc = await cli(["login", "globex-oci-prod", "--device-code"], home, { runner: ociRunner() });
+  assert.equal(dc.code, 1);
+  assert.match(dc.err, /no device code sign-in/);
+});
+
+test("whoami oci: refreshes a session near its end, stops after 12 hours", async () => {
+  const home = ociHome();
+  const c = w.loadClientDir(path.join(home, "clients"))[0];
+  const acct = c.accounts.find((a) => a.name === "globex-oci-prod");
+  const stamp = path.join(home, "state", "globex", "oci", "wf-globexcorp.signed-in");
+  const t0 = Date.parse("2026-12-09T00:00:00");
+  fs.mkdirSync(path.dirname(stamp), { recursive: true });
+  fs.writeFileSync(stamp, String(t0));
+  const at = (ms, validate) => { const runner = ociRunner(validate); return w.whoAmI({ home, runner, now: () => t0 + ms }, c, acct).then((r) => ({ r, runner })); };
+  // 50 minutes in, session ends at 01:00: refresh.
+  let { r, runner } = await at(50 * 60000, { stdout: "Session is valid until 2026-12-09 01:00:00" });
+  assert.equal(r.ok, true);
+  assert.ok(runner.calls.some((x) => x.line === "oci session refresh"));
+  // 10 minutes in: nothing to do.
+  ({ r, runner } = await at(10 * 60000, { stdout: "Session is valid until 2026-12-09 01:00:00" }));
+  assert.ok(!runner.calls.some((x) => x.line === "oci session refresh"));
+  // Expired.
+  ({ r } = await at(3 * 3600000, { code: 1, stderr: "Session has expired" }));
+  assert.deepEqual([r.ok, r.reason], [false, "session expired"]);
+  // Over 12 hours: sign in again, without calling oci.
+  ({ r, runner } = await at(12 * 3600000 + 1));
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /over 12 hours/);
+  assert.equal(runner.calls.length, 0);
+});
+
+test("login <client>: one Oracle Cloud sign-in per tenancy", async () => {
+  const home = ociHome();
+  const runner = ociRunner();
+  const { code } = await cli(["login", "globex"], home, { runner });
+  assert.equal(code, 0);
+  assert.deepEqual(runner.interactiveCalls.map((c) => c.line.split(" ").slice(0, 7).join(" ")),
+    ["az login --tenant globex.onmicrosoft.com --output none", "oci session authenticate --region us-ashburn-1 --tenancy-name globexcorp"]);
+});
+
+test("doctor oci: CLI, sign-in hosts and session", async () => {
+  const home = ociHome();
+  const { out } = await cli(["doctor", "globex-oci-prod"], home, { runner: ociRunner() });
+  assert.match(out, /\[PASS\] OCI CLI: version 3.50.1/);
+  assert.match(out, /login\.us-ashburn-1\.oraclecloud\.com/);
+  assert.match(out, /identity\.us-ashburn-1\.oci\.oraclecloud\.com/);
+  assert.match(out, /\[PASS\] Credentials: signed in as tenancy globexcorp/);
 });

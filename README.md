@@ -54,6 +54,7 @@ Wayfinder works out the right account, role and path, then checks each step.
 | Local UI | Favorites, resource groups, account switcher, search, health dots, doctor panel | 0.2 |
 | AWS sign-in | AWS SSO (IAM Identity Center) or temporary keys (STS) pasted per account | 0.3 |
 | Cloud-neutral sign-in | Client editor groups sign-in by cloud: AWS SSO or STS keys, Microsoft Entra ID (per tenant), Google account | 0.29 |
+| Oracle Cloud sign-in | `cloud: oci` accounts: browser sign-in per tenancy (kept up to 12 hours) and doctor | 0.30 |
 | AWS servers | `ssh`: SSM Session Manager shell on EC2 | 0.3 |
 | AWS databases | `db`: RDS direct or SSM port forward; IAM token or Secrets Manager password to the clipboard | 0.3 |
 | Production guardrails | Reason or ticket required on `env: prod`; local `audit.log` | 0.3 |
@@ -262,6 +263,30 @@ node wayfinder.cjs login globex                     # every sign-in a client nee
   it.
 
 ![Azure resources in the UI](docs/ui-azure-resources.png)
+
+### Oracle Cloud (sign-in only, for now)
+
+An account can also be an Oracle Cloud tenancy and region (`cloud: oci`).
+This version signs in and runs doctor; connecting to OCI servers, databases
+and OKE (through the OCI Bastion service) comes later.
+
+```yaml
+  - name: globex-oci-prod
+    cloud: oci
+    tenancy: globexcorp          # the tenancy name you type on the OCI sign-in page
+    region: us-ashburn-1
+    compartment: ocid1.compartment.oc1..aaaa...   # optional, for later resource support
+    env: prod
+```
+
+- **Sign-in**: `node wayfinder.cjs login globex-oci-prod` runs
+  `oci session authenticate`, which opens the browser. The session lives in
+  the client's own OCI config under `<home>/state/<client>/oci/`, one profile
+  per tenancy, so it never touches `~/.oci`. OCI session tokens last 1 hour;
+  Wayfinder refreshes them for up to **12 hours** after you sign in, then asks
+  you to sign in again. OCI has no device code sign-in.
+- **Doctor** checks the OCI CLI, the region's sign-in and identity hosts, and
+  the session.
 
 ## Local UI
 
