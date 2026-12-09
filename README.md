@@ -5,6 +5,57 @@
   </picture>
 </h1>
 
+## Get started
+
+The minimum to set up and run Wayfinder for AWS. For Azure, Google Cloud,
+kubectl or a laptop without internet, see the
+[full quick start](#quick-start-windows-powershell) and
+[docs/INSTALL-OFFLINE.md](docs/INSTALL-OFFLINE.md).
+
+### Windows PowerShell
+
+```powershell
+# 1. Install once (then close and reopen PowerShell)
+winget install --id OpenJS.NodeJS.LTS -e
+winget install --id Amazon.AWSCLI -e
+winget install --id Amazon.SessionManagerPlugin -e
+winget install --id Git.Git -e
+
+# 2. Get Wayfinder
+cd $HOME
+git clone https://github.com/magnuscloud/wayfinder.git
+cd wayfinder
+
+# 3. Run it
+node wayfinder.cjs ui
+```
+
+### WSL (Ubuntu)
+
+```bash
+# 1. Install once
+curl -fsSL https://deb.nodesource.com/setup_lts.x | sudo -E bash -
+sudo apt-get install -y nodejs git unzip
+curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o /tmp/awscliv2.zip
+unzip -q /tmp/awscliv2.zip -d /tmp && sudo /tmp/aws/install
+curl -fsSL https://s3.amazonaws.com/session-manager-downloads/plugin/latest/ubuntu_64bit/session-manager-plugin.deb -o /tmp/ssm.deb
+sudo dpkg -i /tmp/ssm.deb
+
+# 2. Get Wayfinder (in your Linux home, not under /mnt/c)
+cd ~
+git clone https://github.com/magnuscloud/wayfinder.git
+cd wayfinder
+
+# 3. Run it
+node wayfinder.cjs ui
+```
+
+`ui` opens Wayfinder in your browser (from WSL, your Windows browser). If no
+tab opens, use the link it prints. Then go to **Clients**, **Add client** (or
+**Import** a starter file from a colleague), and **Sign in**. Later, update
+and start with `git pull && node wayfinder.cjs ui` (PowerShell: `git pull;
+node wayfinder.cjs ui`). Press Ctrl+C to stop.
+
 Private, keyless access to client cloud resources.
 
 Wayfinder helps engineers on client-provided laptops reach a client's
@@ -31,6 +82,7 @@ Wayfinder works out the right account, role and path, then checks each step.
 
 ## Contents
 
+- [Get started](#get-started)
 - [Features](#features)
 - [Tech stack](#tech-stack)
 - [Quick start (Windows PowerShell)](#quick-start-windows-powershell)
