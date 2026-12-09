@@ -78,7 +78,8 @@ Wayfinder works out the right account, role and path, then checks each step.
 | SSM status flags | Each server (and SSM forward database or cluster, via its bastion) shows whether its instance is running with the SSM agent online; **Check SSM** refreshes | 0.24 |
 | Starter export and import | **Export** on Clients (or `export`) writes one file with chosen client profiles, their accounts and resources, and your environments; others **Import** it (or `import <file>`) and the clients become their own to change | 0.31 |
 | Name tag or instance ID | A bastion host, EC2 server or SSM forward via instance can be given by its instance ID or its **Name** tag (looked up when you connect; none, one or several matches handled). Azure VMs can be entered as VM name + resource group instead of the full resource ID | 0.32 |
-| Groups list | Settings > **Groups** keeps the group names; the resource editor picks a resource's Group from a drop-down of them, or adds a new one | 0.33 |
+| Find instances by Name tag | **Discover** next to a Name tag or instance ID field searches the account's EC2 instances by part of the Name tag or ID and fills the field with the one you pick | 0.33 |
+| Groups list | Settings > **Groups** keeps the group names; the resource editor picks a resource's Group from a drop-down of them, or adds a new one | 0.34 |
 | Doctor on start | The UI runs doctor for every resource in the background when it starts; status on every list and on Settings > Resources with Problems only, Diagnose, Re-run doctor | 0.25 |
 
 Windows is the main target today; macOS and Linux work for the CLI and UI
@@ -768,7 +769,15 @@ and Google Cloud) for complete, commented files. Files go in
     private IPs. Use the instance ID instead, or ask the client for unique
     Name tags.
 
-  The match is exact and case-sensitive; commas, quotes, backslashes and the
+  **Discover** next to each of these fields lists the account's live EC2
+  instances whose Name tag or ID contains what you typed (any case), with
+  state, private IP, SSM status and a warning when several instances share a
+  Name tag. Pick one to fill the field: its Name tag when the field is by
+  Name tag, else its ID. The account must be saved and signed in. (The
+  account row's **Discover resources** button still finds servers,
+  databases and clusters to add.)
+
+  The match used when connecting is exact and case-sensitive; commas, quotes, backslashes and the
   `*` `?` wildcards are not accepted. Managed (`mi-`) instances have no EC2
   Name tag, so give those by ID. For Azure VMs the editor also takes the VM
   name and resource group and builds `resource_id` from the account's

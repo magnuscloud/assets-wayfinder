@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.33.0";
+const VERSION = "0.34.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -2857,6 +2857,49 @@ async function reachability(deps, client, account) {
   return finish();
 }
 
+// Instance search for the editor's Discover button next to an instance
+// field (bastion host, EC2 instance, via instance): live EC2 instances whose
+// Name tag or ID contains the search text, ignoring case, with state,
+// private IP and SSM ping. Read-only.
+async function searchInstances(deps, client, account, q) {
+  if (cloudOf(account) !== "aws") throw new Error("instance search is for AWS accounts");
+  const who = await whoAmI(deps, client, account);
+  if (!who.ok) throw new Error(`sign in to ${account.name} first (${who.reason})`);
+  const env = awsEnv(writeAwsConfig(deps.home, client), account);
+  const out = { account: account.name, q: String(q || "").trim(), instances: [], total: 0, problems: [] };
+  const call = async (label, args) => {
+    let r;
+    try { r = await deps.runner.run(env, "aws", [...args, "--output", "json"], { timeoutMs: 120000 }); } catch (e) { out.problems.push(`${label}: ${e.message}`); return null; }
+    if (r.code !== 0) { out.problems.push(`${label}: ${firstLine(r.stderr)}`); return null; }
+    try { return JSON.parse(r.stdout || "{}"); } catch { out.problems.push(`${label}: could not read the response`); return null; }
+  };
+  const [ec2, ssm] = await Promise.all([
+    call("EC2", ["ec2", "describe-instances", "--filters", "Name=instance-state-name,Values=pending,running,stopping,stopped"]),
+    call("SSM", ["ssm", "describe-instance-information"]),
+  ]);
+  if (!ec2) throw new Error(out.problems.join("; ") || "could not list EC2 instances");
+  const ping = new Map(((ssm && ssm.InstanceInformationList) || []).map((i) => [i.InstanceId, i.PingStatus]));
+  const needle = out.q.toLowerCase();
+  const all = [];
+  for (const rsv of ec2.Reservations || []) {
+    for (const i of rsv.Instances || []) {
+      const tag = (i.Tags || []).find((t) => t.Key === "Name");
+      all.push({ id: i.InstanceId, name: tag ? tag.Value : "", state: (i.State && i.State.Name) || "", ip: i.PrivateIpAddress || "",
+        ssm: ssm ? ping.get(i.InstanceId) || "not managed" : "" });
+    }
+  }
+  // How many live instances carry each Name tag, so the UI can warn that a
+  // tag is shared before it is picked.
+  const count = new Map();
+  for (const i of all) if (i.name) count.set(i.name, (count.get(i.name) || 0) + 1);
+  const hits = all.filter((i) => !needle || i.name.toLowerCase().includes(needle) || i.id.toLowerCase().includes(needle))
+    .map((i) => ({ ...i, sameName: i.name ? count.get(i.name) : 0 }));
+  hits.sort((a, b) => (a.state === "running" ? 0 : 1) - (b.state === "running" ? 0 : 1) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  out.total = hits.length;
+  out.instances = hits.slice(0, 200);
+  return out;
+}
+
 async function discover(deps, client, account) {
   if (cloudOf(account) !== "aws") return discoverCloud(deps, client, account);
   const who = await whoAmI(deps, client, account);
@@ -3769,6 +3812,7 @@ function createUIHandler(opts) {
         case "POST /api/whoami":
         case "POST /api/reachability":
         case "POST /api/discover":
+        case "POST /api/instances":
         case "POST /api/login":
         case "POST /api/credentials":
         case "POST /api/connect": {
@@ -3791,6 +3835,9 @@ function createUIHandler(opts) {
           if (route === "POST /api/whoami") return json(res, 200, await whoAmI(deps, client, account));
           if (route === "POST /api/reachability") return json(res, 200, await reachability(deps, client, account));
 
+          if (route === "POST /api/instances") {
+            try { return json(res, 200, await searchInstances(deps, client, account, typeof body.q === "string" ? body.q.slice(0, 256) : "")); } catch (e) { return json(res, 400, { error: e.message }); }
+          }
           if (route === "POST /api/discover") {
             try { return json(res, 200, await discover(deps, client, account)); } catch (e) { return json(res, 400, { error: e.message }); }
           }
@@ -4132,6 +4179,8 @@ h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: v
 .disc h4 { margin: 0; padding: 8px 12px; background: var(--bg); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
 .disc label { display: grid; grid-template-columns: 22px 170px 1fr auto; gap: 8px; align-items: center; padding: 7px 12px; border-top: 1px solid var(--line); font-size: 13px; }
 .disc label.added { color: var(--muted); }
+.inst-list { margin-top: 8px; }
+.inst-list label { grid-template-columns: 22px 220px 1fr auto; cursor: pointer; }
 .import-list label { grid-template-columns: 22px 150px 1fr minmax(0, 260px); }
 .import-list .note.bad { color: var(--bad, #b42318); }
 .import-list .note.warn { color: #9a6700; }
@@ -5534,7 +5583,7 @@ function uiBrowserApp() {
           field("Sign-in", a.signin || d.auth.method, (v) => { a.signin = v; render(); }, { options: [["sso", "AWS SSO (client's)"], ["sts", "Temporary keys (STS)"]] }),
           field((a.signin || d.auth.method) === "sso" ? "Role (permission set)" : "Role (optional)", a.role, (v) => { a.role = v; }, { placeholder: "ReadOnlyEngineer", width: "170px" }),
           field("Environment", a.env, (v) => { a.env = v; }, { options: envOptions(a.env) }),
-          ...instanceFields("Bastion host (optional)", a, "bastion", "bastionBy", {
+          ...instanceFields("Bastion host (optional)", a, "bastion", "bastionBy", { account: () => a.name,
             onChange: () => { for (const r of d.resources) if (r.account === a.name && r.mode === "ssm-forward") prefillVia(r); render(); },
             hint: "SSM-managed instance used for SSM forward connections in this account" }));
       } else if (cloud === "azure") {
@@ -5559,7 +5608,7 @@ function uiBrowserApp() {
       }
       if (cloud !== "oci") fields.push(
         el("button", { class: "btn small", title: "Saves any changes, then finds this account's servers, databases and clusters in " + CLOUD_LABEL[cloud],
-          onclick: () => saveThenDiscover(a.name, opts.only === "accounts") }, "Discover"));
+          onclick: () => saveThenDiscover(a.name, opts.only === "accounts") }, "Discover resources"));
       fields.push(
         el("button", { class: "btn small danger", onclick: () => {
           const owned = d.resources.filter((r) => a.name && r.account === a.name).length;
@@ -5617,7 +5666,7 @@ function uiBrowserApp() {
             r.viaTyped = true;
             r.viaFromBastion = !!b && String(r.via || "").trim() === b.v && (r.viaBy || "id") === b.by;
           };
-          specific.append(...instanceFields("Via instance", r, "via", "viaBy", { onInput: typed, onBy: () => { typed(); render(); },
+          specific.append(...instanceFields("Via instance", r, "via", "viaBy", { account: () => r.account, onInput: typed, onBy: () => { typed(); render(); },
             hint: b ? "Defaults to the account's bastion host" : "", placeholder: b && (r.viaBy || "id") === b.by ? b.v : "" }));
           specific.append(el("span", { class: "note-muted via-note" }, r.viaFromBastion ? "Bastion host of " + r.account
             : b ? "" : "Tip: set a bastion host on the account (Cloud accounts) to fill this in"));
@@ -5639,7 +5688,7 @@ function uiBrowserApp() {
       const engines = [["", "Choose…"], ["postgres", "PostgreSQL"], ["mysql", "MySQL"], ["mariadb", "MariaDB"], ["aurora-postgresql", "Aurora PostgreSQL"], ["aurora-mysql", "Aurora MySQL"], ["sqlserver", "SQL Server"], ["oracle", "Oracle"]];
       const osField = () => field("Operating system", r.os || "linux", (v) => { r.os = v === "linux" ? undefined : v; }, { options: [["linux", "Linux (shell)"], ["windows", "Windows (Remote Desktop)"]] });
       if (r.type === "ec2") {
-        specific.append(...instanceFields("Instance", r, "instance_id", "instanceBy", { onBy: render }));
+        specific.append(...instanceFields("Instance", r, "instance_id", "instanceBy", { account: () => r.account, onBy: render }));
         if (r.instanceBy === "name") specific.append(el("span", { class: "note-muted via-note" }, "Looked up when you connect; if several instances share the tag, Wayfinder uses the running one or asks for the ID"));
       } else if (r.type === "rds") {
         specific.append(
@@ -5833,7 +5882,73 @@ function uiBrowserApp() {
         { options: [["id", "By instance ID"], ["name", "By Name tag"]], hint: "Name tag: the instance's \u201cName\u201d tag, looked up when you connect" }),
       field(byName ? "Name tag" : "Instance ID", obj[key], (v) => { obj[key] = v.trim(); if (opts.onInput) opts.onInput(); },
         { placeholder: opts.placeholder || (byName ? "bastion-01" : "i-0abc1234def567890"), width: "210px", onChange: opts.onChange, hint: opts.hint || "" }),
+      el("button", { class: "btn small via-note", title: "List the account's EC2 instances whose Name tag or ID contains what you typed, and pick one",
+        // Keep focus in the field on press, so its change (which can
+        // re-render the form) does not swallow this click.
+        onmousedown: (e) => e.preventDefault(),
+        onclick: () => findInstance(opts.account ? opts.account() : "", obj, key, byKey, opts) }, "Discover"),
     ];
+  }
+
+  // The Discover button of an instance field: searches the account's EC2
+  // instances by part of a Name tag (or ID) and fills the field with the
+  // one picked: its Name tag when the field is by Name tag, else its ID.
+  async function findInstance(accountName, obj, key, byKey, opts) {
+    const saved = state.clients.find((c) => c.client === state.draftOriginal);
+    if (!accountName) return toast("Name the account first.", true);
+    if (state.demo) return toast("Discover needs a real account; the sample demo has none.", true);
+    if (!saved || !saved.accounts.some((x) => x.name === accountName)) {
+      return toast("Save the client first, then sign in to " + accountName + " and use Discover.", true);
+    }
+    const q = el("input", { type: "text", placeholder: "Part of a Name tag or instance ID (empty lists all)", "aria-label": "Search instances" });
+    q.value = String(obj[key] || "");
+    q.style.width = "100%";
+    const list = el("div", { class: "disc inst-list" });
+    const status = el("p", { class: "help" });
+    let picked = null;
+    const search = async () => {
+      picked = null;
+      status.textContent = "Looking up instances in " + accountName + "\u2026";
+      list.replaceChildren();
+      let found;
+      try {
+        found = await api("/api/instances", { method: "POST", body: { account: accountName, q: q.value } });
+      } catch (e) {
+        status.textContent = e.message + (/sign in/.test(e.message) ? ". Pick the account at the top and use Sign in." : "");
+        return;
+      }
+      status.textContent = (found.total ? found.total + " instance" + (found.total === 1 ? "" : "s") + " in " + accountName + (found.q ? " matching \u201c" + found.q + "\u201d" : "") +
+        (found.total > found.instances.length ? " (first " + found.instances.length + " shown; type more to narrow it)" : "")
+        : "No live instance in " + accountName + (found.q ? " has \u201c" + found.q + "\u201d in its Name tag or ID." : ".")) +
+        (found.problems.length ? " " + found.problems.join("; ") : "");
+      for (const i of found.instances) {
+        const radio = el("input", { type: "radio", name: "inst-pick" });
+        radio.addEventListener("change", () => { picked = i; });
+        const notes = [];
+        if (i.sameName > 1) notes.push(i.sameName + " instances share this Name tag");
+        if (!i.name) notes.push("no Name tag");
+        if (i.ssm && i.ssm !== "Online") notes.push("SSM: " + i.ssm);
+        list.append(el("label", { class: i.state === "running" ? "" : "added" }, radio, el("span", null, i.name || "(no Name tag)"),
+          el("span", { class: "mono", title: [i.id, i.state, i.ip].join("  ") }, [i.id, i.state, i.ip].filter(Boolean).join("  ")),
+          el("span", { class: "note" }, notes.join(", "))));
+      }
+    };
+    q.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); search(); } });
+    const body = el("div", null, el("div", { class: "fields" }, el("label", { class: "field", style: "flex: 1" }, "Search", q),
+      el("button", { class: "btn small via-note", onclick: search }, "Search")), status, list);
+    modal({
+      title: "Find an instance in " + accountName, body, wide: true, okLabel: "Use selected",
+      text: obj[byKey] === "name" ? "Pick an instance to use its Name tag. An instance without one is used by its ID." : "Pick an instance to use its ID.",
+      onOk: async () => {
+        if (!picked) throw new Error("Pick an instance first.");
+        if (obj[byKey] === "name" && picked.name) obj[key] = picked.name;
+        else { obj[key] = picked.id; obj[byKey] = undefined; }
+        if (obj[byKey] === "name" && picked.sameName > 1) toast(picked.sameName + " instances share the Name tag \u201c" + picked.name + "\u201d: Wayfinder uses the one that is running, or asks you for the ID if several are.");
+        if (opts.onInput) opts.onInput();
+        if (opts.onChange) opts.onChange(); else render();
+      },
+    });
+    search();
   }
   // Fills an SSM forward resource's via instance from its account's bastion
   // host: when empty, when it already follows the bastion, or when force is
@@ -6978,7 +7093,7 @@ module.exports = {
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
   kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, windowTitle, cleanTitle, KUBE_BASHRC, wslBrowser, WSL_BROWSER_SH, windowFor, wslProfileName, stripJsonComments, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, checkGroups, groupsInUse, rememberGroups, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
   parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,
-  findByNameTags, pickByNameTag, resolveInstance,
+  findByNameTags, pickByNameTag, resolveInstance, searchInstances,
 };
 
 if (require.main === module) {
