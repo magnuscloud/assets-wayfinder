@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.39.1";
+const VERSION = "0.39.2";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -6100,7 +6100,11 @@ function uiBrowserApp() {
         done.add(key);
         const first = bestBastion(list.items, opts.account ? opts.account() : "");
         if (first) {
-          if (first.name) { obj[key] = byName ? first.name : first.id; } else { obj[key] = first.id; obj[byKey] = undefined; }
+          // By Name tag when it has one, so a replacement instance (an
+          // Auto Scaling group's new bastion) keeps working: the tag is
+          // looked up at connect time. A shared tag is still pinned by ID.
+          const shared = list.items.filter((i) => i.name === first.name).length > 1;
+          if (first.name && !shared) { obj[key] = first.name; obj[byKey] = "name"; } else { obj[key] = first.id; obj[byKey] = undefined; }
           setTimeout(() => { if (opts.onInput) opts.onInput(); if (opts.onChange) opts.onChange(); else render(); }, 0);
         }
       }

@@ -594,7 +594,8 @@ node wayfinder.cjs kube acme-prod eks-main --shell cmd   # just this once
   you are signed in). An empty field defaults to the best instance whose
   name contains "bastion" (any case): an exact or whole-word match, then
   names with the environment or account name, then the shortest; with no
-  match it stays empty. A saved
+  match it stays empty. The default is saved by Name tag, looked up at
+  connect time, so a replacement instance with the same Name keeps working. A saved
   choice is never replaced. If the list cannot be fetched you get the old
   text box, and Discover still works.
 - **Which window is which** (0.16, shorter in 0.17): every Connect window
