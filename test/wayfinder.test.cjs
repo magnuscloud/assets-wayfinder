@@ -1376,8 +1376,8 @@ test("planTerminal: default console, Windows Terminal, iTerm2 and Linux terminal
 test("settings: saved per laptop, only known choices accepted", async () => {
   const home = cliHome();
   const ENVS = [{ name: "dev" }, { name: "test" }, { name: "uat" }, { name: "staging" }, { name: "prod", prod: true }];
-  assert.deepEqual(w.loadSettings(home), { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", environments: ENVS, groups: null, doctor_on_start: true });
-  assert.deepEqual(w.saveSettings(home, { shell: "git-bash", terminal: "windows-terminal" }, "win32"), { terminal: "windows-terminal", shell: "git-bash", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", environments: ENVS, groups: null, doctor_on_start: true });
+  assert.deepEqual(w.loadSettings(home), { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", wt_reuse: "switch", environments: ENVS, groups: null, doctor_on_start: true });
+  assert.deepEqual(w.saveSettings(home, { shell: "git-bash", terminal: "windows-terminal" }, "win32"), { terminal: "windows-terminal", shell: "git-bash", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", wt_reuse: "switch", environments: ENVS, groups: null, doctor_on_start: true });
   assert.equal(w.saveSettings(home, { kube_prompt: "full" }).kube_prompt, "full");
   assert.throws(() => w.saveSettings(home, { kube_prompt: "fancy" }), /kube_prompt must be one of: short, full, off/);
   w.saveSettings(home, { kube_prompt: "short" });
@@ -2533,4 +2533,59 @@ test("Windows Terminal tabs start in the folder Wayfinder was started from", () 
   assert.deepEqual(plan.args.slice(3, 7), ["--profile", "Windows PowerShell", "--startingDirectory", "C:\\1. Arivu\\Git\\wayfinder"]);
   assert.equal(w.planTerminal("win32", "windows-terminal", "n", "s", ["kube"], "h", have, { cwd: "C:\\a;b" }).args.includes("--startingDirectory"), false);
   assert.equal(w.planTerminal("win32", "windows-terminal", "n", "s", ["kube"], "h", have, {}).args.includes("--startingDirectory"), false);
+});
+
+test("tabs: a second Connect to an open resource switches to its tab", async () => {
+  const home = cliHome();
+  const launched = [];
+  const focused = [];
+  const handler = w.createUIHandler({ port: 9000, token: TOKEN, home, version: "test",
+    deps: { home, runner: healthy(), net: fakeNet(), getenv: () => undefined,
+      windowFor: () => ({ choice: "windows-terminal", options: {}, note: "" }),
+      launchTerminal: (args, env, choice) => launched.push({ args, choice }), focusTab: (choice, i) => focused.push(i) } });
+  const server = http.createServer(handler);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const post = (body) => new Promise((resolve, reject) => {
+    const r = http.request({ host: "127.0.0.1", port: server.address().port, method: "POST", path: "/api/connect",
+      headers: { Host: "127.0.0.1:9000", Cookie: `wayfinder_session=${TOKEN}`, Origin: ORIGIN, "Content-Type": "application/json" } }, (res) => {
+      let data = ""; res.on("data", (c) => { data += c; }); res.on("end", () => resolve(JSON.parse(data)));
+    });
+    r.on("error", reject); r.end(JSON.stringify(body));
+  });
+  try {
+    await post({ account: "acme-dev", resource: "billing-db" });
+    await post({ account: "acme-dev", resource: "eks-dev" });
+    assert.equal(launched.length, 2);
+    assert.match(launched[1].args.at(-1), /^t\d{10,}-[0-9a-f]{4}$/);
+    assert.equal(launched[1].args.at(-2), "--tab");
+    // Both tabs are still starting (no record yet): the second one is at index 1.
+    const r = await post({ account: "acme-dev", resource: "eks-dev" });
+    assert.equal(r.switched, true);
+    assert.deepEqual(focused, [1]);
+    assert.equal(launched.length, 2);
+    const r2 = await post({ account: "acme-dev", resource: "billing-db" });
+    assert.equal(r2.switched, true);
+    assert.deepEqual(focused, [1, 0]);
+    // Settings: always a new tab.
+    w.saveSettings(home, { wt_reuse: "new-tab" });
+    await post({ account: "acme-dev", resource: "eks-dev" });
+    assert.equal(launched.length, 3);
+    assert.throws(() => w.saveSettings(home, { wt_reuse: "x" }), /wt_reuse/);
+  } finally { server.close(); }
+});
+
+test("tabs: records of running tabs give the order; dead and failed ones are not switched to", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "wf-tabs-"));
+  const a = w.newTabId(); const b = `t${Number(a.slice(1).split("-")[0]) + 5}-abcd`; const c = `t${Number(a.slice(1).split("-")[0]) + 9}-ef01`;
+  const ta = w.startTab(home, a, "kube/x/one", 111); const tb = w.startTab(home, b, "kube/x/two", 222); const tc = w.startTab(home, c, "ssh/x/three", 333);
+  tb.update({ failed: true });
+  let tabs = w.listTabs(home, (pid) => pid !== 333);
+  assert.deepEqual(tabs.map((t) => t.key), ["kube/x/one", "kube/x/two"]);
+  assert.equal(w.findTab(tabs, "kube/x/one"), 0);
+  assert.equal(w.findTab(tabs, "kube/x/two"), -1);
+  assert.equal(w.findTab(tabs, "ssh/x/three"), -1);
+  assert.equal(w.startTab(home, "../x", "k"), null);
+  assert.equal(w.tabKey(["kube", "acme", "eks", "--audited", "--pause"]), "kube/acme/eks");
+  ta.end(); tb.end(); tc.end();
+  assert.deepEqual(w.listTabs(home, () => true), []);
 });

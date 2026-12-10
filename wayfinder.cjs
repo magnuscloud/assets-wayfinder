@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.39.2";
+const VERSION = "0.40.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -1720,6 +1720,82 @@ function endSession(home, id, kill = killTree) {
   return s;
 }
 
+// ---------------------------------------------------------------------------
+// Tabs of the "wayfinder" Windows Terminal window
+//
+// Every command a Connect or Sign in tab runs gets `--tab <id>` and keeps
+// <home>/state/tabs/<id>.json while it runs (pid, key, order). A second
+// Connect to the same resource finds that file and switches to the tab
+// (`wt -w wayfinder focus-tab -t <index>`) instead of opening another one.
+// Windows Terminal can only focus a tab by its position, so this is best
+// effort: it assumes the window holds the tabs Wayfinder opened, in the order
+// it opened them. Tabs you move, or open yourself in that window, can make
+// the switch land on a neighbour; "Open another tab" in Settings turns it off.
+// ---------------------------------------------------------------------------
+
+const tabsDir = (home) => path.join(home, "state", "tabs");
+const TAB_ID = /^t\d{10,}-[a-z0-9]{4}$/;
+const TAB_STARTING_MS = 20000;
+const pendingTabs = new Map(); // home -> [{ id, key, at }] launched, not yet running
+
+const newTabId = () => `t${Date.now()}-${crypto.randomBytes(2).toString("hex")}`;
+const tabSeq = (id) => Number(String(id).slice(1).split("-")[0]);
+// What a tab is showing: the command and its names (not its flags).
+const tabKey = (args) => args.filter((a) => !a.startsWith("--")).join("/");
+
+// This command's tab record. update({failed: true}) keeps its place in the
+// window's order but stops it from being switched to; end() removes it.
+function startTab(home, id, key, pid = process.pid) {
+  if (!TAB_ID.test(String(id))) return null;
+  const file = path.join(tabsDir(home), `${id}.json`);
+  const write = (extra) => {
+    try {
+      fs.mkdirSync(tabsDir(home), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(file, JSON.stringify({ id, key, pid, platform: process.platform, wsl: inWsl(), ...extra }) + "\n", { mode: 0o600 });
+    } catch { /* no state folder: the tab just cannot be switched to */ }
+  };
+  write({});
+  let ended = false;
+  const end = () => { if (!ended) { ended = true; try { fs.unlinkSync(file); } catch { /* gone */ } } };
+  process.on("exit", end);
+  return { id, update: write, end };
+}
+
+// The window's tabs in the order they were opened: running ones plus ones
+// launched in the last few seconds that have not written their record yet.
+function listTabs(home, alive = pidAlive, now = Date.now()) {
+  const out = new Map();
+  let names = [];
+  try { names = fs.readdirSync(tabsDir(home)).filter((n) => n.endsWith(".json")); } catch { /* none yet */ }
+  for (const n of names) {
+    const file = path.join(tabsDir(home), n);
+    let t;
+    try { t = JSON.parse(fs.readFileSync(file, "utf8")); } catch { continue; }
+    if (!isObj(t) || !TAB_ID.test(String(t.id)) || !Number.isInteger(t.pid)) continue;
+    const here = t.platform === process.platform && !!t.wsl === inWsl();
+    if (here && !alive(t.pid)) { try { fs.unlinkSync(file); } catch { /* gone */ } continue; }
+    out.set(t.id, { id: t.id, key: String(t.key || ""), failed: !!t.failed });
+  }
+  const pend = (pendingTabs.get(home) || []).filter((p) => now - p.at < TAB_STARTING_MS);
+  pendingTabs.set(home, pend);
+  for (const p of pend) if (!out.has(p.id)) out.set(p.id, { id: p.id, key: p.key, failed: false });
+  return [...out.values()].sort((a, b) => tabSeq(a.id) - tabSeq(b.id));
+}
+
+// The position of the open tab showing key, or -1.
+function findTab(tabs, key) {
+  return tabs.findIndex((t) => t.key === key && !t.failed);
+}
+
+// Switches the Wayfinder window to the tab at index.
+function focusTab(choice, index) {
+  const wt = findProgram("wt");
+  if (!wt) throw new Error("Windows Terminal (wt.exe) was not found");
+  const child = childProcess.spawn(wt, ["-w", "wayfinder", "focus-tab", "-t", String(index)], { detached: true, stdio: "ignore", windowsHide: true });
+  child.on("error", () => {});
+  child.unref();
+}
+
 function killTree(pid) {
   if (IS_WINDOWS) {
     childProcess.spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
@@ -3063,7 +3139,10 @@ const KUBE_PROMPTS = ["short", "full", "off"];
 // wt_window: tabs = every Connect is a tab in one Windows Terminal window;
 // new = a new Windows Terminal window each time.
 const WT_WINDOWS = ["tabs", "new"];
-const DEFAULT_SETTINGS = { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", environments: DEFAULT_ENVIRONMENTS, groups: null, doctor_on_start: true };
+// wt_reuse: switch = Connect to something already open in a tab of the
+// Wayfinder window switches to that tab; new-tab = always a new tab.
+const WT_REUSE = ["switch", "new-tab"];
+const DEFAULT_SETTINGS = { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", wt_reuse: "switch", environments: DEFAULT_ENVIRONMENTS, groups: null, doctor_on_start: true };
 // A WSL distribution name as `wsl.exe -l` shows it; "" is the default one.
 const WSL_DISTRO = /^$|^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -3130,6 +3209,7 @@ function loadSettings(home) {
   if (typeof out.wsl_distro !== "string" || !WSL_DISTRO.test(out.wsl_distro)) out.wsl_distro = "";
   if (!KUBE_PROMPTS.includes(out.kube_prompt)) out.kube_prompt = "short";
   if (!WT_WINDOWS.includes(out.wt_window)) out.wt_window = "tabs";
+  if (!WT_REUSE.includes(out.wt_reuse)) out.wt_reuse = "switch";
   return out;
 }
 
@@ -3154,6 +3234,10 @@ function saveSettings(home, input, platform = process.platform) {
   if (input.wt_window !== undefined) {
     if (!WT_WINDOWS.includes(input.wt_window)) throw new Error(`wt_window must be one of: ${WT_WINDOWS.join(", ")}`);
     next.wt_window = input.wt_window;
+  }
+  if (input.wt_reuse !== undefined) {
+    if (!WT_REUSE.includes(input.wt_reuse)) throw new Error(`wt_reuse must be one of: ${WT_REUSE.join(", ")}`);
+    next.wt_reuse = input.wt_reuse;
   }
   if (input.kube_prompt !== undefined) {
     if (!KUBE_PROMPTS.includes(input.kube_prompt)) throw new Error(`kube_prompt must be one of: ${KUBE_PROMPTS.join(", ")}`);
@@ -3939,10 +4023,26 @@ function createUIHandler(opts) {
           const deps = opts.deps;
           const launchFn = deps.launchTerminal || launchTerminal;
           let windowNote = "";
+          let switched = false;
           const launch = (args, env, look = {}) => {
-            const win = (deps.windowFor || windowFor)(loadSettings(opts.home), args[0]);
+            const settings = loadSettings(opts.home);
+            const win = (deps.windowFor || windowFor)(settings, args[0]);
             windowNote = win.note || "";
-            return launchFn(args, env, win.choice, { ...win.options, tabs: loadSettings(opts.home).wt_window !== "new", ...look });
+            const tabs = settings.wt_window !== "new";
+            if (tabs && (win.choice === "windows-terminal" || win.choice === "wsl-wt")) {
+              // Windows Terminal tabs: switch to the tab that already shows
+              // this, else open one and remember its place in the window.
+              const key = tabKey(args);
+              const open = listTabs(opts.home);
+              const at = settings.wt_reuse === "switch" && args[0] !== "login" ? findTab(open, key) : -1;
+              if (at >= 0) {
+                try { (deps.focusTab || focusTab)(win.choice, at); switched = true; return; } catch { /* open a new tab instead */ }
+              }
+              const id = newTabId();
+              pendingTabs.set(opts.home, [...(pendingTabs.get(opts.home) || []), { id, key, at: Date.now() }]);
+              args = [...args, "--tab", id];
+            }
+            return launchFn(args, env, win.choice, { ...win.options, tabs, ...look });
           };
           const termEnv = { ...process.env, WAYFINDER_HOME: opts.home };
 
@@ -4000,6 +4100,7 @@ function createUIHandler(opts) {
           const prod = isProd(account, prodEnvs(opts.home));
           const look = { prod, title: windowTitle(action, target, account, prod) };
           try { launch([action, account.name, target.name, "--audited", "--pause"], termEnv, look); } catch (e) { return json(res, 500, { error: e.message }); }
+          if (switched) return json(res, 200, { ok: true, action, window: windowNote, switched: true, message: `${target.name} is already open: switched to its tab in the Wayfinder window. If that is the wrong tab, set "When it is already open" to "Open another tab" in Settings > Terminal.` });
           const shown = windowNote && action !== "kube" ? ` (${windowNote.replace(/\.$/, "")})` : "";
           return json(res, 200, { ok: true, action, window: windowNote,
             message: shown ? (action === "ssh" ? `Opened a terminal window for ${target.name}${shown}.` : `Opened a terminal window for ${target.name}${shown}. It shows the host, port and password${target.type === "rds" || target.mode === MODE_BASTION_FORWARD ? ", and keeps any tunnel open" : ""}.`) : action === "ssh" ? (target.os === "windows" ? `Opened a terminal window that starts Remote Desktop to ${target.name}.` : `Opened a terminal window with a shell on ${target.name}.`)
@@ -4919,7 +5020,7 @@ function uiBrowserApp() {
       return groups.replaceChildren(el("div", { class: "error" }, e.message));
     }
     if (state.view !== "terminal") return;
-    const pick = { terminal: view.settings.terminal, shell: view.settings.shell, wsl_distro: view.settings.wsl_distro || "", kube_prompt: view.settings.kube_prompt || "short", wt_window: view.settings.wt_window || "tabs" };
+    const pick = { terminal: view.settings.terminal, shell: view.settings.shell, wsl_distro: view.settings.wsl_distro || "", kube_prompt: view.settings.kube_prompt || "short", wt_window: view.settings.wt_window || "tabs", wt_reuse: view.settings.wt_reuse || "switch" };
     const distros = (view.wslDistros || []).slice();
     if (pick.wsl_distro && !distros.includes(pick.wsl_distro)) distros.push(pick.wsl_distro);
     const distroOptions = [["", "Default distribution"]].concat(distros.map((d) => [d, d + ((view.wslDistros || []).includes(d) ? "" : " (not found)")]));
@@ -4941,6 +5042,7 @@ function uiBrowserApp() {
         field("Shell for Kubernetes", pick.shell, (v) => { pick.shell = v; showWsl(); }, { options: options(view.shell) }),
         view.platform === "win32" ? distroField : null,
         field("Windows Terminal", pick.wt_window, (v) => { pick.wt_window = v; }, { options: [["tabs", "Each Connect as a new tab in one window"], ["new", "A new window for each Connect"]] }),
+        field("When it is already open", pick.wt_reuse, (v) => { pick.wt_reuse = v; }, { options: [["switch", "Switch to its tab (best effort)"], ["new-tab", "Open another tab"]] }),
         field("Kubernetes prompt", pick.kube_prompt, (v) => { pick.kube_prompt = v; }, { options: [["short", "Short: [cluster] folder$"], ["full", "[cluster] then your own prompt"], ["off", "Your own prompt, unchanged"]] })),
       view.platform === "win32" ? wslHelp : null,
       wslWindowNote,
@@ -4949,7 +5051,7 @@ function uiBrowserApp() {
         el("button", { class: "btn primary", onclick: async () => {
           if (state.demo) return toast("Sample demo: settings are not changed.");
           try {
-            await api("/api/settings", { method: "PUT", body: view.platform === "win32" ? pick : { terminal: pick.terminal, shell: pick.shell, kube_prompt: pick.kube_prompt, wt_window: pick.wt_window } });
+            await api("/api/settings", { method: "PUT", body: view.platform === "win32" ? pick : { terminal: pick.terminal, shell: pick.shell, kube_prompt: pick.kube_prompt, wt_window: pick.wt_window, wt_reuse: pick.wt_reuse } });
             toast("Saved. Connect opens " + view.terminal.find((c) => c.value === pick.terminal).label + "; Kubernetes opens " +
               (pick.shell === "wsl" ? "WSL (" + (pick.wsl_distro || "default distribution") + ")" : view.shell.find((c) => c.value === pick.shell).label) + ".");
           } catch (e) {
@@ -7333,15 +7435,16 @@ async function main(argv, io) {
           io.out(`wsl-distro: ${view.settings.wsl_distro || "default"}${view.wslDistros.length ? "   (installed: " + view.wslDistros.join(", ") + ")" : "   (no WSL distribution found)"}\n`);
         }
         io.out(`wt-window: ${view.settings.wt_window}   (tabs: every Connect is a tab in one Windows Terminal window, new: a new window each time)\n`);
+        io.out(`wt-reuse: ${view.settings.wt_reuse}   (switch: Connect to something already open switches to its tab, new-tab: always a new tab)\n`);
         io.out(`kube-prompt: ${view.settings.kube_prompt}   (short: [cluster] folder$, full: [cluster] + your prompt, off: your prompt)\n`);
         if (view.wslWindow) io.out(`${view.platform === "win32" ? "UI Connect for Kubernetes opens" : "UI Connect and Sign in open (WSL)"}: ${view.wslWindow}\n`);
         io.out("\nChange with: node wayfinder.cjs settings terminal <choice>   or   settings shell <choice>" +
           (view.platform === "win32" ? "   or   settings wsl-distro <name|default>" : "") + "\n");
         return 0;
       }
-      if (args.length !== 2 || !["terminal", "shell", "wsl-distro", "kube-prompt", "wt-window"].includes(args[0])) { io.err("usage: node wayfinder.cjs settings [terminal|shell|wsl-distro|kube-prompt|wt-window <choice>]\n"); return 2; }
+      if (args.length !== 2 || !["terminal", "shell", "wsl-distro", "kube-prompt", "wt-window", "wt-reuse"].includes(args[0])) { io.err("usage: node wayfinder.cjs settings [terminal|shell|wsl-distro|kube-prompt|wt-window|wt-reuse <choice>]\n"); return 2; }
       try {
-        const key = { "wsl-distro": "wsl_distro", "kube-prompt": "kube_prompt", "wt-window": "wt_window" }[args[0]] || args[0];
+        const key = { "wsl-distro": "wsl_distro", "kube-prompt": "kube_prompt", "wt-window": "wt_window", "wt-reuse": "wt_reuse" }[args[0]] || args[0];
         const saved = saveSettings(home(), { [key]: args[1] });
         io.out(`${args[0]} set to ${saved[key] || "default"}\n`);
         return 0;
@@ -7409,6 +7512,7 @@ async function main(argv, io) {
         }
         else if (a === "--audited") flags.audited = true;
         else if (a === "--pause") flags.pause = true;
+        else if (a === "--tab") flags.tab = args[++i] || "";
         else if (a.startsWith("-")) { io.err(`unknown option ${a}\n`); return 2; }
         else pos.push(a);
       }
@@ -7420,6 +7524,8 @@ async function main(argv, io) {
       }
       const clients = loadClientsOrSay(io, home());
       if (!clients) return 1;
+      // The Windows Terminal tab this runs in (see startTab).
+      const tab = flags.tab && io.ownProcess ? startTab(home(), flags.tab, tabKey([cmd, ...pos])) : null;
       let code;
       try {
         // login also takes a client name: it signs in to that client's one
@@ -7448,7 +7554,11 @@ async function main(argv, io) {
         io.err(e.message + "\n");
         code = 1;
       }
-      if (flags.pause && code !== 0) await io.prompt("\nPress Enter to close this window.");
+      if (flags.pause && code !== 0) {
+        if (tab) tab.update({ failed: true });
+        await io.prompt("\nPress Enter to close this window.");
+      }
+      if (tab) tab.end();
       return code;
     }
 
@@ -7460,6 +7570,7 @@ async function main(argv, io) {
 }
 
 module.exports = {
+  startTab, listTabs, findTab, tabKey, newTabId, focusTab,
   shellProfileName,
   VERSION, parseYaml, YamlError, parseClient, validateClient, ValidationError, loadClientFile, loadClientDir,
   findAccount, findResource, resolveCommand, tunnelKubeconfig, bastionForwardArgs, knownLocations, renderAwsConfig, writeAwsConfig, awsPaths, awsEnv, mergeEnv, withKnownToolDirs, isPrivateIP,

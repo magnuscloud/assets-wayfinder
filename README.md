@@ -588,6 +588,18 @@ node wayfinder.cjs kube acme-prod eks-main --shell cmd   # just this once
   profile, so the tab's name, icon and colours match that shell.
   From 0.38.2 the tab starts in the folder you started Wayfinder from,
   not the profile's starting folder.
+- **Already open? Switch to it** (0.40): when Connect is for something that
+  is already running in a tab of the `wayfinder` window (a cluster, shell
+  or tunnel), Wayfinder switches to that tab instead of opening another one
+  (`wt.exe -w wayfinder focus-tab -t <n>`). Windows Terminal can only focus
+  a tab by its position, so this is best effort: it counts the tabs
+  Wayfinder opened, in order. Tabs you drag to another place, or open
+  yourself in that window, can make it land on a neighbouring tab. A tab
+  whose command failed is not switched to. Set `wt_reuse` to `new-tab`
+  (Settings, Terminal, "When it is already open", or
+  `node wayfinder.cjs settings wt-reuse new-tab`) to always open a new tab.
+  Console windows, macOS and Linux terminals cannot be switched to, so
+  they always open a new window.
 - **Bastion and via dropdowns** (0.39): in the client editor, the account's
   bastion host and an SSM forward resource's via instance are dropdowns of
   the account's running, SSM-online instances (once the client is saved and
