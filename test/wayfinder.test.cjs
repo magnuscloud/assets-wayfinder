@@ -2487,6 +2487,20 @@ test("name tag: Discover searches instances by part of a Name tag or ID, read-on
   assert.match(w.UI_SCRIPT, /api\("\/api\/instances"/);
 });
 
+test("bastion dropdowns list only running, SSM-online instances and default to one named bastion", async () => {
+  const c = w.parseClient(BY_NAME);
+  const a = c.accounts[0];
+  const runner = fakeRunner([
+    ["aws sts", { stdout: CALLER_DEV }],
+    ["aws ec2 describe-instances", { stdout: ec2Out(["i-0aaa1111bbb222333", "Corp-Bastion", "running", "10.0.0.4"], ["i-0aaa1111bbb222334", "old-bastion", "stopped"], ["i-0bbb1111bbb222333", "web 01", "running"], ["i-0ccc1111bbb222333", "plain", "running"]) }],
+    ["aws ssm describe-instance-information", { stdout: JSON.stringify({ InstanceInformationList: [{ InstanceId: "i-0aaa1111bbb222333", PingStatus: "Online" }, { InstanceId: "i-0bbb1111bbb222333", PingStatus: "Online" }, { InstanceId: "i-0aaa1111bbb222334", PingStatus: "ConnectionLost" }] }) }],
+  ]);
+  const r = await w.listSsmInstances({ home: tmp(), runner, net: fakeNet(), getenv: () => undefined }, c, a);
+  assert.deepEqual(r.instances.map((i) => i.name), ["Corp-Bastion", "web 01"]);
+  assert.match(w.UI_SCRIPT, /api\("\/api\/ssm-instances"/);
+  assert.match(w.UI_SCRIPT, /\/bastion\/i\.test/);
+});
+
 test("Windows Terminal tabs open with the chosen shell's profile, not the default one", () => {
   const profiles = [{ name: "Command Prompt", guid: "{0caa0dad-35be-5f56-a8ff-afceeeaa6101}" },
     { name: "Windows PowerShell", guid: "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}" },

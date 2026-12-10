@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.38.2";
+const VERSION = "0.39.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -2900,6 +2900,15 @@ async function searchInstances(deps, client, account, q) {
   return out;
 }
 
+// The instances the editor's bastion and via dropdowns offer: running EC2
+// instances that SSM reports Online, sorted by Name tag. Read-only.
+async function listSsmInstances(deps, client, account) {
+  const found = await searchInstances(deps, client, account, "");
+  const items = found.instances.filter((i) => i.state === "running" && i.ssm === "Online")
+    .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  return { account: account.name, instances: items, problems: found.problems };
+}
+
 // Cluster search for the editor's Discover button next to a cluster name
 // field (EKS, AKS, GKE): the account's clusters whose name contains the
 // search text, ignoring case, with what helps pick one (status, version,
@@ -3916,6 +3925,7 @@ function createUIHandler(opts) {
         case "POST /api/reachability":
         case "POST /api/discover":
         case "POST /api/instances":
+        case "POST /api/ssm-instances":
         case "POST /api/clusters":
         case "POST /api/login":
         case "POST /api/credentials":
@@ -3941,6 +3951,9 @@ function createUIHandler(opts) {
 
           if (route === "POST /api/instances") {
             try { return json(res, 200, await searchInstances(deps, client, account, typeof body.q === "string" ? body.q.slice(0, 256) : "")); } catch (e) { return json(res, 400, { error: e.message }); }
+          }
+          if (route === "POST /api/ssm-instances") {
+            try { return json(res, 200, await listSsmInstances(deps, client, account)); } catch (e) { return json(res, 400, { error: e.message }); }
           }
           if (route === "POST /api/clusters") {
             try { return json(res, 200, await searchClusters(deps, client, account, typeof body.q === "string" ? body.q.slice(0, 256) : "")); } catch (e) { return json(res, 400, { error: e.message }); }
@@ -5497,6 +5510,7 @@ function uiBrowserApp() {
   function editClient(name) {
     if (state.demo) return toast("Sample data can't be edited. Exit the sample demo to manage your own clients.");
     const c = state.clients.find((x) => x.client === name);
+    ssmCache.clear();
     state.draftOriginal = c ? c.client : null;
     state.manageKey = null;
     state.draft = draftOf(c);
@@ -5824,7 +5838,7 @@ function uiBrowserApp() {
             r.viaFromBastion = !!b && String(r.via || "").trim() === b.v && (r.viaBy || "id") === b.by;
           };
           specific.append(...instanceFields("Via instance", r, "via", "viaBy", { account: () => r.account, onInput: typed, onBy: () => { typed(); render(); },
-            hint: b ? "Defaults to the account's bastion host" : "", placeholder: b && (r.viaBy || "id") === b.by ? b.v : "" }));
+            skipAuto: () => !!bastionOf(r.account), hint: b ? "Defaults to the account's bastion host" : "", placeholder: b && (r.viaBy || "id") === b.by ? b.v : "" }));
           specific.append(el("span", { class: "note-muted via-note" }, r.viaFromBastion ? "Bastion host of " + r.account
             : b ? "" : "Tip: set a bastion host on the account (Cloud accounts) to fill this in"));
           if (b && !r.viaFromBastion && r.via) specific.append(el("button", { class: "linkish via-note", onclick: () => { r.viaTyped = false; prefillVia(r, true); render(); } }, "Use bastion " + instLabel(b.by === "name" ? "" : b.v, b.by === "name" ? b.v : "")));
@@ -6039,21 +6053,67 @@ function uiBrowserApp() {
   // An AWS instance field with a choice of how to name it: by instance ID
   // or by its Name tag. obj[key] is the value, obj[byKey] is "name" for a
   // Name tag (left out for an ID).
+  // SSM-managed (online) instances per account for the dropdowns, fetched
+  // once per editor session: { status: "loading"|"ok"|"error", items }.
+  const ssmCache = new Map();
+  const autoPicked = new WeakMap(); // obj -> keys already defaulted, so clearing sticks
+  const bastionLike = (i) => /bastion/i.test(i.name || "");
+  function ssmList(accountName) {
+    const saved = state.clients.find((c) => c.client === state.draftOriginal);
+    if (!accountName || state.demo || !saved || !saved.accounts.some((x) => x.name === accountName)) return null;
+    let c = ssmCache.get(accountName);
+    if (!c) {
+      c = { status: "loading", items: [] };
+      ssmCache.set(accountName, c);
+      api("/api/ssm-instances", { method: "POST", body: { account: accountName } })
+        .then((r) => { c.status = "ok"; c.items = r.instances || []; })
+        .catch((e) => { c.status = "error"; c.error = e.message; })
+        .finally(() => { if (state.draft) render(); });
+    }
+    return c;
+  }
   function instanceFields(label, obj, key, byKey, opts = {}) {
     const byName = obj[byKey] === "name";
+    const list = ssmList(opts.account ? opts.account() : "");
+    const useList = list && list.status === "ok" && list.items.length > 0;
+    if (useList) {
+      // Default to the first instance with "bastion" in its name, once, and
+      // only into an empty field: a saved choice is never replaced.
+      const done = autoPicked.get(obj) || new Set();
+      autoPicked.set(obj, done);
+      if (!done.has(key) && !String(obj[key] || "").trim() && !(opts.skipAuto && opts.skipAuto())) {
+        done.add(key);
+        const first = list.items.find(bastionLike);
+        if (first) {
+          if (first.name) { obj[key] = byName ? first.name : first.id; } else { obj[key] = first.id; obj[byKey] = undefined; }
+          setTimeout(() => { if (opts.onInput) opts.onInput(); if (opts.onChange) opts.onChange(); else render(); }, 0);
+        }
+      }
+    }
+    const cur = String(obj[key] || "").trim();
+    const valueOf = (i) => (obj[byKey] === "name" && i.name ? i.name : i.id);
+    const options = [["", list && list.status === "loading" ? "Loading SSM instances\u2026" : "(none)"]];
+    let found = false;
+    if (useList) for (const i of list.items) {
+      const v = valueOf(i);
+      if (v === cur) found = true;
+      options.push([v, (i.name || "(no Name tag)") + "  " + i.id + (i.ip ? "  " + i.ip : "")]);
+    }
+    if (cur && !found) options.push([cur, cur + (useList ? "  (not an online SSM instance)" : "")]);
     return [
       field(label, byName ? "name" : "id", (v) => { obj[byKey] = v === "name" ? "name" : undefined; (opts.onBy || render)(); },
         { options: [["id", "By instance ID"], ["name", "By Name tag"]], hint: "Name tag: the instance's \u201cName\u201d tag, looked up when you connect" }),
-      field(byName ? "Name tag" : "Instance ID", obj[key], (v) => { obj[key] = v.trim(); if (opts.onInput) opts.onInput(); },
-        { placeholder: opts.placeholder || (byName ? "bastion-01" : "i-0abc1234def567890"), width: "210px", onChange: opts.onChange, hint: opts.hint || "" }),
-      el("button", { class: "btn small via-note", title: "List the account's EC2 instances whose Name tag or ID contains what you typed, and pick one",
-        // Keep focus in the field on press, so its change (which can
-        // re-render the form) does not swallow this click.
+      useList
+        ? field(byName ? "Name tag" : "Instance ID", cur, (v) => { obj[key] = v.trim(); if (opts.onInput) opts.onInput(); if (opts.onChange) opts.onChange(); else render(); },
+          { options, width: "300px", hint: (opts.hint ? opts.hint + ". " : "") + "SSM-managed instances that are online" })
+        : field(byName ? "Name tag" : "Instance ID", obj[key], (v) => { obj[key] = v.trim(); if (opts.onInput) opts.onInput(); },
+          { placeholder: opts.placeholder || (byName ? "bastion-01" : "i-0abc1234def567890"), width: "210px", onChange: opts.onChange,
+            hint: (opts.hint || "") + (list && list.status === "error" ? " (could not list SSM instances: " + list.error + ")" : "") }),
+      ...[el("button", { class: "btn small via-note", title: "List the account's EC2 instances whose Name tag or ID contains what you typed, and pick one",
         onmousedown: (e) => e.preventDefault(),
-        onclick: () => findInstance(opts.account ? opts.account() : "", obj, key, byKey, opts) }, "Discover"),
+        onclick: () => findInstance(opts.account ? opts.account() : "", obj, key, byKey, opts) }, "Discover")],
     ];
   }
-
   // The Discover button of an instance field: searches the account's EC2
   // instances by part of a Name tag (or ID) and fills the field with the
   // one picked: its Name tag when the field is by Name tag, else its ID.
@@ -7390,7 +7450,7 @@ module.exports = {
   clientToYaml, cleanClientInput, saveClientProfile, deleteClientProfile, loadClientDirLenient, parseClientText,
   kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, windowTitle, cleanTitle, KUBE_BASHRC, wslBrowser, WSL_BROWSER_SH, windowFor, wslProfileName, stripJsonComments, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, checkGroups, groupsInUse, rememberGroups, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
   parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,
-  findByNameTags, pickByNameTag, resolveInstance, searchInstances, searchClusters,
+  findByNameTags, pickByNameTag, resolveInstance, searchInstances, listSsmInstances, searchClusters,
 };
 
 if (require.main === module) {

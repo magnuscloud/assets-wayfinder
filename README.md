@@ -588,6 +588,13 @@ node wayfinder.cjs kube acme-prod eks-main --shell cmd   # just this once
   profile, so the tab's name, icon and colours match that shell.
   From 0.38.2 the tab starts in the folder you started Wayfinder from,
   not the profile's starting folder.
+- **Bastion and via dropdowns** (0.39): in the client editor, the account's
+  bastion host and an SSM forward resource's via instance are dropdowns of
+  the account's running, SSM-online instances (once the client is saved and
+  you are signed in). An empty field defaults to the first instance whose
+  name contains "bastion" (any case); with no match it stays empty. A saved
+  choice is never replaced. If the list cannot be fetched you get the old
+  text box, and Discover still works.
 - **Which window is which** (0.16, shorter in 0.17): every Connect window
   or tab is titled with the resource name first and its environment, such
   as `gspp-eks (pdev)`, `SSH web-01 (dev)` or `DB orders (dev)`, and
