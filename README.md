@@ -270,6 +270,14 @@ node wayfinder.cjs discover acme-prod      # list what the account has, ready to
 node wayfinder.cjs doctor acme-prod        # check every step
 ```
 
+Starting the UI again (for example from the desktop shortcut) while a
+previous Wayfinder UI is still running replaces it: the old one is stopped
+and a fresh one starts on the same port. It only does this when the process on
+the port is Wayfinder started from the same Wayfinder folder; any other
+program on the port is left alone and you get the "port in use" message.
+Terminals and tunnels the old UI opened keep running and stay under Sessions.
+An open browser tab reconnects by itself.
+
 Press Ctrl+C in PowerShell to stop the UI. `node wayfinder.cjs --help` lists
 every command and option.
 

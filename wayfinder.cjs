@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.40.0";
+const VERSION = "0.41.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -3853,6 +3853,13 @@ function createUIHandler(opts) {
       if (!allowedHosts.has(req.headers.host)) return text(res, 403, "forbidden host");
       const url = new URL(req.url, `http://${req.headers.host}`);
 
+      // Lets a second launch prove this is Wayfinder before replacing it. It
+      // needs no sign-in (the new launch has no cookie) and reveals nothing
+      // but the process id; the launcher still checks it against the lock
+      // file in the same Wayfinder folder before it stops anything.
+      if (req.method === "GET" && url.pathname === "/api/identity") {
+        return json(res, 200, { app: "wayfinder", pid: process.pid, instance: opts.instance || "", version: opts.version || "" });
+      }
       // Swap the launch token for a cookie, then drop it from the URL.
       const tok = url.searchParams.get("token");
       if (tok && url.pathname === "/") {
@@ -4209,17 +4216,79 @@ function makeHealthRunner(opts) {
   return { state: st, run, record };
 }
 
-function startUI(opts) {
+function listenUI(opts) {
   const server = http.createServer(createUIHandler(opts));
   server.requestTimeout = 180000;
   return new Promise((resolve, reject) => {
-    server.once("error", (e) => {
-      reject(e.code === "EADDRINUSE"
-        ? new Error(`Port ${opts.port} is already in use (is another Wayfinder UI running?). Try --port ${opts.port + 1}.`)
-        : e);
-    });
-    server.listen(opts.port, "127.0.0.1", () => resolve(server));
+    server.once("error", reject);
+    server.listen(opts.port, "127.0.0.1", () => { server.removeListener("error", reject); resolve(server); });
   });
+}
+
+const uiLockFile = (home) => path.join(home, "state", "ui.json");
+
+function writeUiLock(home, opts) {
+  try {
+    fs.mkdirSync(path.join(home, "state"), { recursive: true });
+    fs.writeFileSync(uiLockFile(home), JSON.stringify({ pid: process.pid, port: opts.port, instance: opts.instance, started: new Date().toISOString() }));
+  } catch { /* the lock only helps a later launch; the UI works without it */ }
+}
+
+function dropUiLock(home, instance) {
+  try {
+    const l = JSON.parse(fs.readFileSync(uiLockFile(home), "utf8"));
+    if (l.instance === instance) fs.unlinkSync(uiLockFile(home));
+  } catch { /* none */ }
+}
+
+function fetchIdentity(port) {
+  return new Promise((resolve) => {
+    const req = http.get({ host: "127.0.0.1", port, path: "/api/identity", timeout: 2000 }, (res) => {
+      let b = "";
+      res.on("data", (c) => { b += c; if (b.length > 4096) req.destroy(); });
+      res.on("end", () => { try { resolve(JSON.parse(b)); } catch { resolve(null); } });
+    });
+    req.on("error", () => resolve(null));
+    req.on("timeout", () => { req.destroy(); resolve(null); });
+  });
+}
+
+// When the port is held by a Wayfinder UI from this same Wayfinder folder,
+// stop it. Proven twice: the process on the port says it is Wayfinder, and
+// its process id and instance match the lock file it wrote in this folder.
+// Anything else on the port is left alone. Terminals and tunnels it opened
+// are separate processes and keep running (they are listed under Sessions).
+async function stopPreviousUI(opts, say) {
+  const id = await fetchIdentity(opts.port);
+  if (!id || id.app !== "wayfinder" || !Number.isInteger(id.pid) || id.pid === process.pid) return false;
+  let lock = null;
+  try { lock = JSON.parse(fs.readFileSync(uiLockFile(opts.home), "utf8")); } catch { /* none */ }
+  if (!lock || lock.pid !== id.pid || lock.instance !== id.instance) return false;
+  say(`Wayfinder ${id.version || ""} is already running on port ${opts.port}. Stopping it and starting a fresh one...\n`);
+  try { process.kill(id.pid, "SIGTERM"); } catch (e) { if (e.code !== "ESRCH") return false; }
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 150));
+    if (!await fetchIdentity(opts.port)) return true;
+  }
+  return false;
+}
+
+async function startUI(opts, say) {
+  const inUse = () => new Error(`Port ${opts.port} is already in use by something that is not a Wayfinder UI started from this Wayfinder folder. Close it, or try --port ${opts.port + 1}.`);
+  let server;
+  try { server = await listenUI(opts); } catch (e) {
+    if (e.code !== "EADDRINUSE") throw e;
+    if (!say || !await stopPreviousUI(opts, say)) throw inUse();
+    try { server = await listenUI(opts); } catch (e2) { throw e2.code === "EADDRINUSE" ? inUse() : e2; }
+  }
+  if (opts.home) {
+    writeUiLock(opts.home, opts);
+    server.on("close", () => dropUiLock(opts.home, opts.instance));
+    for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+      try { process.once(sig, () => { dropUiLock(opts.home, opts.instance); process.exit(0); }); } catch { /* not on this platform */ }
+    }
+  }
+  return server;
 }
 
 // Opens the default browser without a shell, so the URL is never
@@ -7404,7 +7473,7 @@ async function main(argv, io) {
         const session = loadUiSessionKey(home(), fresh);
         server = await startUI({ port, token, session, instance: crypto.randomBytes(8).toString("hex"), onTab: () => { tabSeen = true; },
           doctorOnStart: loadSettings(home()).doctor_on_start !== false,
-          home: home(), deps: deps(), version: VERSION });
+          home: home(), deps: deps(), version: VERSION }, io.noReplace ? null : (m) => io.out(m));
       } catch (e) {
         io.err(e.message + "\n");
         return 1;

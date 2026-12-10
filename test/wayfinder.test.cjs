@@ -2589,3 +2589,36 @@ test("tabs: records of running tabs give the order; dead and failed ones are not
   ta.end(); tb.end(); tc.end();
   assert.deepEqual(w.listTabs(home, () => true), []);
 });
+
+test("ui launch replaces a previous Wayfinder UI on the port, but never another program", async () => {
+  const { spawn } = require("node:child_process");
+  const home = cliHome();
+  const port = 41000 + Math.floor(Math.random() * 2000);
+  const script = path.join(__dirname, "..", "wayfinder.cjs");
+  const old = spawn(process.execPath, [script, "ui", "--no-browser", "--port", String(port)], { env: { ...process.env, WAYFINDER_HOME: home }, stdio: "ignore" });
+  const exited = new Promise((ok) => old.on("exit", ok));
+  try {
+    for (let i = 0; i < 100 && !fs.existsSync(path.join(home, "state", "ui.json")); i++) await new Promise((r) => setTimeout(r, 100));
+    const before = JSON.parse((await get(port, "/api/identity")).body);
+    assert.equal(before.app, "wayfinder");
+    assert.equal(before.pid, old.pid);
+    let server; let out = "";
+    const io = { out: (s) => { out += s; }, err: (s) => { out += s; }, getenv: (k) => (k === "WAYFINDER_HOME" ? home : undefined), homedir: () => "/nonexistent",
+      runner: healthy(), net: fakeNet(), reconnectWaitMs: 1, onServer: (s) => { server = s; } };
+    const done = w.main(["ui", "--no-browser", "--port", String(port)], io);
+    await exited;
+    while (!server) await new Promise((r) => setTimeout(r, 10));
+    assert.match(out, /already running/);
+    assert.equal(JSON.parse((await get(port, "/api/identity")).body).pid, process.pid);
+    server.close();
+    await done;
+  } finally { try { old.kill(); } catch { /* gone */ } }
+  // Some other program on the port is left alone.
+  const other = http.createServer((q, r) => r.end("hi"));
+  await new Promise((ok) => other.listen(port, "127.0.0.1", ok));
+  let err = "";
+  const code = await w.main(["ui", "--no-browser", "--port", String(port)], { out() {}, err: (s) => { err += s; }, getenv: (k) => (k === "WAYFINDER_HOME" ? home : undefined), homedir: () => "/nonexistent", runner: healthy(), net: fakeNet() });
+  other.close();
+  assert.equal(code, 1);
+  assert.match(err, /not a Wayfinder UI/);
+});
