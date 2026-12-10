@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.39.0";
+const VERSION = "0.39.1";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -6058,6 +6058,21 @@ function uiBrowserApp() {
   const ssmCache = new Map();
   const autoPicked = new WeakMap(); // obj -> keys already defaulted, so clearing sticks
   const bastionLike = (i) => /bastion/i.test(i.name || "");
+  // The most suitable "bastion" instance: exact name, then a whole word
+  // (prod-bastion-01), then a shorter name; names that mention the
+  // account's environment or a part of its name rank higher.
+  function bestBastion(items, accountName) {
+    const a = draftAccount(accountName) || {};
+    const hints = [a.env].concat(String(accountName || "").split(/[^a-z0-9]+/i)).map((x) => String(x || "").toLowerCase()).filter((x) => x.length > 1);
+    const score = (i) => {
+      const n = String(i.name || "").toLowerCase();
+      const words = n.split(/[^a-z0-9]+/);
+      let sc = n === "bastion" ? 100 : words.includes("bastion") ? 50 : 0;
+      for (const h of new Set(hints)) if (words.includes(h) || n.includes(h)) sc += 10;
+      return sc - n.length / 100;
+    };
+    return items.filter(bastionLike).sort((x, y) => score(y) - score(x) || x.name.localeCompare(y.name))[0];
+  }
   function ssmList(accountName) {
     const saved = state.clients.find((c) => c.client === state.draftOriginal);
     if (!accountName || state.demo || !saved || !saved.accounts.some((x) => x.name === accountName)) return null;
@@ -6083,7 +6098,7 @@ function uiBrowserApp() {
       autoPicked.set(obj, done);
       if (!done.has(key) && !String(obj[key] || "").trim() && !(opts.skipAuto && opts.skipAuto())) {
         done.add(key);
-        const first = list.items.find(bastionLike);
+        const first = bestBastion(list.items, opts.account ? opts.account() : "");
         if (first) {
           if (first.name) { obj[key] = byName ? first.name : first.id; } else { obj[key] = first.id; obj[byKey] = undefined; }
           setTimeout(() => { if (opts.onInput) opts.onInput(); if (opts.onChange) opts.onChange(); else render(); }, 0);

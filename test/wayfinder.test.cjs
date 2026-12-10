@@ -2499,6 +2499,7 @@ test("bastion dropdowns list only running, SSM-online instances and default to o
   assert.deepEqual(r.instances.map((i) => i.name), ["Corp-Bastion", "web 01"]);
   assert.match(w.UI_SCRIPT, /api\("\/api\/ssm-instances"/);
   assert.match(w.UI_SCRIPT, /\/bastion\/i\.test/);
+  assert.match(w.UI_SCRIPT, /function bestBastion/);
 });
 
 test("Windows Terminal tabs open with the chosen shell's profile, not the default one", () => {
